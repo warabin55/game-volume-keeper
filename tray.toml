@@ -1,0 +1,14 @@
+[app]
+id = "game-volume-keeper"
+name = "GameVolumeKeeper"
+letter = "G"
+
+[run]
+python = ".venv/Scripts/pythonw.exe"
+module = "gvk"
+args = ["tray"]
+required_modules = ["trayhost", "pystray", "PIL", "psutil", "pycaw", "comtypes"]
+
+[task]
+name = "GameVolumeKeeper"
+watchdog_minutes = 5

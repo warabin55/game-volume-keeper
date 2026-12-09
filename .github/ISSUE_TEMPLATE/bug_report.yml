@@ -1,0 +1,57 @@
+name: Bug Report / バグ報告
+description: 不具合や予期しない動作を報告する
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 不具合の概要 / Summary
+      description: 何が起きたか、本来どうなってほしかったかを簡潔に記載してください。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: 利用形態 / Install method
+      options:
+        - リリース版単一 .exe (GameVolumeKeeper.exe)
+        - ソースから実行 (Python / trayhost)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: バージョン / Version
+      placeholder: "例: v0.1.0 / main"
+    validations:
+      required: true
+
+  - type: input
+    id: os_audio
+    attributes:
+      label: OS・オーディオ環境 / OS & Audio setup
+      placeholder: "例: Windows 11 24H2 / VoiceMeeter Banana / USB DAC"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順 / Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログ抜粋 / Log excerpt (logs/game-volume-keeper.log)
+      description: 個人情報や不要なパスがあれば伏せたうえで、発生時刻付近のログを貼り付けてください。
+      render: text
+    validations:
+      required: false
