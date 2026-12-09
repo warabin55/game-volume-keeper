@@ -344,3 +344,59 @@ def test_resolve_root_and_config_frozen(tmp_path: Path, monkeypatch) -> None:
     assert cfg.id == "game-volume-keeper"
     assert cfg.name == "GameVolumeKeeper"
     assert cfg.log_dir == tmp_path.resolve() / "logs"
+
+
+def test_startup_registry_helpers(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    from gvk import startup
+
+    fake_exe = tmp_path / "GameVolumeKeeper.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    assert startup.build_startup_command() == f'"{fake_exe.resolve()}"'
+
+    # Mock winreg so unit tests never touch the real Windows registry
+    store: dict[str, str] = {}
+
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeWinreg:
+        HKEY_CURRENT_USER = object()
+        KEY_READ = 1
+        KEY_SET_VALUE = 2
+        REG_SZ = 1
+
+        def OpenKey(self, root, path, reserved=0, access=0):
+            return FakeKey()
+
+        def CreateKey(self, root, path):
+            return FakeKey()
+
+        def QueryValueEx(self, key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            return store[name], self.REG_SZ
+
+        def SetValueEx(self, key, name, reserved, reg_type, value):
+            store[name] = value
+
+        def DeleteValue(self, key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            del store[name]
+
+    monkeypatch.setattr(startup, "winreg", FakeWinreg())
+    assert startup.is_startup_enabled() is False
+    assert startup.set_startup_enabled(True) is True
+    assert startup.is_startup_enabled() is True
+    assert store[startup.VALUE_NAME] == f'"{fake_exe.resolve()}"'
+    assert startup.toggle_startup() is False
+    assert startup.is_startup_enabled() is False
+    # Disabling again is idempotent
+    assert startup.set_startup_enabled(False) is False
