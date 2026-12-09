@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
+import time
+import webbrowser
 from pathlib import Path
+from tkinter import messagebox
 
 from trayhost import Color, ThreadWorker, TrayApp
 from trayhost.config import AppConfig
@@ -15,6 +19,14 @@ from gvk.engine import VolumeKeeperEngine
 from gvk.gui import SettingsWindowController
 from gvk.hotkey import HotkeyManager
 from gvk.startup import is_startup_enabled, toggle_startup
+from gvk.updater import (
+    UpdateInfo,
+    can_self_update,
+    check_for_update,
+    cleanup_old_binary,
+    download_and_verify_update,
+    launch_self_replace_helper,
+)
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +65,8 @@ def run_tray(project_dir: Path | None = None) -> int:
     tk_thread = TkThread()
     hotkey_mgr: HotkeyManager | None = None
     app_ref: dict[str, TrayApp] = {}
+    update_lock = threading.Lock()
+    update_state: dict[str, object] = {"info": None, "busy": False}
 
     def on_state(state: str, detail: str) -> None:
         if "app" in app_ref:
@@ -76,17 +90,132 @@ def run_tray(project_dir: Path | None = None) -> int:
                 key=f"chat_{enabled}",
             )
 
+    def get_update_info() -> UpdateInfo | None:
+        with update_lock:
+            val = update_state["info"]
+            return val if isinstance(val, UpdateInfo) else None
+
+    def _apply_update_in_background(info: UpdateInfo) -> None:
+        if "app" in app_ref:
+            app_ref["app"].notify(
+                f"v{info.latest_version} をダウンロード・検証しています...",
+                key=f"updating_{info.latest_version}",
+            )
+        try:
+            exe_path = Path(sys.executable).resolve()
+            staged = exe_path.with_suffix(exe_path.suffix + ".new")
+            download_and_verify_update(info, staged)
+            launch_self_replace_helper(staged, target_exe=exe_path)
+            if "app" in app_ref:
+                app_ref["app"].stop()
+        except Exception as exc:
+            log.exception("自動アップデートに失敗しました")
+            tk_thread.call(
+                lambda _root: messagebox.showerror(
+                    "アップデート失敗",
+                    f"自動アップデートに失敗しました:\n{exc}\n\nGitHub Releases から手動でダウンロードしてください。",
+                )
+            )
+        finally:
+            with update_lock:
+                update_state["busy"] = False
+
+    def on_check_update_interactive() -> None:
+        with update_lock:
+            if update_state["busy"]:
+                return
+            update_state["busy"] = True
+
+        def _worker() -> None:
+            keep_busy = False
+            try:
+                info = check_for_update()
+                with update_lock:
+                    update_state["info"] = info
+
+                if not info.has_update:
+                    tk_thread.call(
+                        lambda _root: messagebox.showinfo(
+                            "アップデート確認",
+                            f"最新バージョンです (v{info.current_version})。",
+                        )
+                    )
+                    return
+
+                if can_self_update() and info.exe_url:
+                    confirmed = tk_thread.call(
+                        lambda _root: messagebox.askyesno(
+                            "アップデートがあります",
+                            f"新しいバージョン v{info.latest_version} が公開されています"
+                            f"（現在 v{info.current_version}）。\n\n"
+                            "今すぐダウンロードして自動更新・再起動しますか？",
+                        )
+                    ).result(timeout=300)
+                    if confirmed:
+                        keep_busy = True
+                        threading.Thread(
+                            target=_apply_update_in_background,
+                            args=(info,),
+                            daemon=True,
+                            name="gvk-updater-apply",
+                        ).start()
+                else:
+                    confirmed = tk_thread.call(
+                        lambda _root: messagebox.askyesno(
+                            "アップデートがあります",
+                            f"新しいバージョン v{info.latest_version} が公開されています"
+                            f"（現在 v{info.current_version}）。\n\n"
+                            "GitHub のリリースページを開きますか？",
+                        )
+                    ).result(timeout=300)
+                    if confirmed:
+                        webbrowser.open(info.release_url)
+            except Exception as exc:
+                log.warning("アップデート確認に失敗しました: %s", exc)
+                tk_thread.call(
+                    lambda _root: messagebox.showerror(
+                        "アップデート確認エラー",
+                        f"最新バージョンの確認に失敗しました:\n{exc}",
+                    )
+                )
+            finally:
+                if not keep_busy:
+                    with update_lock:
+                        update_state["busy"] = False
+
+        threading.Thread(target=_worker, daemon=True, name="gvk-updater-check").start()
+
+    def _startup_update_check() -> None:
+        time.sleep(5.0)
+        try:
+            info = check_for_update()
+            with update_lock:
+                update_state["info"] = info
+            if info.has_update and "app" in app_ref:
+                app_ref["app"].notify(
+                    f"新しいバージョン v{info.latest_version} が公開されています（トレイメニューまたは設定画面から更新可能）",
+                    key=f"update_avail_{info.latest_version}",
+                )
+        except Exception as exc:
+            log.debug("起動時アップデート確認をスキップしました: %s", exc)
+
     hotkey_mgr = HotkeyManager(on_trigger=on_hotkey_pressed)
     gui = SettingsWindowController(
         tk_thread=tk_thread,
         engine=engine,
         get_hotkey_status=lambda: hotkey_mgr.is_registered,
+        get_update_info=get_update_info,
+        on_check_update=on_check_update_interactive,
     )
 
     def on_start(_app: TrayApp) -> None:
+        cleanup_old_binary()
         hk = engine.settings.chat_mode_hotkey
         if hk:
             hotkey_mgr.start(hk)
+        threading.Thread(
+            target=_startup_update_check, daemon=True, name="gvk-updater-startup"
+        ).start()
 
     app = TrayApp(
         cfg,
@@ -113,6 +242,7 @@ def run_tray(project_dir: Path | None = None) -> int:
         engine.toggle_bypass,
         checked=lambda: engine.bypass,
     )
+
     def on_toggle_startup() -> None:
         try:
             enabled = toggle_startup()
@@ -124,12 +254,19 @@ def run_tray(project_dir: Path | None = None) -> int:
         except OSError as exc:
             log.warning("スタートアップ設定の変更に失敗しました: %s", exc)
 
+    def update_menu_label() -> str:
+        info = get_update_info()
+        if info is not None and info.has_update:
+            return f"アップデート (v{info.latest_version} あり)"
+        return "アップデートを確認"
+
     app.add_menu("アクティブゲームを再計測", engine.remeasure_active_games)
     app.add_menu(
         "Windows 起動時に自動起動",
         on_toggle_startup,
         checked=is_startup_enabled,
     )
+    app.add_menu(update_menu_label, on_check_update_interactive)
     app.add_separator()
 
     try:

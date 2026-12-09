@@ -74,6 +74,11 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $sha = $env:SHA256
+          $zipName = "GameVolumeKeeper_$tag.zip"
+          $stageDir = "dist\package"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "dist\GameVolumeKeeper.exe", "dist\GameVolumeKeeper.exe.sha256", "README.md", "LICENSE" $stageDir
+          Compress-Archive -Path "$stageDir\*" -DestinationPath "dist\$zipName" -CompressionLevel Optimal
           $notes = @"
           ## GameVolumeKeeper $tag
 
@@ -81,6 +86,7 @@ jobs:
 
           ### 配布ファイル / Assets
           - **GameVolumeKeeper.exe**: 単一実行ファイル（Python 環境不要・配置したフォルダに ``data/config.json`` と ``logs/`` を作成して動作します）
+          - **$zipName**: ``GameVolumeKeeper.exe`` + ``README.md`` + ``LICENSE`` + SHA256 同梱パッケージ
           - **GameVolumeKeeper.exe.sha256**: SHA256 チェックサム
           - **Source code (zip / tar.gz)**: ソースコードアーカイブ
 
@@ -92,6 +98,7 @@ jobs:
           gh release create $tag `
             dist/GameVolumeKeeper.exe `
             dist/GameVolumeKeeper.exe.sha256 `
+            "dist/$zipName" `
             --title $tag `
             --notes $notes `
             --generate-notes

@@ -43,6 +43,7 @@ A lightweight Windows system-tray application that automatically normalizes per-
 2. Run `GameVolumeKeeper.exe` to start it in the system tray.
    - Settings are stored in `data/config.json` and logs in `logs/game-volume-keeper.log` next to the executable.
    - To launch automatically at Windows sign-in, simply toggle **Start with Windows** (`Windows 起動時に自動起動`) in the tray menu or settings window (turn it off and delete the folder to uninstall cleanly).
+   - **Auto-Update**: Automatically checks GitHub Releases on startup and supports one-click SHA256-verified self-update & restart from the tray menu or settings window.
 
 > **About Windows SmartScreen**
 > Because the prebuilt `.exe` is an unsigned indie binary (built cleanly via PyInstaller on GitHub Actions with build provenance attestation), Windows SmartScreen may show a warning on first launch. Click **More info → Run anyway** to run it, or run directly from source below.

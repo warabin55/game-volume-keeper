@@ -11,9 +11,11 @@ from typing import Callable
 
 from trayhost.tk import TkThread
 
+from gvk import __version__
 from gvk.config import db_to_linear
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
 from gvk.startup import is_startup_enabled, set_startup_enabled
+from gvk.updater import UpdateInfo
 
 
 def _format_target_db_label(db: float) -> str:
@@ -49,10 +51,14 @@ class SettingsWindowController:
         tk_thread: TkThread,
         engine: VolumeKeeperEngine,
         get_hotkey_status: Callable[[], bool] | None = None,
+        get_update_info: Callable[[], UpdateInfo | None] | None = None,
+        on_check_update: Callable[[], None] | None = None,
     ) -> None:
         self._tk = tk_thread
         self._engine = engine
         self._get_hotkey_status = get_hotkey_status
+        self._get_update_info = get_update_info
+        self._on_check_update = on_check_update
         self._win: tk.Toplevel | None = None
         self._after_id: str | None = None
         self._refreshing_ui: bool = False
@@ -86,6 +92,7 @@ class SettingsWindowController:
             "_live_vol_var",
             "_game_vol_var",
             "_startup_var",
+            "_update_status_var",
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
@@ -198,7 +205,7 @@ class SettingsWindowController:
             command=lambda: self._on_apply_global(unlock_all=False),
         ).pack(side=tk.RIGHT)
 
-        # Windows スタートアップ自動起動
+        # Windows スタートアップ自動起動 & アップデート確認
         row4 = ttk.Frame(cfg)
         row4.pack(fill=tk.X, pady=(6, 0))
         self._startup_var = tk.BooleanVar(value=is_startup_enabled())
@@ -208,6 +215,14 @@ class SettingsWindowController:
             variable=self._startup_var,
             command=self._on_toggle_startup,
         ).pack(side=tk.LEFT)
+
+        if self._on_check_update is not None:
+            self._update_btn = ttk.Button(
+                row4, text="アップデート確認", command=self._on_check_update
+            )
+            self._update_btn.pack(side=tk.RIGHT)
+        self._update_status_var = tk.StringVar(value=f"v{__version__}")
+        ttk.Label(row4, textvariable=self._update_status_var).pack(side=tk.RIGHT, padx=(0, 8))
 
         # --- タブ ---
         nb = ttk.Notebook(win)
@@ -383,6 +398,16 @@ class SettingsWindowController:
         self._status_var.set(st)
         if getattr(self, "_startup_var", None) is not None:
             self._startup_var.set(is_startup_enabled())
+        if getattr(self, "_update_status_var", None) is not None:
+            info = self._get_update_info() if self._get_update_info else None
+            if info is not None and info.has_update:
+                self._update_status_var.set(f"v{__version__} → v{info.latest_version} あり")
+                if hasattr(self, "_update_btn"):
+                    self._update_btn.config(text=f"v{info.latest_version} へ更新")
+            else:
+                self._update_status_var.set(f"v{__version__}")
+                if hasattr(self, "_update_btn"):
+                    self._update_btn.config(text="アップデート確認")
 
         self._chat_btn.config(text=f"雑談モード: {'ON' if snap.chat_mode else 'OFF'}")
         self._bypass_btn.config(text=f"バイパス: {'ON' if snap.bypass else 'OFF'}")

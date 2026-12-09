@@ -400,3 +400,75 @@ def test_startup_registry_helpers(tmp_path: Path, monkeypatch) -> None:
     assert startup.is_startup_enabled() is False
     # Disabling again is idempotent
     assert startup.set_startup_enabled(False) is False
+
+
+def test_updater_version_check_and_sha256_verify(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    from gvk.updater import (
+        check_for_update,
+        cleanup_old_binary,
+        download_and_verify_update,
+        is_newer_version,
+        parse_version,
+    )
+
+    assert parse_version("v0.2.0") == (0, 2, 0)
+    assert is_newer_version("v0.2.0", "0.1.1") is True
+    assert is_newer_version("0.2.0", "0.2.0") is False
+    assert is_newer_version("0.1.9", "0.2.0") is False
+
+    fake_exe = b"MZ" + b"\x00" * 2048
+    valid_sha = hashlib.sha256(fake_exe).hexdigest()
+    release_payload = json.dumps(
+        {
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/warabin55/game-volume-keeper/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "GameVolumeKeeper.exe",
+                    "browser_download_url": "https://example.test/GameVolumeKeeper.exe",
+                },
+                {
+                    "name": "GameVolumeKeeper.exe.sha256",
+                    "browser_download_url": "https://example.test/GameVolumeKeeper.exe.sha256",
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+    def ok_fetcher(url: str, timeout: float) -> bytes:
+        if url.endswith("latest"):
+            return release_payload
+        if url.endswith(".sha256"):
+            return f"{valid_sha}  GameVolumeKeeper.exe\n".encode("ascii")
+        return fake_exe
+
+    info = check_for_update("0.2.0", api_url="https://example.test/latest", fetcher=ok_fetcher)
+    assert info.has_update is True
+    assert info.latest_version == "0.3.0"
+    assert info.exe_url == "https://example.test/GameVolumeKeeper.exe"
+    assert info.sha256_url == "https://example.test/GameVolumeKeeper.exe.sha256"
+
+    dest = tmp_path / "GameVolumeKeeper.exe.new"
+    saved = download_and_verify_update(info, dest, fetcher=ok_fetcher)
+    assert saved == dest
+    assert dest.read_bytes() == fake_exe
+
+    # Mismatched SHA256 must fail and not overwrite
+    def bad_sha_fetcher(url: str, timeout: float) -> bytes:
+        if url.endswith(".sha256"):
+            return ("0" * 64 + "  GameVolumeKeeper.exe\n").encode("ascii")
+        return fake_exe
+
+    bad_dest = tmp_path / "bad.exe.new"
+    with pytest.raises(ValueError, match="SHA256"):
+        download_and_verify_update(info, bad_dest, fetcher=bad_sha_fetcher)
+    assert not bad_dest.exists()
+
+    # Old binary cleanup
+    cur_exe = tmp_path / "GameVolumeKeeper.exe"
+    old_exe = tmp_path / "GameVolumeKeeper.exe.old"
+    old_exe.write_bytes(b"old")
+    cleanup_old_binary(cur_exe)
+    assert not old_exe.exists()
