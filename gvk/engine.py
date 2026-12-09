@@ -1,0 +1,897 @@
+"""ゲーム音量自動調整・記憶・雑談モードを統合する常駐エンジン。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Protocol
+
+from gvk.audio import AudioSessionSnapshot, WasapiBackend
+from gvk.config import (
+    AppSettings,
+    GameEntry,
+    clamp,
+    db_to_linear,
+    is_game_exe,
+    linear_to_db,
+    load_settings,
+    normalize_path,
+    save_settings,
+)
+from gvk.normalizer import (
+    SessionCalibrator,
+    compute_effective_volume,
+    compute_volume_for_raw_db,
+)
+
+log = logging.getLogger(__name__)
+
+
+class AudioBackendProtocol(Protocol):
+    def initialize(self) -> None: ...
+    def close(self) -> None: ...
+    def scan_sessions(self) -> list[AudioSessionSnapshot]: ...
+    def read_peak_and_volume(self, session_key: str) -> tuple[float, float] | None: ...
+    def set_volume(self, session_key: str, volume: float) -> bool: ...
+    def set_mute(self, session_key: str, muted: bool) -> bool: ...
+    def get_foreground_info(self) -> tuple[int, str, bool]: ...
+
+
+@dataclass(frozen=True)
+class LiveSessionView:
+    """GUI・トレイ表示用の現在セッション情報（イミュータブル）。"""
+
+    session_key: str
+    pid: int
+    exe_path: str
+    exe_name: str
+    display_name: str
+    device_name: str
+    current_volume: float
+    saved_volume: float | None
+    measured_raw_db: float | None
+    active: bool
+    muted: bool
+    auto_muted: bool
+    mute_when_inactive: bool
+    status: str  # "measuring" | "locked" | "disabled" | "ignored" | "unmanaged"
+    measure_progress: float  # 0.0〜1.0
+
+
+@dataclass(frozen=True)
+class EngineSnapshot:
+    """GUI 更新用の全体スナップショット。"""
+
+    chat_mode: bool
+    bypass: bool
+    measuring_count: int
+    managed_active_count: int
+    target_db: float
+    chat_mode_duck_db: float
+    chat_mode_hotkey: str
+    auto_detect_dirs: bool
+    game_dirs: list[str]
+    ignore_exes: list[str]
+    sessions: list[LiveSessionView]
+    games: list[GameEntry]
+
+
+class VolumeKeeperEngine:
+    """WASAPI セッション監視・自動計測・音量固定・雑談モードの中核エンジン。"""
+
+    IDLE_INTERVAL_SEC = 2.0
+    FOCUS_INTERVAL_SEC = 0.20
+    MEASURE_INTERVAL_SEC = 0.10
+    SCAN_DURING_MEASURE_SEC = 2.0
+
+    def __init__(
+        self,
+        config_path: Path,
+        backend: AudioBackendProtocol | None = None,
+        on_state_change: Callable[[str, str], None] | None = None,
+        on_hotkey_change: Callable[[str], None] | None = None,
+    ) -> None:
+        self._config_path = config_path
+        self._backend: AudioBackendProtocol = backend or WasapiBackend()
+        self._on_state_change = on_state_change
+        self._on_hotkey_change = on_hotkey_change
+
+        self._lock = threading.RLock()
+        self._settings: AppSettings = load_settings(config_path)
+        self._chat_mode: bool = False
+        self._bypass: bool = False
+
+        self._calibrators: dict[str, SessionCalibrator] = {}  # exe_path -> calibrator
+        self._last_sessions: list[AudioSessionSnapshot] = []
+        self._applied_volumes: dict[str, float] = {}  # session_key -> 最後にアプリが適用した音量
+        self._pending_volumes: dict[str, float] = {}  # session_key -> target vol (ワーカースレッドで適用)
+        self._auto_muted_keys: set[str] = set()  # このアプリが非アクティブ消音でミュート中の session_key
+        self._wake = threading.Event()
+        self._last_scan_time: float = 0.0
+
+    @property
+    def settings(self) -> AppSettings:
+        with self._lock:
+            return self._settings
+
+    @property
+    def chat_mode(self) -> bool:
+        with self._lock:
+            return self._chat_mode
+
+    @property
+    def bypass(self) -> bool:
+        with self._lock:
+            return self._bypass
+
+    def _save_locked(self) -> None:
+        try:
+            save_settings(self._config_path, self._settings)
+        except OSError:
+            log.exception("設定の保存に失敗しました: %s", self._config_path)
+
+    def _emit_state(self) -> None:
+        if self._on_state_change is None:
+            return
+        with self._lock:
+            if self._bypass:
+                state = "bypass"
+                detail = "バイパス中（自動調整停止）"
+            elif self._chat_mode:
+                state = "chat"
+                detail = f"雑談モード ({self._settings.chat_mode_duck_db:+.0f} dB)"
+            elif self._calibrators:
+                state = "measuring"
+                detail = f"音量計測中 ({len(self._calibrators)}件)"
+            else:
+                state = "running"
+                active_games = sum(
+                    1
+                    for s in self._last_sessions
+                    if s.active and is_game_exe(s.exe_path, self._settings)[0]
+                )
+                detail = (
+                    f"監視中（対象 {active_games}件 / 目標 {self._settings.target_db:.0f} dB）"
+                    if active_games > 0
+                    else f"待機中（目標 {self._settings.target_db:.0f} dB）"
+                )
+        try:
+            self._on_state_change(state, detail)
+        except Exception:
+            log.exception("状態通知コールバックで例外が発生しました")
+
+    # --- 外部操作 API（トレイ・GUI・ホットキーからスレッドセーフに呼ばれる） ---
+
+    def toggle_chat_mode(self) -> bool:
+        with self._lock:
+            self._chat_mode = not self._chat_mode
+            new_val = self._chat_mode
+            self._queue_reapply_all_locked()
+        log.info("雑談モードを %s に切り替えました", "ON" if new_val else "OFF")
+        self._wake.set()
+        self._emit_state()
+        return new_val
+
+    def set_chat_mode(self, enabled: bool) -> None:
+        with self._lock:
+            if self._chat_mode == enabled:
+                return
+            self._chat_mode = enabled
+            self._queue_reapply_all_locked()
+        log.info("雑談モードを %s に設定しました", "ON" if enabled else "OFF")
+        self._wake.set()
+        self._emit_state()
+
+    def toggle_bypass(self) -> bool:
+        with self._lock:
+            self._bypass = not self._bypass
+            new_val = self._bypass
+            if new_val:
+                self._calibrators.clear()
+            else:
+                self._queue_reapply_all_locked()
+        log.info("バイパスを %s に切り替えました", "ON" if new_val else "OFF")
+        self._wake.set()
+        self._emit_state()
+        return new_val
+
+    def set_bypass(self, enabled: bool) -> None:
+        with self._lock:
+            if self._bypass == enabled:
+                return
+            self._bypass = enabled
+            if enabled:
+                self._calibrators.clear()
+            else:
+                self._queue_reapply_all_locked()
+        self._wake.set()
+        self._emit_state()
+
+    def remeasure_game(self, exe_path: str) -> None:
+        norm = normalize_path(exe_path)
+        if not norm:
+            return
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is not None:
+                entry.measured_raw_db = None
+                entry.locked = False
+                entry.enabled = True
+            self._calibrators[norm] = SessionCalibrator(
+                target_db=self._settings.target_db,
+                measure_samples=self._settings.measure_samples,
+                min_volume=self._settings.min_volume,
+                silence_threshold=self._settings.silence_threshold,
+            )
+            self._save_locked()
+        log.info("再計測を開始します: %s", norm)
+        self._wake.set()
+        self._emit_state()
+
+    def remeasure_active_games(self) -> int:
+        with self._lock:
+            targets: list[str] = []
+            for s in self._last_sessions:
+                if s.active and is_game_exe(s.exe_path, self._settings)[0]:
+                    entry = self._settings.get_game(s.exe_path)
+                    if entry is None or entry.enabled:
+                        if s.exe_path not in targets:
+                            targets.append(s.exe_path)
+            for path in targets:
+                entry = self._settings.get_game(path)
+                if entry is not None:
+                    entry.measured_raw_db = None
+                    entry.locked = False
+                self._calibrators[path] = SessionCalibrator(
+                    target_db=self._settings.target_db,
+                    measure_samples=self._settings.measure_samples,
+                    min_volume=self._settings.min_volume,
+                    silence_threshold=self._settings.silence_threshold,
+                )
+            if targets:
+                self._save_locked()
+        if targets:
+            log.info("アクティブゲーム %d 件の再計測を開始します", len(targets))
+            self._wake.set()
+            self._emit_state()
+        return len(targets)
+
+    def set_game_volume(
+        self,
+        exe_path: str,
+        volume: float,
+        display_name: str = "",
+        locked: bool = True,
+    ) -> None:
+        norm = normalize_path(exe_path)
+        if not norm:
+            return
+        vol = clamp(volume, self._settings.min_volume, 1.0)
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is None:
+                entry = GameEntry(
+                    exe_path=norm,
+                    display_name=display_name or os.path.splitext(os.path.basename(norm))[0],
+                    volume=vol,
+                    enabled=True,
+                    locked=locked,
+                )
+                self._settings.upsert_game(entry)
+            else:
+                entry.volume = vol
+                entry.locked = locked
+                entry.enabled = True
+            entry.touch()
+            self._calibrators.pop(norm, None)
+            self._save_locked()
+            self._queue_reapply_for_exe_locked(norm, vol)
+        self._wake.set()
+        self._emit_state()
+
+    def add_game(self, exe_path: str, display_name: str = "") -> None:
+        norm = normalize_path(exe_path)
+        if not norm:
+            return
+        exe_name = os.path.basename(norm).lower()
+        with self._lock:
+            # 除外リストに入っていれば外す
+            self._settings.ignore_exes = [
+                x for x in self._settings.ignore_exes if x.strip().lower() != exe_name
+            ]
+            entry = self._settings.get_game(norm)
+            if entry is None:
+                entry = GameEntry(
+                    exe_path=norm,
+                    display_name=display_name or os.path.splitext(exe_name)[0],
+                    volume=1.0,
+                    measured_raw_db=None,
+                    enabled=True,
+                    locked=False,
+                )
+                entry.touch()
+                self._settings.upsert_game(entry)
+            else:
+                entry.enabled = True
+            self._calibrators[norm] = SessionCalibrator(
+                target_db=self._settings.target_db,
+                measure_samples=self._settings.measure_samples,
+                min_volume=self._settings.min_volume,
+                silence_threshold=self._settings.silence_threshold,
+            )
+            self._save_locked()
+        log.info("管理対象ゲームを追加しました: %s", norm)
+        self._wake.set()
+        self._emit_state()
+
+    def ignore_exe(self, exe_path: str) -> None:
+        norm = normalize_path(exe_path)
+        if not norm:
+            return
+        exe_name = os.path.basename(norm).lower()
+        with self._lock:
+            self._settings.remove_game(norm)
+            self._calibrators.pop(norm, None)
+            if exe_name not in self._settings.normalized_ignore_set():
+                self._settings.ignore_exes.append(exe_name)
+                self._settings.ignore_exes.sort()
+            self._save_locked()
+        log.info("除外リストに追加しました: %s", exe_name)
+        self._wake.set()
+        self._emit_state()
+
+    def set_game_enabled(self, exe_path: str, enabled: bool) -> None:
+        norm = normalize_path(exe_path)
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is None:
+                return
+            entry.enabled = enabled
+            if not enabled:
+                self._calibrators.pop(norm, None)
+            else:
+                self._queue_reapply_for_exe_locked(norm, entry.volume)
+            self._save_locked()
+        self._wake.set()
+        self._emit_state()
+
+    def set_game_mute_when_inactive(
+        self, exe_path: str, mute_when_inactive: bool, display_name: str = ""
+    ) -> None:
+        """ゲームごとの非アクティブ時自動ミュートを設定する。"""
+        norm = normalize_path(exe_path)
+        if not norm:
+            return
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is None:
+                entry = GameEntry(
+                    exe_path=norm,
+                    display_name=display_name or os.path.splitext(os.path.basename(norm))[0],
+                    volume=1.0,
+                    measured_raw_db=None,
+                    enabled=True,
+                    locked=False,
+                    mute_when_inactive=bool(mute_when_inactive),
+                )
+                entry.touch()
+                self._settings.upsert_game(entry)
+            else:
+                entry.mute_when_inactive = bool(mute_when_inactive)
+            self._save_locked()
+        log.info(
+            "非アクティブ時ミュートを %s に設定しました: %s",
+            "ON" if mute_when_inactive else "OFF",
+            os.path.basename(norm),
+        )
+        self._wake.set()
+        self._emit_state()
+
+    def remove_game(self, exe_path: str) -> None:
+        norm = normalize_path(exe_path)
+        with self._lock:
+            self._settings.remove_game(norm)
+            self._calibrators.pop(norm, None)
+            self._save_locked()
+        self._wake.set()
+        self._emit_state()
+
+    def update_global_settings(
+        self,
+        *,
+        target_db: float | None = None,
+        chat_mode_duck_db: float | None = None,
+        chat_mode_hotkey: str | None = None,
+        auto_detect_dirs: bool | None = None,
+        game_dirs: list[str] | None = None,
+        ignore_exes: list[str] | None = None,
+        unlock_all_games: bool = False,
+    ) -> None:
+        hotkey_changed_to: str | None = None
+        recalc_count = 0
+        locked_skipped = 0
+        with self._lock:
+            if target_db is not None:
+                self._settings.target_db = clamp(float(target_db), -60.0, -1.0)
+            if target_db is not None or unlock_all_games:
+                for entry in self._settings.games.values():
+                    if unlock_all_games:
+                        entry.locked = False
+                    if not entry.locked and entry.measured_raw_db is not None:
+                        entry.volume = compute_volume_for_raw_db(
+                            entry.measured_raw_db,
+                            self._settings.target_db,
+                            self._settings.min_volume,
+                        )
+                        recalc_count += 1
+                    elif entry.locked:
+                        locked_skipped += 1
+            if chat_mode_duck_db is not None:
+                self._settings.chat_mode_duck_db = clamp(
+                    float(chat_mode_duck_db), -36.0, -1.0
+                )
+            if chat_mode_hotkey is not None:
+                new_hk = chat_mode_hotkey.strip()
+                if new_hk != self._settings.chat_mode_hotkey:
+                    self._settings.chat_mode_hotkey = new_hk
+                    hotkey_changed_to = new_hk
+            if auto_detect_dirs is not None:
+                self._settings.auto_detect_dirs = bool(auto_detect_dirs)
+            if game_dirs is not None:
+                self._settings.game_dirs = [d.strip() for d in game_dirs if d.strip()]
+            if ignore_exes is not None:
+                self._settings.ignore_exes = sorted(
+                    {x.strip().lower() for x in ignore_exes if x.strip()}
+                )
+            self._save_locked()
+            self._queue_reapply_all_locked()
+
+        if target_db is not None or unlock_all_games:
+            log.info(
+                "目標音量を %.1f dBFS に更新（再計算: %d件 / 手動固定スキップ: %d件）",
+                self._settings.target_db,
+                recalc_count,
+                locked_skipped,
+            )
+
+        if hotkey_changed_to is not None and self._on_hotkey_change is not None:
+            try:
+                self._on_hotkey_change(hotkey_changed_to)
+            except Exception:
+                log.exception("ホットキー更新コールバックで例外が発生しました")
+        self._wake.set()
+        self._emit_state()
+
+    def unlock_game(self, exe_path: str) -> None:
+        """手動固定を解除し、計測済みデータがあれば現在の目標音量で再計算する。"""
+        norm = normalize_path(exe_path)
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is None:
+                return
+            entry.locked = False
+            if entry.measured_raw_db is not None:
+                entry.volume = compute_volume_for_raw_db(
+                    entry.measured_raw_db,
+                    self._settings.target_db,
+                    self._settings.min_volume,
+                )
+                self._queue_reapply_for_exe_locked(norm, entry.volume)
+            else:
+                self._calibrators[norm] = SessionCalibrator(
+                    target_db=self._settings.target_db,
+                    measure_samples=self._settings.measure_samples,
+                    min_volume=self._settings.min_volume,
+                    silence_threshold=self._settings.silence_threshold,
+                )
+            self._save_locked()
+        self._wake.set()
+        self._emit_state()
+
+    def set_target_from_game(self, exe_path: str, unlock_all: bool = True) -> float | None:
+        """選択ゲームの『計測ピーク + 現在音量』を新しい目標音量(dBFS)として採用する。"""
+        norm = normalize_path(exe_path)
+        with self._lock:
+            entry = self._settings.get_game(norm)
+            if entry is None or entry.measured_raw_db is None:
+                return None
+            # 稼働中セッションがあればその現在音量（雑談モード時は基準へ戻す）、なければ記憶音量を使用
+            base_vol = entry.volume
+            for s in self._last_sessions:
+                if s.exe_path == norm:
+                    base_vol = s.volume
+                    if self._chat_mode:
+                        duck = max(db_to_linear(self._settings.chat_mode_duck_db), 0.01)
+                        base_vol = clamp(base_vol / duck, self._settings.min_volume, 1.0)
+                    break
+            new_target = clamp(
+                round(entry.measured_raw_db + linear_to_db(base_vol), 1),
+                -60.0,
+                -1.0,
+            )
+        self.update_global_settings(target_db=new_target, unlock_all_games=unlock_all)
+        return new_target
+
+    def get_snapshot(self) -> EngineSnapshot:
+        with self._lock:
+            views: list[LiveSessionView] = []
+            managed_active = 0
+            for s in self._last_sessions:
+                is_game, reason = is_game_exe(s.exe_path, self._settings)
+                entry = self._settings.get_game(s.exe_path)
+                cal = self._calibrators.get(s.exe_path)
+                if not is_game:
+                    status = "ignored" if reason == "ignored" else "unmanaged"
+                elif entry is not None and not entry.enabled:
+                    status = "disabled"
+                elif cal is not None and not cal.is_done:
+                    status = "measuring"
+                    if s.active:
+                        managed_active += 1
+                else:
+                    status = "locked"
+                    if s.active:
+                        managed_active += 1
+
+                views.append(
+                    LiveSessionView(
+                        session_key=s.session_key,
+                        pid=s.pid,
+                        exe_path=s.exe_path,
+                        exe_name=s.exe_name,
+                        display_name=(entry.display_name if entry else s.display_name),
+                        device_name=s.device_name,
+                        current_volume=s.volume,
+                        saved_volume=(entry.volume if entry else None),
+                        measured_raw_db=(entry.measured_raw_db if entry else None),
+                        active=s.active,
+                        muted=s.muted,
+                        auto_muted=(s.session_key in self._auto_muted_keys),
+                        mute_when_inactive=(entry.mute_when_inactive if entry else False),
+                        status=status,
+                        measure_progress=(cal.progress if cal else 1.0),
+                    )
+                )
+
+            views.sort(key=lambda v: (not v.active, v.status == "ignored", v.display_name.lower()))
+            saved_games = sorted(
+                (
+                    GameEntry(
+                        exe_path=g.exe_path,
+                        display_name=g.display_name,
+                        volume=g.volume,
+                        measured_raw_db=g.measured_raw_db,
+                        enabled=g.enabled,
+                        locked=g.locked,
+                        mute_when_inactive=g.mute_when_inactive,
+                        last_seen=g.last_seen,
+                    )
+                    for g in self._settings.games.values()
+                ),
+                key=lambda g: (not g.enabled, g.display_name.lower()),
+            )
+            return EngineSnapshot(
+                chat_mode=self._chat_mode,
+                bypass=self._bypass,
+                measuring_count=len(self._calibrators),
+                managed_active_count=managed_active,
+                target_db=self._settings.target_db,
+                chat_mode_duck_db=self._settings.chat_mode_duck_db,
+                chat_mode_hotkey=self._settings.chat_mode_hotkey,
+                auto_detect_dirs=self._settings.auto_detect_dirs,
+                game_dirs=list(self._settings.game_dirs),
+                ignore_exes=list(self._settings.ignore_exes),
+                sessions=views,
+                games=saved_games,
+            )
+
+    def _queue_reapply_for_exe_locked(self, norm_exe: str, base_volume: float) -> None:
+        if self._bypass:
+            return
+        eff = compute_effective_volume(
+            base_volume,
+            self._chat_mode,
+            self._settings.chat_mode_duck_db,
+            self._settings.min_volume,
+        )
+        for s in self._last_sessions:
+            if s.exe_path == norm_exe:
+                self._pending_volumes[s.session_key] = eff
+
+    def _queue_reapply_all_locked(self) -> None:
+        if self._bypass:
+            return
+        for s in self._last_sessions:
+            entry = self._settings.get_game(s.exe_path)
+            if entry is not None and entry.enabled and entry.exe_path not in self._calibrators:
+                eff = compute_effective_volume(
+                    entry.volume,
+                    self._chat_mode,
+                    self._settings.chat_mode_duck_db,
+                    self._settings.min_volume,
+                )
+                self._pending_volumes[s.session_key] = eff
+
+    # --- ワーカースレッド処理 ---
+
+    def step(self, now: float | None = None) -> float:
+        """1 ステップ実行し、次の待機秒数を返す（単体テスト可能）。"""
+        ts = time.monotonic() if now is None else now
+
+        # 1. GUI/トレイからの即時音量反映キューを処理
+        with self._lock:
+            pending = dict(self._pending_volumes)
+            self._pending_volumes.clear()
+        for skey, vol in pending.items():
+            if self._backend.set_volume(skey, vol):
+                with self._lock:
+                    self._applied_volumes[skey] = vol
+
+        # 2. 定期セッションスキャン（最低 2 秒間隔）
+        if (ts - self._last_scan_time) >= self.SCAN_DURING_MEASURE_SEC or not self._last_sessions:
+            sessions = self._backend.scan_sessions()
+            self._last_scan_time = ts
+            self._process_scanned_sessions(sessions)
+
+        # 3. 計測中のゲームがある場合のみ 10Hz でピーク取得
+        has_active_calibrator = self._step_calibrators()
+
+        # 4. 非アクティブ時自動ミュート処理（対象ゲーム稼働時のみ 5Hz で軽量フォーカス判定）
+        has_focus_watch = self._step_inactive_mute()
+
+        self._emit_state()
+        if has_active_calibrator:
+            return self.MEASURE_INTERVAL_SEC
+        if has_focus_watch:
+            return self.FOCUS_INTERVAL_SEC
+        return self.IDLE_INTERVAL_SEC
+
+    def _step_inactive_mute(self) -> bool:
+        """非アクティブ時自動ミュート対象セッションのフォーカス状態に応じてミュート/解除する。"""
+        with self._lock:
+            bypass = self._bypass
+            sessions = list(self._last_sessions)
+            present_keys = {s.session_key for s in sessions}
+            self._auto_muted_keys.intersection_update(present_keys)
+
+            watch_sessions: list[AudioSessionSnapshot] = []
+            for s in sessions:
+                entry = self._settings.get_game(s.exe_path)
+                if entry is not None and entry.enabled and entry.mute_when_inactive:
+                    watch_sessions.append(s)
+            watch_keys = {s.session_key for s in watch_sessions}
+
+            # バイパス中・無効化・対象外になった自動ミュート済みセッションは即座に解除
+            unmute_now: list[str] = []
+            for skey in list(self._auto_muted_keys):
+                if bypass or skey not in watch_keys:
+                    unmute_now.append(skey)
+
+        for skey in unmute_now:
+            if self._backend.set_mute(skey, False):
+                with self._lock:
+                    self._auto_muted_keys.discard(skey)
+
+        if bypass or not watch_sessions:
+            return False
+
+        fg_pid, fg_exe, is_minimized = self._backend.get_foreground_info()
+
+        for s in watch_sessions:
+            is_foreground = (not is_minimized) and (
+                (fg_pid > 0 and s.pid == fg_pid)
+                or (bool(fg_exe) and s.exe_path == fg_exe)
+            )
+            with self._lock:
+                already_auto_muted = s.session_key in self._auto_muted_keys
+
+            if not is_foreground:
+                if not already_auto_muted:
+                    if self._backend.set_mute(s.session_key, True):
+                        with self._lock:
+                            self._auto_muted_keys.add(s.session_key)
+                        log.info("非アクティブのため自動ミュート: %s", s.exe_name)
+            else:
+                if already_auto_muted:
+                    if self._backend.set_mute(s.session_key, False):
+                        with self._lock:
+                            self._auto_muted_keys.discard(s.session_key)
+                        log.info("アクティブ復帰のためミュート解除: %s", s.exe_name)
+
+        return True
+
+    def unmute_all_auto_muted(self) -> None:
+        """終了時クリーンアップ: このアプリが自動ミュートしたセッションをすべて解除する。"""
+        with self._lock:
+            keys = list(self._auto_muted_keys)
+            self._auto_muted_keys.clear()
+        for skey in keys:
+            try:
+                self._backend.set_mute(skey, False)
+            except Exception:
+                pass
+
+    def _process_scanned_sessions(self, sessions: list[AudioSessionSnapshot]) -> None:
+        settings_dirty = False
+        apply_list: list[tuple[str, float]] = []
+
+        with self._lock:
+            self._last_sessions = sessions
+            active_exes = {s.exe_path for s in sessions if s.active}
+            present_exes = {s.exe_path for s in sessions}
+            present_keys = {s.session_key for s in sessions}
+
+            # 終了したゲームの未完了キャリブレータと適用履歴を片付け
+            for stale_exe in list(self._calibrators.keys()):
+                if stale_exe not in present_exes:
+                    self._calibrators.pop(stale_exe, None)
+            for stale_key in list(self._applied_volumes.keys()):
+                if stale_key not in present_keys:
+                    self._applied_volumes.pop(stale_key, None)
+
+            if self._bypass:
+                return
+
+            for s in sessions:
+                is_game, _ = is_game_exe(s.exe_path, self._settings)
+                if not is_game:
+                    continue
+
+                entry = self._settings.get_game(s.exe_path)
+                if entry is not None:
+                    if not entry.enabled:
+                        continue
+                    if s.active:
+                        entry.touch()
+                    # 既に計測済み or 手動固定なら記憶音量を適用（既に適用済みのセッションで
+                    # ユーザーが Windows ミキサー側を手動変更した場合は上書きせず学習する）
+                    if entry.measured_raw_db is not None or entry.locked:
+                        if s.exe_path not in self._calibrators:
+                            eff = compute_effective_volume(
+                                entry.volume,
+                                self._chat_mode,
+                                self._settings.chat_mode_duck_db,
+                                self._settings.min_volume,
+                            )
+                            prev_applied = self._applied_volumes.get(s.session_key)
+                            if prev_applied is None:
+                                # 新規セッション登場時のみ記憶音量を復元適用
+                                if abs(s.volume - eff) >= 0.005:
+                                    apply_list.append((s.session_key, eff))
+                                else:
+                                    self._applied_volumes[s.session_key] = s.volume
+                            elif abs(prev_applied - eff) >= 0.005:
+                                # 雑談モード切替や設定変更で目標自体が変わった場合は反映
+                                apply_list.append((s.session_key, eff))
+                            elif abs(s.volume - prev_applied) >= 0.008:
+                                # ユーザーが Windows 音量ミキサーで手動変更した -> 尊重して記憶
+                                new_base = s.volume
+                                if self._chat_mode:
+                                    duck = max(db_to_linear(self._settings.chat_mode_duck_db), 0.01)
+                                    new_base = s.volume / duck
+                                entry.volume = clamp(new_base, self._settings.min_volume, 1.0)
+                                entry.locked = True
+                                entry.touch()
+                                self._applied_volumes[s.session_key] = s.volume
+                                settings_dirty = True
+                                log.info(
+                                    "Windows ミキサーの手動変更を記憶しました: %s -> %.0f%%",
+                                    entry.display_name,
+                                    entry.volume * 100.0,
+                                )
+                        continue
+
+                # 未計測の新規ゲームが音声出力中ならキャリブレータ開始
+                if s.exe_path in active_exes and s.exe_path not in self._calibrators:
+                    if entry is None:
+                        entry = GameEntry(
+                            exe_path=s.exe_path,
+                            display_name=s.display_name,
+                            volume=s.volume,
+                            measured_raw_db=None,
+                            enabled=True,
+                            locked=False,
+                        )
+                        entry.touch()
+                        self._settings.upsert_game(entry)
+                        settings_dirty = True
+                    self._calibrators[s.exe_path] = SessionCalibrator(
+                        target_db=self._settings.target_db,
+                        measure_samples=self._settings.measure_samples,
+                        min_volume=self._settings.min_volume,
+                        silence_threshold=self._settings.silence_threshold,
+                    )
+                    log.info(
+                        "新規ゲームの音量計測を開始します: %s (%s)",
+                        entry.display_name,
+                        s.device_name,
+                    )
+
+            if settings_dirty:
+                self._save_locked()
+
+        for skey, vol in apply_list:
+            if self._backend.set_volume(skey, vol):
+                with self._lock:
+                    self._applied_volumes[skey] = vol
+
+    def _step_calibrators(self) -> bool:
+        with self._lock:
+            if self._bypass or not self._calibrators:
+                return False
+            targets: list[tuple[str, str, SessionCalibrator]] = []
+            for s in self._last_sessions:
+                if s.active and s.exe_path in self._calibrators:
+                    targets.append((s.exe_path, s.session_key, self._calibrators[s.exe_path]))
+
+        if not targets:
+            return False
+
+        for exe_path, skey, cal in targets:
+            reading = self._backend.read_peak_and_volume(skey)
+            if reading is None:
+                continue
+            peak, cur_vol = reading
+            interim_vol, final_res = cal.feed(peak, cur_vol)
+
+            if final_res is not None:
+                with self._lock:
+                    entry = self._settings.get_game(exe_path)
+                    if entry is not None:
+                        entry.volume = final_res.volume
+                        entry.measured_raw_db = final_res.measured_raw_db
+                        entry.touch()
+                    self._calibrators.pop(exe_path, None)
+                    self._save_locked()
+                    eff = compute_effective_volume(
+                        final_res.volume,
+                        self._chat_mode,
+                        self._settings.chat_mode_duck_db,
+                        self._settings.min_volume,
+                    )
+                if self._backend.set_volume(skey, eff):
+                    with self._lock:
+                        self._applied_volumes[skey] = eff
+                log.info(
+                    "音量計測完了・固定: %s -> 推定 %.1f dBFS / ミキサー %.1f%%",
+                    os.path.basename(exe_path),
+                    final_res.measured_raw_db,
+                    final_res.volume * 100.0,
+                )
+            elif interim_vol is not None:
+                with self._lock:
+                    eff = compute_effective_volume(
+                        interim_vol,
+                        self._chat_mode,
+                        self._settings.chat_mode_duck_db,
+                        self._settings.min_volume,
+                    )
+                if self._backend.set_volume(skey, eff):
+                    with self._lock:
+                        self._applied_volumes[skey] = eff
+                log.info(
+                    "爆音保護のため先行減衰: %s -> %.0f%%",
+                    os.path.basename(exe_path),
+                    eff * 100.0,
+                )
+
+        with self._lock:
+            return bool(self._calibrators)
+
+    def run_loop(self, stop: threading.Event, ctx: object | None = None) -> None:
+        """trayhost.ThreadWorker 用のメインループ。"""
+        self._backend.initialize()
+        try:
+            self._emit_state()
+            while not stop.is_set():
+                wait_sec = self.step()
+                # wake イベントまたは stop イベントのどちらかが来たら即座に起きる
+                if self._wake.wait(timeout=wait_sec):
+                    self._wake.clear()
+        finally:
+            self.unmute_all_auto_muted()
+            self._backend.close()

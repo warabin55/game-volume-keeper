@@ -1,0 +1,97 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Build single-file executable
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole `
+            --name GameVolumeKeeper `
+            --icon assets/icon.ico `
+            --add-data "assets/icon.ico;assets" `
+            --hidden-import pystray._win32 `
+            --hidden-import comtypes.stream `
+            gvk/__main__.py
+
+      - name: Smoke test executable
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\GameVolumeKeeper.exe" -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($p.ExitCode -ne 2) {
+            throw "Unexpected exit code: $($p.ExitCode)"
+          }
+          $sha = (Get-FileHash "dist\GameVolumeKeeper.exe" -Algorithm SHA256).Hash
+          "$sha  GameVolumeKeeper.exe" | Set-Content -Encoding ascii "dist\GameVolumeKeeper.exe.sha256"
+          "SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/GameVolumeKeeper.exe
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: GameVolumeKeeper-windows-x64
+          path: |
+            dist/GameVolumeKeeper.exe
+            dist/GameVolumeKeeper.exe.sha256
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $sha = $env:SHA256
+          $notes = @"
+          ## GameVolumeKeeper $tag
+
+          Windows 専用のゲーム音量自動調整・記憶・雑談モード・非アクティブ自動ミュート常駐アプリです。
+
+          ### 配布ファイル / Assets
+          - **GameVolumeKeeper.exe**: 単一実行ファイル（Python 環境不要・配置したフォルダに ``data/config.json`` と ``logs/`` を作成して動作します）
+          - **GameVolumeKeeper.exe.sha256**: SHA256 チェックサム
+          - **Source code (zip / tar.gz)**: ソースコードアーカイブ
+
+          ### SHA256
+          ``````
+          $sha  GameVolumeKeeper.exe
+          ``````
+          "@
+          gh release create $tag `
+            dist/GameVolumeKeeper.exe `
+            dist/GameVolumeKeeper.exe.sha256 `
+            --title $tag `
+            --notes $notes `
+            --generate-notes
