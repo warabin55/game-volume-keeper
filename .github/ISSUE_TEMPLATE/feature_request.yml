@@ -1,0 +1,20 @@
+name: Feature Request / 機能要望
+description: 新しい機能や改善案を提案する
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 提案内容 / Proposal
+      description: どのような機能・改善があると嬉しいか記載してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: usecase
+    attributes:
+      label: ユースケース / Use case
+      description: どのような場面で困っている・使いたいかを教えてください。
+    validations:
+      required: false

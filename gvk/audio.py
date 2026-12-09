@@ -1,0 +1,318 @@
+"""Windows WASAPI マルチデバイス対応・低負荷オーディオセッション操作層。
+
+30個以上の仮想オーディオデバイス（VoiceMeeter / VB-Cable 等）がある環境でも
+Audiosrv に負荷をかけないよう、以下の設計を採用する：
+- デバイス列挙（IMMDeviceEnumerator）と IAudioSessionManager2 の取得は 30 秒キャッシュ。
+- PID -> 実行ファイルパス解決は (pid, create_time) 単位でキャッシュ。
+- 計測中の高頻度サンプリング（10Hz）は対象セッションの COM ハンドルだけを読む。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import time
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Any
+
+import comtypes
+import psutil
+from comtypes import CLSCTX_ALL, COMError
+from pycaw.pycaw import (
+    DEVICE_STATE,
+    AudioUtilities,
+    EDataFlow,
+    IAudioMeterInformation,
+    IAudioSessionControl2,
+    IAudioSessionManager2,
+    IMMDeviceEnumerator,
+    ISimpleAudioVolume,
+)
+
+from gvk.config import clamp, normalize_path
+
+log = logging.getLogger(__name__)
+
+# AudioSessionState: 0 = Inactive, 1 = Active, 2 = Expired
+SESSION_STATE_INACTIVE = 0
+SESSION_STATE_ACTIVE = 1
+
+
+@dataclass
+class AudioSessionSnapshot:
+    """1 つのオーディオセッションのスナップショット。"""
+
+    session_key: str  # "{device_id}|{pid}"
+    pid: int
+    exe_path: str
+    exe_name: str
+    display_name: str
+    device_id: str
+    device_name: str
+    volume: float
+    muted: bool
+    active: bool
+
+
+@dataclass
+class _CachedDevice:
+    device_id: str
+    friendly_name: str
+    manager: Any  # IAudioSessionManager2
+
+
+@dataclass
+class _SessionHandle:
+    snapshot: AudioSessionSnapshot
+    simple_volume: Any  # ISimpleAudioVolume
+    meter: Any  # IAudioMeterInformation
+
+
+class WasapiBackend:
+    """単一ワーカースレッド上で使用する WASAPI バックエンド。"""
+
+    def __init__(self, device_refresh_sec: float = 30.0) -> None:
+        self._device_refresh_sec = device_refresh_sec
+        self._devices: list[_CachedDevice] = []
+        self._last_device_refresh: float = 0.0
+        self._pid_cache: dict[int, tuple[float, str, str]] = {}
+        self._handles: dict[str, _SessionHandle] = {}
+        self._com_initialized = False
+
+    def initialize(self) -> None:
+        if not self._com_initialized:
+            comtypes.CoInitialize()
+            self._com_initialized = True
+
+    def close(self) -> None:
+        self._handles.clear()
+        self._devices.clear()
+        if self._com_initialized:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+            self._com_initialized = False
+
+    def invalidate_devices(self) -> None:
+        self._last_device_refresh = 0.0
+
+    def _refresh_devices_if_needed(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._devices and (now - self._last_device_refresh) < self._device_refresh_sec:
+            return
+
+        new_devices: list[_CachedDevice] = []
+        try:
+            enumerator = AudioUtilities.GetDeviceEnumerator()
+            collection = enumerator.EnumAudioEndpoints(
+                EDataFlow.eRender.value,
+                DEVICE_STATE.ACTIVE.value,
+            )
+            count = collection.GetCount()
+            for i in range(count):
+                try:
+                    dev = collection.Item(i)
+                    dev_id = dev.GetId()
+                    friendly = self._get_device_friendly_name(dev, dev_id)
+                    iface = dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None)
+                    mgr = iface.QueryInterface(IAudioSessionManager2)
+                    new_devices.append(
+                        _CachedDevice(
+                            device_id=dev_id,
+                            friendly_name=friendly,
+                            manager=mgr,
+                        )
+                    )
+                except (COMError, OSError):
+                    continue
+        except Exception:
+            log.exception("アクティブな再生デバイスの列挙に失敗しました")
+            return
+
+        self._devices = new_devices
+        self._last_device_refresh = now
+
+    @staticmethod
+    def _get_device_friendly_name(dev: Any, fallback: str) -> str:
+        try:
+            wrapped = AudioUtilities.CreateDevice(dev)
+            if wrapped and wrapped.FriendlyName:
+                return str(wrapped.FriendlyName)
+        except Exception:
+            pass
+        return fallback
+
+    def _resolve_pid(self, pid: int) -> tuple[str, str] | None:
+        """PID から (正規化 exe パス, exe 名) を返す。キャッシュ活用で軽量化。"""
+        if pid <= 0:
+            return None
+        cached = self._pid_cache.get(pid)
+        if cached is not None:
+            ctime, norm_path, exe_name = cached
+            try:
+                proc = psutil.Process(pid)
+                if abs(proc.create_time() - ctime) < 1.0:
+                    return norm_path, exe_name
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                self._pid_cache.pop(pid, None)
+                return None
+
+        try:
+            proc = psutil.Process(pid)
+            exe = proc.exe()
+            ctime = proc.create_time()
+            norm = normalize_path(exe)
+            name = os.path.basename(norm) if norm else proc.name()
+            if norm:
+                self._pid_cache[pid] = (ctime, norm, name)
+                return norm, name
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            return None
+        return None
+
+    def scan_sessions(self) -> list[AudioSessionSnapshot]:
+        """全アクティブ再生デバイス上の音声セッションを列挙しハンドルを更新する。"""
+        self._refresh_devices_if_needed()
+        snapshots: list[AudioSessionSnapshot] = []
+        new_handles: dict[str, _SessionHandle] = {}
+        seen_pids: set[int] = set()
+        com_error_count = 0
+
+        for dev in self._devices:
+            try:
+                enum = dev.manager.GetSessionEnumerator()
+                count = enum.GetCount()
+            except (COMError, OSError):
+                com_error_count += 1
+                continue
+
+            for i in range(count):
+                try:
+                    ctl = enum.GetSession(i)
+                    ctl2 = ctl.QueryInterface(IAudioSessionControl2)
+                    pid = int(ctl2.GetProcessId())
+                    if pid <= 0:
+                        continue
+                    seen_pids.add(pid)
+                    resolved = self._resolve_pid(pid)
+                    if resolved is None:
+                        continue
+                    exe_path, exe_name = resolved
+                    state = int(ctl2.GetState())
+                    vol_iface = ctl.QueryInterface(ISimpleAudioVolume)
+                    meter_iface = ctl.QueryInterface(IAudioMeterInformation)
+                    vol = float(vol_iface.GetMasterVolume())
+                    muted = bool(vol_iface.GetMute())
+                    disp = ""
+                    try:
+                        disp = str(ctl2.GetDisplayName() or "").strip()
+                    except Exception:
+                        pass
+                    if not disp or disp.startswith("@"):
+                        disp = os.path.splitext(exe_name)[0]
+
+                    key = f"{dev.device_id}|{pid}"
+                    snap = AudioSessionSnapshot(
+                        session_key=key,
+                        pid=pid,
+                        exe_path=exe_path,
+                        exe_name=exe_name,
+                        display_name=disp,
+                        device_id=dev.device_id,
+                        device_name=dev.friendly_name,
+                        volume=vol,
+                        muted=muted,
+                        active=(state == SESSION_STATE_ACTIVE),
+                    )
+                    # 同一デバイス・同一 PID に複数セッションがある場合は Active を優先
+                    if key not in new_handles or snap.active:
+                        new_handles[key] = _SessionHandle(
+                            snapshot=snap,
+                            simple_volume=vol_iface,
+                            meter=meter_iface,
+                        )
+                except (COMError, OSError):
+                    continue
+
+        # 終了した PID のキャッシュを掃除
+        if len(self._pid_cache) > 256:
+            for stale_pid in list(self._pid_cache.keys()):
+                if stale_pid not in seen_pids:
+                    self._pid_cache.pop(stale_pid, None)
+
+        # デバイスエラーが多かった場合は次回強制リフレッシュ
+        if com_error_count >= 3:
+            self.invalidate_devices()
+
+        self._handles = new_handles
+        snapshots = [h.snapshot for h in new_handles.values()]
+        return snapshots
+
+    def read_peak_and_volume(self, session_key: str) -> tuple[float, float] | None:
+        """キャッシュ済みセッションハンドルから (peak, current_volume) のみ軽量取得する。"""
+        handle = self._handles.get(session_key)
+        if handle is None:
+            return None
+        try:
+            peak = float(handle.meter.GetPeakValue())
+            vol = float(handle.simple_volume.GetMasterVolume())
+            handle.snapshot.volume = vol
+            return peak, vol
+        except (COMError, OSError):
+            return None
+
+    def set_volume(self, session_key: str, volume: float) -> bool:
+        """指定セッションの Windows 音量ミキサー値を設定する。"""
+        handle = self._handles.get(session_key)
+        if handle is None:
+            return False
+        clamped = clamp(float(volume), 0.005, 1.0)
+        try:
+            current = float(handle.simple_volume.GetMasterVolume())
+            if abs(current - clamped) < 0.002:
+                handle.snapshot.volume = current
+                return True
+            handle.simple_volume.SetMasterVolume(clamped, None)
+            handle.snapshot.volume = clamped
+            return True
+        except (COMError, OSError):
+            return False
+
+    def set_mute(self, session_key: str, muted: bool) -> bool:
+        """指定セッションの Windows 音量ミキサーのミュート状態を設定する。"""
+        handle = self._handles.get(session_key)
+        if handle is None:
+            return False
+        want = bool(muted)
+        try:
+            current = bool(handle.simple_volume.GetMute())
+            if current == want:
+                handle.snapshot.muted = current
+                return True
+            handle.simple_volume.SetMute(1 if want else 0, None)
+            handle.snapshot.muted = want
+            return True
+        except (COMError, OSError):
+            return False
+
+    def get_foreground_info(self) -> tuple[int, str, bool]:
+        """現在のフォアグラウンドウィンドウの (pid, 正規化exeパス, 最小化中か) を返す。"""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return 0, "", False
+            is_minimized = bool(user32.IsIconic(hwnd))
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            fg_pid = int(pid.value)
+            if fg_pid <= 0:
+                return 0, "", is_minimized
+            resolved = self._resolve_pid(fg_pid)
+            fg_exe = resolved[0] if resolved is not None else ""
+            return fg_pid, fg_exe, is_minimized
+        except Exception:
+            return 0, "", False
