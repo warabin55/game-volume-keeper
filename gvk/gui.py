@@ -13,6 +13,7 @@ from trayhost.tk import TkThread
 
 from gvk.config import db_to_linear
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
+from gvk.startup import is_startup_enabled, set_startup_enabled
 
 
 def _format_target_db_label(db: float) -> str:
@@ -84,6 +85,7 @@ class SettingsWindowController:
             "_hotkey_state_var",
             "_live_vol_var",
             "_game_vol_var",
+            "_startup_var",
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
@@ -195,6 +197,17 @@ class SettingsWindowController:
             text="基本設定を適用",
             command=lambda: self._on_apply_global(unlock_all=False),
         ).pack(side=tk.RIGHT)
+
+        # Windows スタートアップ自動起動
+        row4 = ttk.Frame(cfg)
+        row4.pack(fill=tk.X, pady=(6, 0))
+        self._startup_var = tk.BooleanVar(value=is_startup_enabled())
+        ttk.Checkbutton(
+            row4,
+            text="Windows 起動時に自動起動",
+            variable=self._startup_var,
+            command=self._on_toggle_startup,
+        ).pack(side=tk.LEFT)
 
         # --- タブ ---
         nb = ttk.Notebook(win)
@@ -368,6 +381,8 @@ class SettingsWindowController:
         else:
             st = f"状態: 稼働中（アクティブ対象 {snap.managed_active_count}件）"
         self._status_var.set(st)
+        if getattr(self, "_startup_var", None) is not None:
+            self._startup_var.set(is_startup_enabled())
 
         self._chat_btn.config(text=f"雑談モード: {'ON' if snap.chat_mode else 'OFF'}")
         self._bypass_btn.config(text=f"バイパス: {'ON' if snap.bypass else 'OFF'}")
@@ -468,6 +483,15 @@ class SettingsWindowController:
     def _on_toggle_bypass(self) -> None:
         self._engine.toggle_bypass()
         self._apply_snapshot(self._engine.get_snapshot())
+
+    def _on_toggle_startup(self) -> None:
+        desired = bool(self._startup_var.get())
+        try:
+            actual = set_startup_enabled(desired)
+            self._startup_var.set(actual)
+        except OSError as exc:
+            messagebox.showerror("スタートアップ設定エラー", f"設定を変更できませんでした:\n{exc}")
+            self._startup_var.set(is_startup_enabled())
 
     def _on_apply_global(self, unlock_all: bool = False) -> None:
         self._engine.update_global_settings(

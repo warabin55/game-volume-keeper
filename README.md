@@ -44,7 +44,7 @@ Windows 専用の軽量なゲーム音量自動調整・記憶・雑談モード
 1. [Releases](https://github.com/warabin55/game-volume-keeper/releases/latest) から `GameVolumeKeeper.exe` をダウンロードし、任意のフォルダに配置します。
 2. `GameVolumeKeeper.exe` を起動するとタスクトレイに常駐します。
    - 設定ファイルは同じフォルダの `data/config.json`、ログは `logs/game-volume-keeper.log` に保存されます。
-   - スタートアップ登録したい場合は、`shell:startup` フォルダへ `GameVolumeKeeper.exe` のショートカットを作成してください。
+   - Windows 起動時に自動起動したい場合は、トレイメニューまたは設定画面の **「Windows 起動時に自動起動」** を ON にするだけで登録できます（不要時は OFF にしてフォルダごと削除すればアンインストール完了です）。
 
 > **Windows SmartScreen / セキュリティ警告について**
 > 配布している `.exe` は個人開発の未署名バイナリ（GitHub Actions のクリーン環境上で PyInstaller ビルド＋ビルド来歴署名付き）のため、初回起動時に「Windows によって PC が保護されました」と表示される場合があります。警告が出た場合は「詳細情報」→「実行」で起動できます。気になる場合は下の「ソースから実行」手順でご利用ください。

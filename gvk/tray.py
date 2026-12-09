@@ -14,6 +14,7 @@ from trayhost.tk import TkThread
 from gvk.engine import VolumeKeeperEngine
 from gvk.gui import SettingsWindowController
 from gvk.hotkey import HotkeyManager
+from gvk.startup import is_startup_enabled, toggle_startup
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +113,23 @@ def run_tray(project_dir: Path | None = None) -> int:
         engine.toggle_bypass,
         checked=lambda: engine.bypass,
     )
+    def on_toggle_startup() -> None:
+        try:
+            enabled = toggle_startup()
+            if "app" in app_ref:
+                app_ref["app"].notify(
+                    f"Windows 起動時の自動起動を {'ON' if enabled else 'OFF'} にしました",
+                    key=f"startup_{enabled}",
+                )
+        except OSError as exc:
+            log.warning("スタートアップ設定の変更に失敗しました: %s", exc)
+
     app.add_menu("アクティブゲームを再計測", engine.remeasure_active_games)
+    app.add_menu(
+        "Windows 起動時に自動起動",
+        on_toggle_startup,
+        checked=is_startup_enabled,
+    )
     app.add_separator()
 
     try:
