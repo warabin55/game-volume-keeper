@@ -21,7 +21,7 @@ from gvk.hotkey import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, parse_hotkey
 from gvk.normalizer import (
     SessionCalibrator,
     compute_effective_volume,
-    compute_volume_for_raw_db,
+    compute_volume_for_lufs,
 )
 
 
@@ -30,7 +30,7 @@ class FakeAudioBackend:
         self.initialized = False
         self.closed = False
         self.sessions: list[AudioSessionSnapshot] = []
-        self.peaks: dict[str, float] = {}
+        self.levels: dict[str, float] = {}
         self.set_calls: list[tuple[str, float]] = []
         self.mute_calls: list[tuple[str, bool]] = []
         self.foreground: tuple[int, str, bool] = (0, "", False)
@@ -44,12 +44,13 @@ class FakeAudioBackend:
     def scan_sessions(self) -> list[AudioSessionSnapshot]:
         return list(self.sessions)
 
-    def read_peak_and_volume(self, session_key: str) -> tuple[float, float] | None:
+    def retain_captures(self, keys: set[str]) -> None:
+        self.capture_keys = keys
+
+    def read_loudness(self, session_key: str) -> tuple[list[float], float] | None:
         for s in self.sessions:
             if s.session_key == session_key:
-                raw_peak = self.peaks.get(session_key, 0.0)
-                # Windows WASAPI のセッションピークは Pre-Volume（ミキサー適用前）を返す
-                return min(1.0, raw_peak), s.volume
+                return [self.levels.get(session_key, float("-inf"))], s.volume
         return None
 
     def set_volume(self, session_key: str, volume: float) -> bool:
@@ -75,7 +76,7 @@ class FakeAudioBackend:
 def test_config_roundtrip_and_game_detection(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     s = AppSettings(
-        target_db=-20.0,
+        target_lufs=-20.0,
         chat_mode_duck_db=-10.0,
         chat_mode_hotkey="ctrl+alt+v",
         game_dirs=[r"C:\SquareEnix", r"M:\SteamLibrary\steamapps\common"],
@@ -85,13 +86,13 @@ def test_config_roundtrip_and_game_detection(tmp_path: Path) -> None:
             exe_path=r"C:\SquareEnix\FINAL FANTASY XIV - A Realm Reborn\game\ffxiv_dx11.exe",
             display_name="FFXIV",
             volume=0.35,
-            measured_raw_db=-9.5,
+            measured_lufs=-9.5,
         )
     )
     save_settings(cfg_path, s)
     loaded = load_settings(cfg_path)
 
-    assert loaded.target_db == pytest.approx(-20.0)
+    assert loaded.target_lufs == pytest.approx(-20.0)
     assert loaded.chat_mode_duck_db == pytest.approx(-10.0)
     assert loaded.chat_mode_hotkey == "ctrl+alt+v"
 
@@ -112,43 +113,43 @@ def test_config_roundtrip_and_game_detection(tmp_path: Path) -> None:
     assert not ok4 and reason4 == "helper_exe"
 
 
-def test_normalizer_never_boosts_and_calibrates_p90() -> None:
-    # 静かなゲーム（-30 dBFS）は 100% のまま（増幅しない）
-    assert compute_volume_for_raw_db(-30.0, target_db=-18.0) == pytest.approx(1.0)
-    # 爆音ゲーム（0 dBFS）を -18 dBFS に下げる -> 約 0.1259
-    assert compute_volume_for_raw_db(0.0, target_db=-18.0) == pytest.approx(
+def test_normalizer_never_boosts_and_calibrates_lufs() -> None:
+    # 静かなゲーム（-30 LUFS）は 100% のまま（増幅しない）
+    assert compute_volume_for_lufs(-30.0, target_lufs=-18.0) == pytest.approx(1.0)
+    # 爆音ゲーム（0 LUFS）を -18 LUFS に下げる -> 約 0.1259
+    assert compute_volume_for_lufs(0.0, target_lufs=-18.0) == pytest.approx(
         db_to_linear(-18.0), rel=1e-3
     )
 
-    cal = SessionCalibrator(target_db=-18.0, measure_samples=10, silence_threshold=0.01)
+    cal = SessionCalibrator(target_lufs=-18.0, measure_samples=10)
     # 無音はカウントされない
     for _ in range(5):
-        interim, res = cal.feed(0.001, 1.0)
+        interim, res = cal.feed(-80, 1.0)
         assert interim is None and res is None
     assert cal.sample_count == 0
 
-    # 有音 0.5 (-6 dBFS) を 10 サンプル投入 -> -18 - (-6) = -12 dB -> 約 0.251
-    # 途中で音量が下がっても Pre-Volume ピークは 0.5 のままなので正帰還しない
+    # 有音 -6.02 LUFS を 10 サンプル投入 -> -18 - (-6) = -12 dB -> 約 0.251
+    # 途中で音量が下がっても未減衰換算のラウドネスは同じ
     final_res = None
     cur_vol = 1.0
     for _ in range(10):
-        interim, res = cal.feed(0.5, cur_vol)
+        interim, res = cal.feed(-6.02, cur_vol)
         if interim is not None:
             cur_vol = interim
         if res is not None:
             final_res = res
 
     assert final_res is not None
-    assert final_res.measured_raw_db == pytest.approx(-6.02, abs=0.2)
+    assert final_res.measured_lufs == pytest.approx(-6.02, abs=0.2)
     assert final_res.volume == pytest.approx(db_to_linear(-12.0), rel=0.05)
 
-    # 低音量(13%)のまま再計測しても 0.0 dBFS へ張り付かず正しく -6.0 dBFS を計測する
-    cal2 = SessionCalibrator(target_db=-18.0, measure_samples=10, silence_threshold=0.01)
+    # 低音量(13%)のまま再計測しても 0.0 LUFS へ張り付かず正しく -6.0 LUFS を計測する
+    cal2 = SessionCalibrator(target_lufs=-18.0, measure_samples=10)
     res2 = None
     for _ in range(10):
-        _, res2 = cal2.feed(0.5, 0.13)
+        _, res2 = cal2.feed(-6.02, 0.13)
     assert res2 is not None
-    assert res2.measured_raw_db == pytest.approx(-6.02, abs=0.2)
+    assert res2.measured_lufs == pytest.approx(-6.02, abs=0.2)
     assert res2.volume == pytest.approx(db_to_linear(-12.0), rel=0.05)
 
 
@@ -172,7 +173,7 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
     save_settings(
         cfg_path,
         AppSettings(
-            target_db=-18.0,
+            target_lufs=-18.0,
             chat_mode_duck_db=-12.0,
             measure_samples=10,
             game_dirs=[r"C:\SquareEnix"],
@@ -194,7 +195,7 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
         active=True,
     )
     backend.sessions = [sess]
-    backend.peaks["dev1|100"] = 0.5  # -6 dBFS のゲーム音
+    backend.levels["dev1|100"] = -6.02  # -6 LUFS のゲーム音
 
     engine = VolumeKeeperEngine(cfg_path, backend=backend)
 
@@ -204,11 +205,11 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
         wait_s = engine.step(now=t)
         t += wait_s
 
-    # 計測完了後はアイドル待機間隔(2.0s)に戻り、音量が約 25% に固定される
-    assert engine.step(now=t) == pytest.approx(engine.IDLE_INTERVAL_SEC)
+    # 固定後も大きな場面を監視し、音量が約 25% に固定される
+    assert engine.step(now=t) == pytest.approx(engine.MEASURE_INTERVAL_SEC)
     saved_entry = engine.settings.get_game(exe)
     assert saved_entry is not None
-    assert saved_entry.measured_raw_db == pytest.approx(-6.02, abs=0.2)
+    assert saved_entry.measured_lufs == pytest.approx(-6.02, abs=0.2)
     assert sess.volume == pytest.approx(db_to_linear(-12.0), rel=0.05)
 
     # 雑談モード ON -> さらに -12 dB 下がる
@@ -222,12 +223,12 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
     engine.step(now=t + 0.2)
     assert sess.volume == pytest.approx(base_vol, rel=0.02)
 
-    # 手動音量固定した後に target_db を変えても手動固定値は維持される
+    # 手動音量固定した後に target_lufs を変えても手動固定値は維持される
     engine.set_game_volume(exe, 0.42, locked=True)
     engine.step(now=t + 0.3)
     assert sess.volume == pytest.approx(0.42, rel=0.02)
 
-    engine.update_global_settings(target_db=-24.0)
+    engine.update_global_settings(target_lufs=-24.0)
     engine.step(now=t + 0.4)
     assert engine.settings.get_game(exe).volume == pytest.approx(0.42, rel=0.02)
 
@@ -243,15 +244,15 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
     assert engine.settings.get_game(exe).volume == pytest.approx(0.03, rel=0.02)
     assert engine.settings.get_game(exe).locked is True
 
-    # 「この音量を目標基準にする」で新しい target_db を算出し、全ゲームのロックを解除して再計算できる
+    # 「この音量を目標基準にする」で新しい target_lufs を算出し、全ゲームのロックを解除して再計算できる
     new_target = engine.set_target_from_game(exe, unlock_all=True)
     assert new_target is not None
-    # -6.02 dBFS + 20*log10(0.03) ≈ -6.02 - 30.46 = -36.5 dBFS
+    # -6.02 LUFS + 20*log10(0.03) ≈ -6.02 - 30.46 = -36.5 LUFS
     assert new_target == pytest.approx(-36.5, abs=0.3)
     assert engine.settings.get_game(exe).locked is False
 
-    # unlock_all_games=True で target_db を -38 dBFS に下げると約 2.5% へ再計算される
-    engine.update_global_settings(target_db=-38.0, unlock_all_games=True)
+    # unlock_all_games=True で target_lufs を -38 LUFS に下げると約 2.5% へ再計算される
+    engine.update_global_settings(target_lufs=-38.0, unlock_all_games=True)
     engine.step(now=t + 6.5)
     assert sess.volume == pytest.approx(db_to_linear(-38.0 - (-6.02)), rel=0.05)
 
@@ -259,13 +260,13 @@ def test_engine_calibrate_lock_chat_mode_and_restore(tmp_path: Path) -> None:
 def test_engine_mute_when_inactive(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"
     exe = normalize_path(r"C:\YostarGames\AzuPro_JP\AzurPromiliaJP.exe")
-    settings = AppSettings(target_db=-38.0)
+    settings = AppSettings(target_lufs=-38.0)
     settings.upsert_game(
         GameEntry(
             exe_path=exe,
             display_name="azurpromiliajp",
             volume=0.05,
-            measured_raw_db=-9.0,
+            measured_lufs=-9.0,
             enabled=True,
             mute_when_inactive=True,
         )
@@ -292,10 +293,10 @@ def test_engine_mute_when_inactive(tmp_path: Path) -> None:
     backend.sessions = [sess]
     engine = VolumeKeeperEngine(cfg_path, backend=backend)
 
-    # フォアグラウンドが別アプリ -> 自動ミュート & 高速監視間隔(0.2s)
+    # フォアグラウンドが別アプリ -> 自動ミュートとラウドネス監視
     backend.foreground = (999, r"c:\windows\explorer.exe", False)
     wait_s = engine.step(now=10.0)
-    assert wait_s == pytest.approx(engine.FOCUS_INTERVAL_SEC)
+    assert wait_s == pytest.approx(engine.MEASURE_INTERVAL_SEC)
     assert sess.muted is True
 
     # 対象ゲームへフォーカス復帰 -> 即ミュート解除

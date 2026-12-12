@@ -12,7 +12,7 @@ from typing import Callable, Literal
 from trayhost.tk import TkThread
 
 from gvk import __version__, startup, theme
-from gvk.config import db_to_linear, discover_steam_game_dirs, normalize_path
+from gvk.config import discover_steam_game_dirs, normalize_path
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
 from gvk.tutorial import Tutorial, work_area
 from gvk.updater import UpdateInfo
@@ -20,12 +20,8 @@ from gvk.updater import UpdateInfo
 log = logging.getLogger(__name__)
 
 
-def _format_target_db_label(db: float) -> str:
-    """目標 dBFS と標準ゲーム(-12 dBFS)換算の目安ミキサー%を返す。"""
-    est_pct = min(100.0, db_to_linear(min(0.0, db - (-12.0))) * 100.0)
-    if est_pct < 10.0:
-        return f"{db:.0f} dB (目安 {est_pct:.1f}%)"
-    return f"{db:.0f} dB (目安 {est_pct:.0f}%)"
+def _format_target_lufs_label(lufs: float) -> str:
+    return f"{lufs:.1f} LUFS"
 
 
 def _format_pct(vol: float) -> str:
@@ -275,16 +271,16 @@ class SettingsWindowController:
         levels = ttk.Frame(controls)
         levels.pack(side=tk.LEFT, fill=tk.X, expand=True)
         levels.columnconfigure(0, weight=1)
-        self._target_db_var = tk.DoubleVar(win, value=snap.target_db)
+        self._target_lufs_var = tk.DoubleVar(win, value=snap.target_lufs)
         self._duck_db_var = tk.DoubleVar(win, value=snap.chat_mode_duck_db)
-        ttk.Label(levels, text="目標音量 (dBFS)").grid(row=0, column=0, sticky=tk.W)
-        self._target_db_label = ttk.Label(
-            levels, text=_format_target_db_label(snap.target_db), foreground="#88B3FF"
+        ttk.Label(levels, text="目標音量 (LUFS)").grid(row=0, column=0, sticky=tk.W)
+        self._target_lufs_label = ttk.Label(
+            levels, text=_format_target_lufs_label(snap.target_lufs), foreground="#88B3FF"
         )
-        self._target_db_label.grid(row=0, column=1, sticky=tk.E)
+        self._target_lufs_label.grid(row=0, column=1, sticky=tk.E)
         self._target_scale = ttk.Scale(
-            levels, from_=-54.0, to=-6.0, variable=self._target_db_var,
-            command=lambda v: self._target_db_label.config(text=_format_target_db_label(float(v))),
+            levels, from_=-54.0, to=-6.0, variable=self._target_lufs_var,
+            command=lambda v: self._target_lufs_label.config(text=_format_target_lufs_label(float(v))),
         )
         ttk.Label(levels, text="雑談モード減衰量").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
         self._duck_db_label = ttk.Label(
@@ -350,7 +346,7 @@ class SettingsWindowController:
         tree = self._live_tree = self._table(tab, (
             ("name", "アプリ名", 164, tk.W), ("status", "状態", 180, tk.CENTER),
             ("cur_vol", "現在音量", 78, tk.E), ("saved_vol", "記憶音量", 78, tk.E),
-            ("raw_db", "計測ピーク", 92, tk.E), ("device", "出力デバイス", 180, tk.W),
+            ("raw_db", "計測 LUFS", 92, tk.E), ("device", "出力デバイス", 180, tk.W),
         ))
         self._live_map: dict[str, tuple[str, str]] = {}
         tree.bind("<<TreeviewSelect>>", self._on_live_select)
@@ -375,7 +371,7 @@ class SettingsWindowController:
         nb.add(tab, text="記憶済みゲーム一覧")
         tree = self._games_tree = self._table(tab, (
             ("name", "ゲーム名", 178, tk.W), ("enabled", "有効", 52, tk.CENTER),
-            ("vol", "記憶音量", 78, tk.E), ("raw_db", "計測ピーク", 90, tk.E),
+            ("vol", "記憶音量", 78, tk.E), ("raw_db", "計測 LUFS", 90, tk.E),
             ("mode", "方式", 78, tk.CENTER), ("bg_mute", "非アクティブ消音", 118, tk.CENTER),
             ("last_seen", "最終検出", 150, tk.CENTER),
         ))
@@ -503,12 +499,12 @@ class SettingsWindowController:
                 iid = s.session_key
                 desired_live_ids.append(iid)
                 self._live_map[iid] = (s.exe_path, s.display_name)
-                vals = (
+                vals: tuple[str, ...] = (
                     s.display_name,
                     st_text,
                     _format_pct(s.current_volume),
                     _format_pct(s.saved_volume) if s.saved_volume is not None else "-",
-                    f"{s.measured_raw_db:.1f} dB" if s.measured_raw_db is not None else "-",
+                    f"{s.measured_lufs:.1f} LUFS" if s.measured_lufs is not None else "-",
                     s.device_name,
                 )
                 tags = ("odd",) if i % 2 else ()
@@ -534,7 +530,7 @@ class SettingsWindowController:
                     g.display_name,
                     "ON" if g.enabled else "OFF",
                     _format_pct(g.volume),
-                    f"{g.measured_raw_db:.1f} dB" if g.measured_raw_db is not None else "-",
+                    f"{g.measured_lufs:.1f} LUFS" if g.measured_lufs is not None else "-",
                     "手動固定" if g.locked else "自動計測",
                     "ON" if g.mute_when_inactive else "OFF",
                     g.last_seen or "-",
@@ -578,7 +574,7 @@ class SettingsWindowController:
 
     def _on_apply_global(self, unlock_all: bool = False) -> None:
         self._engine.update_global_settings(
-            target_db=round(self._target_db_var.get(), 1),
+            target_lufs=round(self._target_lufs_var.get(), 1),
             chat_mode_duck_db=round(self._duck_db_var.get(), 1),
             chat_mode_hotkey=self._hotkey_var.get().strip(),
             remeasure_hotkey=self._remeasure_var.get().strip(),
@@ -597,8 +593,8 @@ class SettingsWindowController:
                 parent=self._win,
             )
             return
-        self._target_db_var.set(new_target)
-        self._target_db_label.config(text=_format_target_db_label(new_target))
+        self._target_lufs_var.set(new_target)
+        self._target_lufs_label.config(text=_format_target_lufs_label(new_target))
         self._apply_snapshot(self._engine.get_snapshot())
 
     def _selected_live(self) -> tuple[str, str] | None:

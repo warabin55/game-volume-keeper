@@ -29,19 +29,27 @@ A lightweight Windows system-tray application that automatically normalizes per-
 
 ## Key Features
 
-- **Automatic Volume Measurement & Normalization**: Samples active audio frames right after a game launches (default: 6 seconds, P90 representative peak) and attenuates only games exceeding the target level (default: `-38 dBFS`, roughly 5% mixer volume for typical games) via `ISimpleAudioVolume` — no amplification, preserving in-game dynamics, with loud-spike protection.
+- **Automatic loudness measurement**: Measures each game's loudness using ITU-R BS.1770 and lowers the Windows session mixer when the game exceeds the target (default `−34.5 LUFS`). Automatic correction ranges from 0 to −36 dB, with no amplification, playback DSP, or game hooks.
 - **Per-Game Volume Memory**: Saves calibrated and manually adjusted volumes in `data/config.json` and restores them immediately on subsequent launches.
 - **Chat Mode (Ducking)**: Temporarily lowers active game volume (default: `-12 dB`) via tray menu, settings GUI, or global hotkey (default: `Ctrl+Alt+F10`), and restores it when toggled off.
-- **Multi-Device WASAPI Support**: Works across all active playback devices (including VoiceMeeter / VB-Cable) with minimal CPU overhead using a 30-second device cache, 2-second idle polling, and 10Hz sampling only for sessions currently being measured.
+- **Multi-device WASAPI support**: Enumerates sessions across active playback devices, including VoiceMeeter and VB-Cable. Analyzes the target process in memory during measurement and polls for sessions every two seconds when idle.
 - **Auto-Mute When Inactive**: Optionally mute specific games whenever they lose focus or are minimized, and unmute within ~0.2 seconds upon returning to the game (automatically unmuted on bypass or exit).
-- **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target dBFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
+- **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target LUFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
 - **Re-measure Hotkey**: Press `Ctrl+Alt+F11` (default) to instantly re-measure the running game's volume (configurable or disable-able in settings).
 - **Steam Folder Auto-Detection**: Automatically detects Steam libraries; game folders and excluded executable names can be edited from the Folders / Exclusions tab.
 - **First-Run Tutorial**: Guides you through the app on first launch (re-open any time via the Tutorial button in settings).
 
+## How the mixer level is chosen
+
+WASAPI captures the game's process tree at 48 kHz in up to 7.1 channels, with stereo fallback. The meter applies K-weighting to the captured PCM, excludes LFE, and weights surround energy by about +1.5 dB. It calculates 400 ms momentary loudness every 100 ms and integrates blocks using a −70 LUFS absolute gate and a relative gate 10 LU below the absolute-gated mean.
+
+By default, the meter collects 60 blocks above the absolute gate (about six seconds of continuous audio). During this initial measurement, three consecutive blocks more than 6 LU above target can trigger a one-time reduction of up to 3 dB. The mixer then holds its level. Only 30 consecutive blocks (about three seconds) more than 3 LU above target at the saved base volume trigger a downward recalculation. Manual locks take precedence. Chat mode applies its own additional attenuation.
+
+The target is stored as `target_lufs`. Older dBFS targets migrate to the default −34.5 LUFS. Previously measured games are measured again when they produce audio. Saved mixer levels, manual locks, and per-game preferences are retained.
+
 ## Requirements
 
-- Windows 10 / 11
+- Windows 10 / 11. Automatic measurement requires process loopback support (tested on Windows 10 22H2). If capture is unavailable, the app retains the saved mixer level and retries.
 - For running or building from source: Python 3.11+
 
 ## Usage

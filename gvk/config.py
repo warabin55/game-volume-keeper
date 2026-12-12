@@ -8,20 +8,20 @@ import math
 import os
 import re
 import string
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-try:
+if sys.platform == "win32":
     import winreg
-except ImportError:
+else:
     winreg = None
 
-DEFAULT_TARGET_DB = -38.0
+DEFAULT_TARGET_LUFS = -34.5
 DEFAULT_CHAT_DUCK_DB = -12.0
 DEFAULT_MEASURE_SAMPLES = 60  # 10Hz で有音フレーム 60 サンプル（約 6 秒）
 DEFAULT_MIN_VOLUME = 0.005
-DEFAULT_SILENCE_THRESHOLD = 0.01  # -40 dBFS
 DEFAULT_REMEASURE_HOTKEY = "Ctrl+Alt+F11"
 
 # ゲーム以外の常駐・配信・通信・ブラウザ系は既定で除外
@@ -106,7 +106,7 @@ def db_to_linear(db: float) -> float:
 
 
 def linear_to_db(linear: float, floor_db: float = -80.0) -> float:
-    """線形値を dBFS へ変換する。"""
+    """線形ゲインを dB へ変換する。"""
     if linear <= 1e-6:
         return floor_db
     return max(floor_db, 20.0 * math.log10(linear))
@@ -214,9 +214,9 @@ class GameEntry:
     exe_path: str
     display_name: str
     volume: float = 1.0  # 0.005〜1.00
-    measured_raw_db: float | None = None
+    measured_lufs: float | None = None
     enabled: bool = True
-    locked: bool = False  # True: ユーザーが手動固定（目標dB変更で上書きしない）
+    locked: bool = False  # True: ユーザーが手動固定（目標LUFS変更で上書きしない）
     mute_when_inactive: bool = False  # True: 非アクティブ（バックグラウンド）時に自動ミュート
     last_seen: str = ""
 
@@ -228,12 +228,11 @@ class GameEntry:
 class AppSettings:
     """アプリ全体の設定とゲーム別記憶。"""
 
-    target_db: float = DEFAULT_TARGET_DB
+    target_lufs: float = DEFAULT_TARGET_LUFS
     chat_mode_duck_db: float = DEFAULT_CHAT_DUCK_DB
     chat_mode_hotkey: str = "ctrl+alt+f10"
     measure_samples: int = DEFAULT_MEASURE_SAMPLES
     min_volume: float = DEFAULT_MIN_VOLUME
-    silence_threshold: float = DEFAULT_SILENCE_THRESHOLD
     auto_detect_dirs: bool = True
     game_dirs: list[str] = field(default_factory=default_game_dirs)
     ignore_exes: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_EXES))
@@ -331,9 +330,9 @@ def load_settings(config_path: Path) -> AppSettings:
             exe_path=nk,
             display_name=str(v.get("display_name") or os.path.basename(nk)),
             volume=clamp(float(v.get("volume", 1.0)), DEFAULT_MIN_VOLUME, 1.0),
-            measured_raw_db=(
-                float(v["measured_raw_db"])
-                if v.get("measured_raw_db") is not None
+            measured_lufs=(
+                float(v["measured_lufs"])
+                if v.get("measured_lufs") is not None
                 else None
             ),
             enabled=bool(v.get("enabled", True)),
@@ -351,7 +350,7 @@ def load_settings(config_path: Path) -> AppSettings:
         ignore_exes = list(DEFAULT_IGNORE_EXES)
 
     return AppSettings(
-        target_db=clamp(float(raw.get("target_db", DEFAULT_TARGET_DB)), -60.0, -1.0),
+        target_lufs=clamp(float(raw.get("target_lufs", DEFAULT_TARGET_LUFS)), -60.0, -1.0),
         chat_mode_duck_db=clamp(
             float(raw.get("chat_mode_duck_db", DEFAULT_CHAT_DUCK_DB)), -36.0, -1.0
         ),
@@ -360,9 +359,6 @@ def load_settings(config_path: Path) -> AppSettings:
         tutorial_completed=bool(raw.get("tutorial_completed", True)),
         measure_samples=max(10, int(raw.get("measure_samples", DEFAULT_MEASURE_SAMPLES))),
         min_volume=clamp(float(raw.get("min_volume", DEFAULT_MIN_VOLUME)), 0.005, 0.5),
-        silence_threshold=clamp(
-            float(raw.get("silence_threshold", DEFAULT_SILENCE_THRESHOLD)), 0.001, 0.2
-        ),
         auto_detect_dirs=bool(raw.get("auto_detect_dirs", True)),
         game_dirs=[str(x) for x in game_dirs],
         ignore_exes=[str(x) for x in ignore_exes],
@@ -374,14 +370,13 @@ def save_settings(config_path: Path, settings: AppSettings) -> None:
     """設定をアトミックに JSON へ保存する。"""
     config_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "target_db": round(settings.target_db, 2),
+        "target_lufs": round(settings.target_lufs, 2),
         "chat_mode_duck_db": round(settings.chat_mode_duck_db, 2),
         "chat_mode_hotkey": settings.chat_mode_hotkey,
         "remeasure_hotkey": settings.remeasure_hotkey,
         "tutorial_completed": settings.tutorial_completed,
         "measure_samples": settings.measure_samples,
         "min_volume": round(settings.min_volume, 4),
-        "silence_threshold": round(settings.silence_threshold, 4),
         "auto_detect_dirs": settings.auto_detect_dirs,
         "game_dirs": settings.game_dirs,
         "ignore_exes": settings.ignore_exes,

@@ -25,7 +25,7 @@ from gvk.config import (
 from gvk.normalizer import (
     SessionCalibrator,
     compute_effective_volume,
-    compute_volume_for_raw_db,
+    compute_volume_for_lufs,
 )
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,8 @@ class AudioBackendProtocol(Protocol):
     def initialize(self) -> None: ...
     def close(self) -> None: ...
     def scan_sessions(self) -> list[AudioSessionSnapshot]: ...
-    def read_peak_and_volume(self, session_key: str) -> tuple[float, float] | None: ...
+    def read_loudness(self, session_key: str) -> tuple[list[float], float] | None: ...
+    def retain_captures(self, keys: set[str]) -> None: ...
     def set_volume(self, session_key: str, volume: float) -> bool: ...
     def set_mute(self, session_key: str, muted: bool) -> bool: ...
     def get_foreground_info(self) -> tuple[int, str, bool]: ...
@@ -53,7 +54,7 @@ class LiveSessionView:
     device_name: str
     current_volume: float
     saved_volume: float | None
-    measured_raw_db: float | None
+    measured_lufs: float | None
     active: bool
     muted: bool
     auto_muted: bool
@@ -70,7 +71,7 @@ class EngineSnapshot:
     bypass: bool
     measuring_count: int
     managed_active_count: int
-    target_db: float
+    target_lufs: float
     chat_mode_duck_db: float
     chat_mode_hotkey: str
     remeasure_hotkey: str
@@ -107,6 +108,7 @@ class VolumeKeeperEngine:
         self._bypass: bool = False
 
         self._calibrators: dict[str, SessionCalibrator] = {}  # exe_path -> calibrator
+        self._monitors: dict[str, SessionCalibrator] = {}
         self._last_sessions: list[AudioSessionSnapshot] = []
         self._applied_volumes: dict[str, float] = {}  # session_key -> 最後にアプリが適用した音量
         self._pending_volumes: dict[str, float] = {}  # session_key -> target vol (ワーカースレッドで適用)
@@ -128,6 +130,10 @@ class VolumeKeeperEngine:
     def bypass(self) -> bool:
         with self._lock:
             return self._bypass
+
+    def _new_calibrator(self) -> SessionCalibrator:
+        return SessionCalibrator(self._settings.target_lufs, self._settings.measure_samples,
+                                 self._settings.min_volume)
 
     def _save_locked(self) -> None:
         try:
@@ -156,9 +162,9 @@ class VolumeKeeperEngine:
                     if s.active and is_game_exe(s.exe_path, self._settings)[0]
                 )
                 detail = (
-                    f"監視中（対象 {active_games}件 / 目標 {self._settings.target_db:.0f} dB）"
+                    f"監視中（対象 {active_games}件 / 目標 {self._settings.target_lufs:.1f} LUFS）"
                     if active_games > 0
-                    else f"待機中（目標 {self._settings.target_db:.0f} dB）"
+                    else f"待機中（目標 {self._settings.target_lufs:.1f} LUFS）"
                 )
         try:
             self._on_state_change(state, detail)
@@ -219,15 +225,10 @@ class VolumeKeeperEngine:
         with self._lock:
             entry = self._settings.get_game(norm)
             if entry is not None:
-                entry.measured_raw_db = None
+                entry.measured_lufs = None
                 entry.locked = False
                 entry.enabled = True
-            self._calibrators[norm] = SessionCalibrator(
-                target_db=self._settings.target_db,
-                measure_samples=self._settings.measure_samples,
-                min_volume=self._settings.min_volume,
-                silence_threshold=self._settings.silence_threshold,
-            )
+            self._calibrators[norm] = self._new_calibrator()
             self._save_locked()
         log.info("再計測を開始します: %s", norm)
         self._wake.set()
@@ -245,14 +246,9 @@ class VolumeKeeperEngine:
             for path in targets:
                 entry = self._settings.get_game(path)
                 if entry is not None:
-                    entry.measured_raw_db = None
+                    entry.measured_lufs = None
                     entry.locked = False
-                self._calibrators[path] = SessionCalibrator(
-                    target_db=self._settings.target_db,
-                    measure_samples=self._settings.measure_samples,
-                    min_volume=self._settings.min_volume,
-                    silence_threshold=self._settings.silence_threshold,
-                )
+                self._calibrators[path] = self._new_calibrator()
             if targets:
                 self._save_locked()
         if targets:
@@ -310,7 +306,7 @@ class VolumeKeeperEngine:
                     exe_path=norm,
                     display_name=display_name or os.path.splitext(exe_name)[0],
                     volume=1.0,
-                    measured_raw_db=None,
+                    measured_lufs=None,
                     enabled=True,
                     locked=False,
                 )
@@ -318,12 +314,7 @@ class VolumeKeeperEngine:
                 self._settings.upsert_game(entry)
             else:
                 entry.enabled = True
-            self._calibrators[norm] = SessionCalibrator(
-                target_db=self._settings.target_db,
-                measure_samples=self._settings.measure_samples,
-                min_volume=self._settings.min_volume,
-                silence_threshold=self._settings.silence_threshold,
-            )
+            self._calibrators[norm] = self._new_calibrator()
             self._save_locked()
         log.info("管理対象ゲームを追加しました: %s", norm)
         self._wake.set()
@@ -374,7 +365,7 @@ class VolumeKeeperEngine:
                     exe_path=norm,
                     display_name=display_name or os.path.splitext(os.path.basename(norm))[0],
                     volume=1.0,
-                    measured_raw_db=None,
+                    measured_lufs=None,
                     enabled=True,
                     locked=False,
                     mute_when_inactive=bool(mute_when_inactive),
@@ -404,7 +395,7 @@ class VolumeKeeperEngine:
     def update_global_settings(
         self,
         *,
-        target_db: float | None = None,
+        target_lufs: float | None = None,
         chat_mode_duck_db: float | None = None,
         chat_mode_hotkey: str | None = None,
         remeasure_hotkey: str | None = None,
@@ -416,16 +407,18 @@ class VolumeKeeperEngine:
         recalc_count = 0
         locked_skipped = 0
         with self._lock:
-            if target_db is not None:
-                self._settings.target_db = clamp(float(target_db), -60.0, -1.0)
-            if target_db is not None or unlock_all_games:
+            if target_lufs is not None:
+                self._settings.target_lufs = clamp(float(target_lufs), -60.0, -1.0)
+                for cal in self._calibrators.values():
+                    cal.target_lufs = self._settings.target_lufs
+            if target_lufs is not None or unlock_all_games:
                 for entry in self._settings.games.values():
                     if unlock_all_games:
                         entry.locked = False
-                    if not entry.locked and entry.measured_raw_db is not None:
-                        entry.volume = compute_volume_for_raw_db(
-                            entry.measured_raw_db,
-                            self._settings.target_db,
+                    if not entry.locked and entry.measured_lufs is not None:
+                        entry.volume = compute_volume_for_lufs(
+                            entry.measured_lufs,
+                            self._settings.target_lufs,
                             self._settings.min_volume,
                         )
                         recalc_count += 1
@@ -450,10 +443,10 @@ class VolumeKeeperEngine:
             self._save_locked()
             self._queue_reapply_all_locked()
 
-        if target_db is not None or unlock_all_games:
+        if target_lufs is not None or unlock_all_games:
             log.info(
-                "目標音量を %.1f dBFS に更新（再計算: %d件 / 手動固定スキップ: %d件）",
-                self._settings.target_db,
+                "目標音量を %.1f LUFS に更新（再計算: %d件 / 手動固定スキップ: %d件）",
+                self._settings.target_lufs,
                 recalc_count,
                 locked_skipped,
             )
@@ -479,30 +472,25 @@ class VolumeKeeperEngine:
             if entry is None:
                 return
             entry.locked = False
-            if entry.measured_raw_db is not None:
-                entry.volume = compute_volume_for_raw_db(
-                    entry.measured_raw_db,
-                    self._settings.target_db,
+            if entry.measured_lufs is not None:
+                entry.volume = compute_volume_for_lufs(
+                    entry.measured_lufs,
+                    self._settings.target_lufs,
                     self._settings.min_volume,
                 )
                 self._queue_reapply_for_exe_locked(norm, entry.volume)
             else:
-                self._calibrators[norm] = SessionCalibrator(
-                    target_db=self._settings.target_db,
-                    measure_samples=self._settings.measure_samples,
-                    min_volume=self._settings.min_volume,
-                    silence_threshold=self._settings.silence_threshold,
-                )
+                self._calibrators[norm] = self._new_calibrator()
             self._save_locked()
         self._wake.set()
         self._emit_state()
 
     def set_target_from_game(self, exe_path: str, unlock_all: bool = True) -> float | None:
-        """選択ゲームの『計測ピーク + 現在音量』を新しい目標音量(dBFS)として採用する。"""
+        """選択ゲームの『計測ラウドネス + 現在音量』を新しい目標音量(LUFS)として採用する。"""
         norm = normalize_path(exe_path)
         with self._lock:
             entry = self._settings.get_game(norm)
-            if entry is None or entry.measured_raw_db is None:
+            if entry is None or entry.measured_lufs is None:
                 return None
             # 稼働中セッションがあればその現在音量（雑談モード時は基準へ戻す）、なければ記憶音量を使用
             base_vol = entry.volume
@@ -514,11 +502,11 @@ class VolumeKeeperEngine:
                         base_vol = clamp(base_vol / duck, self._settings.min_volume, 1.0)
                     break
             new_target = clamp(
-                round(entry.measured_raw_db + linear_to_db(base_vol), 1),
+                round(entry.measured_lufs + linear_to_db(base_vol), 1),
                 -60.0,
                 -1.0,
             )
-        self.update_global_settings(target_db=new_target, unlock_all_games=unlock_all)
+        self.update_global_settings(target_lufs=new_target, unlock_all_games=unlock_all)
         return new_target
 
     def get_snapshot(self) -> EngineSnapshot:
@@ -533,7 +521,7 @@ class VolumeKeeperEngine:
                     status = "ignored" if reason == "ignored" else "unmanaged"
                 elif entry is not None and not entry.enabled:
                     status = "disabled"
-                elif cal is not None and not cal.is_done:
+                elif cal is not None:
                     status = "measuring"
                     if s.active:
                         managed_active += 1
@@ -552,7 +540,7 @@ class VolumeKeeperEngine:
                         device_name=s.device_name,
                         current_volume=s.volume,
                         saved_volume=(entry.volume if entry else None),
-                        measured_raw_db=(entry.measured_raw_db if entry else None),
+                        measured_lufs=(entry.measured_lufs if entry else None),
                         active=s.active,
                         muted=s.muted,
                         auto_muted=(s.session_key in self._auto_muted_keys),
@@ -569,7 +557,7 @@ class VolumeKeeperEngine:
                         exe_path=g.exe_path,
                         display_name=g.display_name,
                         volume=g.volume,
-                        measured_raw_db=g.measured_raw_db,
+                        measured_lufs=g.measured_lufs,
                         enabled=g.enabled,
                         locked=g.locked,
                         mute_when_inactive=g.mute_when_inactive,
@@ -584,7 +572,7 @@ class VolumeKeeperEngine:
                 bypass=self._bypass,
                 measuring_count=len(self._calibrators),
                 managed_active_count=managed_active,
-                target_db=self._settings.target_db,
+                target_lufs=self._settings.target_lufs,
                 chat_mode_duck_db=self._settings.chat_mode_duck_db,
                 chat_mode_hotkey=self._settings.chat_mode_hotkey,
                 remeasure_hotkey=self._settings.remeasure_hotkey,
@@ -643,7 +631,7 @@ class VolumeKeeperEngine:
             self._last_scan_time = ts
             self._process_scanned_sessions(sessions)
 
-        # 3. 計測中のゲームがある場合のみ 10Hz でピーク取得
+        # 3. 稼働中の管理対象ゲームから PCM のモメンタリ値を取得
         has_active_calibrator = self._step_calibrators()
 
         # 4. 非アクティブ時自動ミュート処理（対象ゲーム稼働時のみ 5Hz で軽量フォーカス判定）
@@ -755,7 +743,7 @@ class VolumeKeeperEngine:
                         entry.touch()
                     # 既に計測済み or 手動固定なら記憶音量を適用（既に適用済みのセッションで
                     # ユーザーが Windows ミキサー側を手動変更した場合は上書きせず学習する）
-                    if entry.measured_raw_db is not None or entry.locked:
+                    if entry.measured_lufs is not None or entry.locked:
                         if s.exe_path not in self._calibrators:
                             eff = compute_effective_volume(
                                 entry.volume,
@@ -793,24 +781,25 @@ class VolumeKeeperEngine:
 
                 # 未計測の新規ゲームが音声出力中ならキャリブレータ開始
                 if s.exe_path in active_exes and s.exe_path not in self._calibrators:
+                    if entry is not None and entry.volume < s.volume:
+                        # 旧版の記憶音量を再計測の開始時にも尊重する。
+                        apply_list.append((s.session_key, compute_effective_volume(
+                            entry.volume, self._chat_mode, self._settings.chat_mode_duck_db,
+                            self._settings.min_volume,
+                        )))
                     if entry is None:
                         entry = GameEntry(
                             exe_path=s.exe_path,
                             display_name=s.display_name,
                             volume=s.volume,
-                            measured_raw_db=None,
+                            measured_lufs=None,
                             enabled=True,
                             locked=False,
                         )
                         entry.touch()
                         self._settings.upsert_game(entry)
                         settings_dirty = True
-                    self._calibrators[s.exe_path] = SessionCalibrator(
-                        target_db=self._settings.target_db,
-                        measure_samples=self._settings.measure_samples,
-                        min_volume=self._settings.min_volume,
-                        silence_threshold=self._settings.silence_threshold,
-                    )
+                    self._calibrators[s.exe_path] = self._new_calibrator()
                     log.info(
                         "新規ゲームの音量計測を開始します: %s (%s)",
                         entry.display_name,
@@ -827,66 +816,71 @@ class VolumeKeeperEngine:
 
     def _step_calibrators(self) -> bool:
         with self._lock:
-            if self._bypass or not self._calibrators:
-                return False
-            targets: list[tuple[str, str, SessionCalibrator]] = []
-            for s in self._last_sessions:
-                if s.active and s.exe_path in self._calibrators:
-                    targets.append((s.exe_path, s.session_key, self._calibrators[s.exe_path]))
-
-        if not targets:
-            return False
-
-        for exe_path, skey, cal in targets:
-            reading = self._backend.read_peak_and_volume(skey)
+            targets: dict[str, AudioSessionSnapshot] = {}
+            for session in self._last_sessions:
+                entry = self._settings.get_game(session.exe_path)
+                if (not self._bypass and session.active and not session.muted and entry
+                        and entry.enabled and not entry.locked):
+                    # 記憶は exe 単位。同一ゲームの複数セッションを重複積算しない。
+                    targets.setdefault(session.exe_path, session)
+            keys = {s.session_key for s in targets.values()}
+            for key in self._monitors.keys() - keys:
+                del self._monitors[key]
+        self._backend.retain_captures(keys)
+        has_capture = False
+        for exe, session in targets.items():
+            key = session.session_key
+            with self._lock:
+                initial = self._calibrators.get(exe)
+                entry = self._settings.get_game(exe)
+                if not entry or (initial is None and entry.measured_lufs is None):
+                    continue
+                if initial is not None:
+                    self._monitors.pop(key, None)
+                    cal = initial
+                else:
+                    if key not in self._monitors:
+                        self._monitors[key] = self._new_calibrator()
+                    cal = self._monitors[key]
+            reading = self._backend.read_loudness(key)
             if reading is None:
+                cal.feed(float("-inf"), 1.0)
                 continue
-            peak, cur_vol = reading
-            interim_vol, final_res = cal.feed(peak, cur_vol)
-
-            if final_res is not None:
-                with self._lock:
-                    entry = self._settings.get_game(exe_path)
-                    if entry is not None:
-                        entry.volume = final_res.volume
-                        entry.measured_raw_db = final_res.measured_raw_db
+            levels, current = reading
+            has_capture = True
+            with self._lock:
+                if (self._bypass or not entry.enabled or entry.locked
+                        or self._settings.get_game(exe) is not entry
+                        or self._calibrators.get(exe) is not initial):
+                    continue
+                cal.target_lufs = self._settings.target_lufs
+                monitoring = initial is None
+                if monitoring and abs(current - self._applied_volumes.get(key, current)) >= 0.008:
+                    # 次のスキャンでユーザーのミキサー変更を学習する。
+                    self._monitors.pop(key, None)
+                    continue
+                volume = entry.volume if monitoring else current
+                for level in levels:
+                    guard, result = cal.feed(level, volume, monitoring=monitoring)
+                    if result is not None:
+                        entry.volume = result.volume
+                        entry.measured_lufs = result.measured_lufs
                         entry.touch()
-                    self._calibrators.pop(exe_path, None)
-                    self._save_locked()
-                    eff = compute_effective_volume(
-                        final_res.volume,
-                        self._chat_mode,
-                        self._settings.chat_mode_duck_db,
-                        self._settings.min_volume,
-                    )
-                if self._backend.set_volume(skey, eff):
-                    with self._lock:
-                        self._applied_volumes[skey] = eff
-                log.info(
-                    "音量計測完了・固定: %s -> 推定 %.1f dBFS / ミキサー %.1f%%",
-                    os.path.basename(exe_path),
-                    final_res.measured_raw_db,
-                    final_res.volume * 100.0,
-                )
-            elif interim_vol is not None:
-                with self._lock:
-                    eff = compute_effective_volume(
-                        interim_vol,
-                        self._chat_mode,
-                        self._settings.chat_mode_duck_db,
-                        self._settings.min_volume,
-                    )
-                if self._backend.set_volume(skey, eff):
-                    with self._lock:
-                        self._applied_volumes[skey] = eff
-                log.info(
-                    "爆音保護のため先行減衰: %s -> %.0f%%",
-                    os.path.basename(exe_path),
-                    eff * 100.0,
-                )
-
-        with self._lock:
-            return bool(self._calibrators)
+                        self._calibrators.pop(exe, None)
+                        self._save_locked()
+                        self._queue_reapply_for_exe_locked(exe, entry.volume)
+                        effective = self._pending_volumes.pop(key)
+                        log.info("音量確定: %s / %.1f LUFS / ミキサー %.1f%%",
+                                 entry.display_name, entry.measured_lufs, entry.volume * 100)
+                    elif guard is not None:
+                        # 先行減衰は現在の実効音量に対する一度限りの操作。
+                        effective = guard
+                    else:
+                        continue
+                    if self._backend.set_volume(key, effective):
+                        self._applied_volumes[key] = effective
+                    break
+        return has_capture
 
     def run_loop(self, stop: threading.Event, ctx: object | None = None) -> None:
         """trayhost.ThreadWorker 用のメインループ。"""

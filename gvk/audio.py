@@ -4,7 +4,7 @@
 Audiosrv に負荷をかけないよう、以下の設計を採用する：
 - デバイス列挙（IMMDeviceEnumerator）と IAudioSessionManager2 の取得は 30 秒キャッシュ。
 - PID -> 実行ファイルパス解決は (pid, create_time) 単位でキャッシュ。
-- 計測中の高頻度サンプリング（10Hz）は対象セッションの COM ハンドルだけを読む。
+- 計測・監視には対象 PID のプロセスループバックだけを使う。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import math
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -19,19 +20,21 @@ from typing import Any
 
 import comtypes
 import psutil
+import numpy as np
 from comtypes import CLSCTX_ALL, COMError
 from pycaw.pycaw import (
     DEVICE_STATE,
     AudioUtilities,
     EDataFlow,
-    IAudioMeterInformation,
     IAudioSessionControl2,
     IAudioSessionManager2,
-    IMMDeviceEnumerator,
     ISimpleAudioVolume,
 )
 
 from gvk.config import clamp, normalize_path
+
+from gvk.loopback import ProcessLoopback
+from gvk.loudness import LoudnessMeter
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +70,14 @@ class _CachedDevice:
 class _SessionHandle:
     snapshot: AudioSessionSnapshot
     simple_volume: Any  # ISimpleAudioVolume
-    meter: Any  # IAudioMeterInformation
+
+
+@dataclass
+class _Measurement:
+    stream: ProcessLoopback
+    meter: LoudnessMeter | None = None
+    last_volume: float | None = None
+    last_pcm_time: float = 0.0
 
 
 class WasapiBackend:
@@ -80,6 +90,8 @@ class WasapiBackend:
         self._pid_cache: dict[int, tuple[float, str, str]] = {}
         self._handles: dict[str, _SessionHandle] = {}
         self._com_initialized = False
+        self._captures: dict[str, _Measurement] = {}
+        self._retry_after: dict[str, float] = {}
 
     def initialize(self) -> None:
         if not self._com_initialized:
@@ -87,6 +99,7 @@ class WasapiBackend:
             self._com_initialized = True
 
     def close(self) -> None:
+        self.retain_captures(set())
         self._handles.clear()
         self._devices.clear()
         if self._com_initialized:
@@ -203,7 +216,6 @@ class WasapiBackend:
                     exe_path, exe_name = resolved
                     state = int(ctl2.GetState())
                     vol_iface = ctl.QueryInterface(ISimpleAudioVolume)
-                    meter_iface = ctl.QueryInterface(IAudioMeterInformation)
                     vol = float(vol_iface.GetMasterVolume())
                     muted = bool(vol_iface.GetMute())
                     disp = ""
@@ -232,7 +244,6 @@ class WasapiBackend:
                         new_handles[key] = _SessionHandle(
                             snapshot=snap,
                             simple_volume=vol_iface,
-                            meter=meter_iface,
                         )
                 except (COMError, OSError):
                     continue
@@ -251,17 +262,50 @@ class WasapiBackend:
         snapshots = [h.snapshot for h in new_handles.values()]
         return snapshots
 
-    def read_peak_and_volume(self, session_key: str) -> tuple[float, float] | None:
-        """キャッシュ済みセッションハンドルから (peak, current_volume) のみ軽量取得する。"""
+    def retain_captures(self, keys: set[str]) -> None:
+        for key in self._captures.keys() - keys:
+            self._captures.pop(key).stream.close()
+        for key in self._retry_after.keys() - keys:
+            del self._retry_after[key]
+
+    def read_loudness(self, session_key: str) -> tuple[list[float], float] | None:
+        """ミキサー適用後の PCM を、安定したセッション音量で未減衰に戻す。"""
+        now = time.monotonic()
         handle = self._handles.get(session_key)
-        if handle is None:
+        if handle is None or now < self._retry_after.get(session_key, 0):
             return None
+        capture = self._captures.get(session_key)
+        if capture is None:
+            capture = _Measurement(ProcessLoopback(handle.snapshot.pid))
+            self._captures[session_key] = capture
         try:
-            peak = float(handle.meter.GetPeakValue())
+            if capture.stream.error is not None:
+                raise capture.stream.error
             vol = float(handle.simple_volume.GetMasterVolume())
-            handle.snapshot.volume = vol
-            return peak, vol
-        except (COMError, OSError):
+            muted = handle.simple_volume.GetMute()
+            packets, gap = capture.stream.read()
+            # 音量切替をまたぐバッファには異なるゲインが混在するため捨てる。
+            if vol != capture.last_volume or muted or vol <= 0:
+                capture.last_volume = vol
+                capture.meter = None
+                return [-math.inf], vol
+            if not packets:
+                if now - capture.last_pcm_time > 0.4:
+                    capture.meter = None
+                    return [-math.inf], vol
+                return [], vol
+            capture.last_pcm_time = now
+            if capture.meter is None or gap:
+                capture.meter = LoudnessMeter(capture.stream.mask)
+                levels = [-math.inf]
+            else:
+                levels = []
+            levels.extend(capture.meter.feed(np.concatenate(packets) / vol))
+            return levels, vol
+        except (COMError, OSError, ValueError) as exc:
+            log.warning("ラウドネス計測を30秒後に再試行します: %s", exc)
+            self._captures.pop(session_key).stream.close()
+            self._retry_after[session_key] = now + 30
             return None
 
     def set_volume(self, session_key: str, volume: float) -> bool:
