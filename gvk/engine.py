@@ -73,6 +73,7 @@ class EngineSnapshot:
     target_db: float
     chat_mode_duck_db: float
     chat_mode_hotkey: str
+    remeasure_hotkey: str
     auto_detect_dirs: bool
     game_dirs: list[str]
     ignore_exes: list[str]
@@ -406,12 +407,12 @@ class VolumeKeeperEngine:
         target_db: float | None = None,
         chat_mode_duck_db: float | None = None,
         chat_mode_hotkey: str | None = None,
+        remeasure_hotkey: str | None = None,
         auto_detect_dirs: bool | None = None,
         game_dirs: list[str] | None = None,
         ignore_exes: list[str] | None = None,
         unlock_all_games: bool = False,
     ) -> None:
-        hotkey_changed_to: str | None = None
         recalc_count = 0
         locked_skipped = 0
         with self._lock:
@@ -435,10 +436,9 @@ class VolumeKeeperEngine:
                     float(chat_mode_duck_db), -36.0, -1.0
                 )
             if chat_mode_hotkey is not None:
-                new_hk = chat_mode_hotkey.strip()
-                if new_hk != self._settings.chat_mode_hotkey:
-                    self._settings.chat_mode_hotkey = new_hk
-                    hotkey_changed_to = new_hk
+                self._settings.chat_mode_hotkey = chat_mode_hotkey.strip()
+            if remeasure_hotkey is not None:
+                self._settings.remeasure_hotkey = remeasure_hotkey.strip()
             if auto_detect_dirs is not None:
                 self._settings.auto_detect_dirs = bool(auto_detect_dirs)
             if game_dirs is not None:
@@ -458,13 +458,18 @@ class VolumeKeeperEngine:
                 locked_skipped,
             )
 
-        if hotkey_changed_to is not None and self._on_hotkey_change is not None:
+        if (chat_mode_hotkey is not None or remeasure_hotkey is not None) and self._on_hotkey_change:
             try:
-                self._on_hotkey_change(hotkey_changed_to)
+                self._on_hotkey_change(self._settings.chat_mode_hotkey)
             except Exception:
                 log.exception("ホットキー更新コールバックで例外が発生しました")
         self._wake.set()
         self._emit_state()
+
+    def complete_tutorial(self) -> None:
+        with self._lock:
+            self._settings.tutorial_completed = True
+            self._save_locked()
 
     def unlock_game(self, exe_path: str) -> None:
         """手動固定を解除し、計測済みデータがあれば現在の目標音量で再計算する。"""
@@ -582,6 +587,7 @@ class VolumeKeeperEngine:
                 target_db=self._settings.target_db,
                 chat_mode_duck_db=self._settings.chat_mode_duck_db,
                 chat_mode_hotkey=self._settings.chat_mode_hotkey,
+                remeasure_hotkey=self._settings.remeasure_hotkey,
                 auto_detect_dirs=self._settings.auto_detect_dirs,
                 game_dirs=list(self._settings.game_dirs),
                 ignore_exes=list(self._settings.ignore_exes),

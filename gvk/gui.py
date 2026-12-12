@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import logging
 import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Callable
+from typing import Callable, Literal
 
 from trayhost.tk import TkThread
 
-from gvk import __version__
-from gvk.config import db_to_linear
+from gvk import __version__, startup, theme
+from gvk.config import db_to_linear, discover_steam_game_dirs, normalize_path
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
-from gvk.startup import is_startup_enabled, set_startup_enabled
+from gvk.tutorial import Tutorial, work_area
 from gvk.updater import UpdateInfo
 
 
@@ -32,7 +31,8 @@ def _format_pct(vol: float) -> str:
         return f"{pct:.1f}%"
     return f"{pct:.0f}%"
 
-log = logging.getLogger(__name__)
+
+Column = tuple[str, str, int, Literal["w", "center", "e"]]
 
 _STATUS_LABEL = {
     "measuring": "計測中",
@@ -53,23 +53,42 @@ class SettingsWindowController:
         get_hotkey_status: Callable[[], bool] | None = None,
         get_update_info: Callable[[], UpdateInfo | None] | None = None,
         on_check_update: Callable[[], None] | None = None,
+        get_remeasure_status: Callable[[], bool] | None = None,
+        on_exit_app: Callable[[], None] | None = None,
     ) -> None:
         self._tk = tk_thread
         self._engine = engine
         self._get_hotkey_status = get_hotkey_status
+        self._get_remeasure_status = get_remeasure_status
+        self._on_exit_app = on_exit_app
+        self._dialog: tk.Toplevel | None = None
+        self._key_states: list[ttk.Label] = []
+        self._tutorial: Tutorial | None = None
         self._get_update_info = get_update_info
         self._on_check_update = on_check_update
         self._win: tk.Toplevel | None = None
         self._after_id: str | None = None
         self._refreshing_ui: bool = False
 
-    def open(self) -> None:
-        self._tk.call(self._open_on_tk)
+    def open(self, start_tutorial: bool = False) -> None:
+        self._tk.call(lambda root: self._open_on_tk(root, start_tutorial))
+
+    def refresh(self) -> None:
+        def apply(_root: tk.Tk) -> None:
+            if self._win is not None:
+                self._apply_snapshot(self._engine.get_snapshot())
+
+        self._tk.call(apply)
 
     def close(self) -> None:
-        self._tk.call(self._close_on_tk)
+        # TkThread.stop より先にウィンドウと変数を Tk スレッド上で解放する。
+        self._tk.call(self._close_on_tk).result(timeout=3.0)
 
     def _close_on_tk(self, _root: tk.Tk) -> None:
+        if self._tutorial is not None:
+            self._tutorial.close()
+            self._tutorial = None
+        self._cancel_close()
         if self._win is not None:
             try:
                 if self._after_id is not None:
@@ -82,26 +101,24 @@ class SettingsWindowController:
             except Exception:
                 pass
             self._win = None
-        # Tk スレッド上で Variable 参照を解放し、終了時の MainThread GC 警告を防ぐ
-        for attr in (
-            "_status_var",
-            "_target_db_var",
-            "_duck_db_var",
-            "_hotkey_var",
-            "_hotkey_state_var",
-            "_live_vol_var",
-            "_game_vol_var",
-            "_startup_var",
-            "_update_status_var",
-        ):
-            if hasattr(self, attr):
-                setattr(self, attr, None)
+        # 破棄済みの子ウィジェットも Tcl インタープリターを参照する。
+        # TkThread 終了後にメインスレッドで最後の参照が外れないよう、ここで解放する。
+        self._key_states.clear()
+        for name, value in vars(self).items():
+            if isinstance(value, (tk.Misc, tk.Variable)):
+                setattr(self, name, None)
 
-    def _open_on_tk(self, root: tk.Tk) -> None:
+    def _open_on_tk(self, root: tk.Tk, start_tutorial: bool = False) -> None:
         if self._win is not None and self._win.winfo_exists():
             self._win.deiconify()
             self._win.lift()
-            self._win.focus_force()
+            if self._dialog is not None:
+                self._dialog.lift()
+                self._dialog.focus_set()
+            elif start_tutorial:
+                self._start_tutorial()
+            else:
+                self._win.focus_force()
             return
 
         win = tk.Toplevel(root)
@@ -116,239 +133,267 @@ class SettingsWindowController:
                 except Exception:
                     pass
                 break
-        win.geometry("860x620")
-        win.minsize(760, 520)
-        win.protocol("WM_DELETE_WINDOW", lambda: self._close_on_tk(root))
+        win.withdraw()
+        win.protocol("WM_DELETE_WINDOW", lambda: self._confirm_close(root))
         self._win = win
-
+        theme.apply_theme(win)
         self._build_ui(win)
+        self._tutorial = Tutorial(win, self._notebook, {
+            "target": self._target_scale, "chat": self._chat_btn,
+            "remeasure": self._remeasure_btn, "mute": self._mute_btn, "folders": self._steam_btn,
+        }, self._engine.complete_tutorial)
         self._refresh_ui()
+        win.update_idletasks()
+        width = max(880, win.winfo_reqwidth())
+        height = max(550, win.winfo_reqheight())
+        win.minsize(width, height)
+        win.geometry(f"{max(width, 1000)}x{max(height, 675)}")
+        theme.dark_titlebar(win)
+        win.deiconify()
+        if start_tutorial:
+            self._start_tutorial()
+
+    def _start_tutorial(self) -> None:
+        if self._tutorial:
+            snap = self._engine.get_snapshot()
+            self._tutorial.start(snap.chat_mode_hotkey, snap.remeasure_hotkey)
+
+    def _cancel_close(self) -> None:
+        if self._dialog is not None:
+            self._dialog.destroy()
+            self._dialog = None
+            if self._win:
+                self._win.focus_set()
+
+    def _confirm_close(self, root: tk.Tk) -> None:
+        win = self._win
+        if win is None:
+            return
+        if self._dialog:
+            self._dialog.lift()
+            return
+        if self._tutorial:
+            self._tutorial.close()
+        dialog = self._dialog = tk.Toplevel(win, bg=theme.BG)
+        dialog.withdraw()
+        dialog.title("GameVolumeKeeper")
+        if icon := win.iconbitmap():
+            dialog.iconbitmap(icon)
+        dialog.transient(win)
+        dialog.resizable(False, False)
+        dialog.protocol("WM_DELETE_WINDOW", self._cancel_close)
+        dialog.bind("<Escape>", lambda _event: self._cancel_close())
+        panel = ttk.Frame(dialog, padding=20)
+        panel.pack(fill=tk.BOTH, padx=1, pady=1)
+        ttk.Label(panel, text="設定画面を閉じますか？", style="Heading.TLabel").pack(anchor=tk.W)
+        ttk.Label(panel, text="トレイに最小化すると、ゲームの音量調整を続けます。",
+                  style="Muted.TLabel").pack(anchor=tk.W, pady=(5, 16))
+        enabled = tk.BooleanVar(dialog, value=startup.is_startup_enabled())
+        ttk.Checkbutton(panel, text="Windows 起動時に自動起動（次回自動起動）",
+                        variable=enabled).pack(anchor=tk.W)
+        bar = ttk.Frame(panel)
+        bar.pack(fill=tk.X, pady=(22, 0))
+        minimize = ttk.Button(bar, text="トレイに最小化", style="Primary.TButton",
+                              command=lambda: self._accept_close(root, enabled.get(), False))
+        minimize.pack(side=tk.LEFT)
+        ttk.Button(bar, text="アプリを終了", style="Danger.TButton",
+                   command=lambda: self._accept_close(root, enabled.get(), True)).pack(
+                       side=tk.LEFT, padx=10)
+        ttk.Button(bar, text="キャンセル", command=self._cancel_close).pack(side=tk.RIGHT)
+        theme.dark_titlebar(dialog)
+        x, y = win.winfo_rootx(), win.winfo_rooty()
+        w, h = win.winfo_width(), win.winfo_height()
+        left, top, right, bottom = work_area(win, (x, y, x + w, y + h))
+        dw, dh = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = max(left, min(x + (w - dw) // 2, right - dw))
+        y = max(top + 32, min(y + (h - dh) // 2, bottom - dh))
+        dialog.geometry(f"+{x}+{y}")
+        dialog.deiconify()
+        dialog.grab_set()
+        minimize.focus_set()
+
+    def _accept_close(self, root: tk.Tk, enabled: bool, exit_app: bool) -> None:
+        try:
+            if enabled != startup.is_startup_enabled():
+                startup.set_startup_enabled(enabled)
+        except OSError as exc:
+            messagebox.showerror("自動起動の設定エラー", f"変更を保存できませんでした。\n{exc}",
+                                 parent=self._dialog or root)
+            return
+        self._close_on_tk(root)
+        if exit_app and self._on_exit_app:
+            self._on_exit_app()
 
     def _build_ui(self, win: tk.Toplevel) -> None:
         snap = self._engine.get_snapshot()
 
-        # --- 上部ステータス・クイック操作バー ---
-        top = ttk.Frame(win, padding=(12, 10, 12, 6))
+        top = ttk.Frame(win, style="Page.TFrame", padding=(18, 14))
         top.pack(fill=tk.X)
+        ttk.Label(top, text="GameVolumeKeeper", style="Title.TLabel").pack(side=tk.LEFT)
+        self._status_var = tk.StringVar(win)
+        self._badge = ttk.Label(top, textvariable=self._status_var, padding=(10, 5))
+        self._badge.pack(side=tk.LEFT, padx=14)
+        self._bypass_btn = ttk.Button(top, command=self._on_toggle_bypass)
+        self._bypass_btn.pack(side=tk.RIGHT)
+        ttk.Button(top, text="チュートリアル", command=self._start_tutorial).pack(
+            side=tk.RIGHT, padx=8)
+        self._chat_btn = ttk.Button(top, command=self._on_toggle_chat)
+        self._chat_btn.pack(side=tk.RIGHT)
 
-        self._status_var = tk.StringVar(value="")
-        ttk.Label(top, textvariable=self._status_var, font=("Yu Gothic UI", 11, "bold")).pack(
-            side=tk.LEFT
-        )
-
-        self._bypass_btn = ttk.Button(top, text="バイパス: OFF", command=self._on_toggle_bypass)
-        self._bypass_btn.pack(side=tk.RIGHT, padx=(6, 0))
-
-        self._chat_btn = ttk.Button(top, text="雑談モード: OFF", command=self._on_toggle_chat)
-        self._chat_btn.pack(side=tk.RIGHT, padx=(6, 0))
-
-        # --- グローバル設定 ---
-        cfg = ttk.LabelFrame(win, text="基本設定", padding=(12, 8))
-        cfg.pack(fill=tk.X, padx=12, pady=(0, 8))
-
-        # 目標音量 dB
-        row1 = ttk.Frame(cfg)
-        row1.pack(fill=tk.X, pady=2)
-        ttk.Label(row1, text="目標音量 (dBFS):", width=20).pack(side=tk.LEFT)
-        self._target_db_var = tk.DoubleVar(value=snap.target_db)
-        self._target_db_label = ttk.Label(
-            row1, text=_format_target_db_label(snap.target_db), width=20
-        )
-        target_scale = ttk.Scale(
-            row1,
-            from_=-54.0,
-            to=-6.0,
-            variable=self._target_db_var,
-            command=lambda v: self._target_db_label.config(
-                text=_format_target_db_label(float(v))
-            ),
-        )
-        target_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
-        target_scale.bind("<ButtonRelease-1>", lambda _e: self._on_apply_global(unlock_all=False))
-        self._target_db_label.pack(side=tk.LEFT)
-
-        # 雑談モード減衰量 dB
-        row2 = ttk.Frame(cfg)
-        row2.pack(fill=tk.X, pady=2)
-        ttk.Label(row2, text="雑談モード減衰量:", width=20).pack(side=tk.LEFT)
-        self._duck_db_var = tk.DoubleVar(value=snap.chat_mode_duck_db)
-        self._duck_db_label = ttk.Label(
-            row2, text=f"{snap.chat_mode_duck_db:+.0f} dB", width=20
-        )
-        duck_scale = ttk.Scale(
-            row2,
-            from_=-30.0,
-            to=-3.0,
-            variable=self._duck_db_var,
-            command=lambda v: self._duck_db_label.config(text=f"{float(v):+.0f} dB"),
-        )
-        duck_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
-        duck_scale.bind("<ButtonRelease-1>", lambda _e: self._on_apply_global(unlock_all=False))
-        self._duck_db_label.pack(side=tk.LEFT)
-
-        # ホットキー & 保存ボタン
-        row3 = ttk.Frame(cfg)
-        row3.pack(fill=tk.X, pady=(4, 0))
-        ttk.Label(row3, text="雑談モードホットキー:", width=20).pack(side=tk.LEFT)
-        self._hotkey_var = tk.StringVar(value=snap.chat_mode_hotkey)
-        ttk.Entry(row3, textvariable=self._hotkey_var, width=20).pack(side=tk.LEFT, padx=(6, 8))
-        self._hotkey_state_var = tk.StringVar(value="")
-        ttk.Label(row3, textvariable=self._hotkey_state_var).pack(side=tk.LEFT)
-        ttk.Button(
-            row3,
-            text="全ゲームへ適用(固定解除)",
-            command=lambda: self._on_apply_global(unlock_all=True),
-        ).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(
-            row3,
-            text="基本設定を適用",
-            command=lambda: self._on_apply_global(unlock_all=False),
-        ).pack(side=tk.RIGHT)
-
-        # Windows スタートアップ自動起動 & アップデート確認
-        row4 = ttk.Frame(cfg)
-        row4.pack(fill=tk.X, pady=(6, 0))
-        self._startup_var = tk.BooleanVar(value=is_startup_enabled())
-        ttk.Checkbutton(
-            row4,
-            text="Windows 起動時に自動起動",
-            variable=self._startup_var,
-            command=self._on_toggle_startup,
-        ).pack(side=tk.LEFT)
-
+        cfg = theme.card(win)
+        cfg.pack(fill=tk.X, padx=18, pady=(0, 14))
+        header = ttk.Frame(cfg)
+        header.pack(fill=tk.X, padx=16, pady=(12, 6))
+        ttk.Label(header, text="基本設定", style="Heading.TLabel").pack(side=tk.LEFT)
+        self._update_status_var = tk.StringVar(win, value=f"v{__version__}")
         if self._on_check_update is not None:
             self._update_btn = ttk.Button(
-                row4, text="アップデート確認", command=self._on_check_update
+                header, text="アップデート確認", command=self._on_check_update
             )
             self._update_btn.pack(side=tk.RIGHT)
-        self._update_status_var = tk.StringVar(value=f"v{__version__}")
-        ttk.Label(row4, textvariable=self._update_status_var).pack(side=tk.RIGHT, padx=(0, 8))
+        ttk.Label(header, textvariable=self._update_status_var, style="Muted.TLabel").pack(
+            side=tk.RIGHT, padx=10)
 
-        # --- タブ ---
-        nb = ttk.Notebook(win)
-        nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
+        controls = ttk.Frame(cfg)
+        controls.pack(fill=tk.X, padx=16)
+        levels = ttk.Frame(controls)
+        levels.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        levels.columnconfigure(0, weight=1)
+        self._target_db_var = tk.DoubleVar(win, value=snap.target_db)
+        self._duck_db_var = tk.DoubleVar(win, value=snap.chat_mode_duck_db)
+        ttk.Label(levels, text="目標音量 (dBFS)").grid(row=0, column=0, sticky=tk.W)
+        self._target_db_label = ttk.Label(
+            levels, text=_format_target_db_label(snap.target_db), foreground="#88B3FF"
+        )
+        self._target_db_label.grid(row=0, column=1, sticky=tk.E)
+        self._target_scale = ttk.Scale(
+            levels, from_=-54.0, to=-6.0, variable=self._target_db_var,
+            command=lambda v: self._target_db_label.config(text=_format_target_db_label(float(v))),
+        )
+        ttk.Label(levels, text="雑談モード減衰量").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
+        self._duck_db_label = ttk.Label(
+            levels, text=f"{snap.chat_mode_duck_db:+.0f} dB", foreground="#88B3FF"
+        )
+        self._duck_db_label.grid(row=2, column=1, sticky=tk.E, pady=(6, 0))
+        duck_scale = ttk.Scale(
+            levels, from_=-30.0, to=-3.0, variable=self._duck_db_var,
+            command=lambda v: self._duck_db_label.config(text=f"{float(v):+.0f} dB"),
+        )
+        for row, scale in ((1, self._target_scale), (3, duck_scale)):
+            scale.grid(row=row, column=0, columnspan=2, sticky=tk.EW, pady=2)
+            scale.bind("<ButtonRelease-1>", lambda _e: self._on_apply_global())
 
+        keys = ttk.Frame(controls)
+        keys.pack(side=tk.RIGHT, padx=(30, 0))
+        self._hotkey_var = tk.StringVar(win, value=snap.chat_mode_hotkey)
+        self._remeasure_var = tk.StringVar(win, value=snap.remeasure_hotkey)
+        for i, (title, var) in enumerate((
+            ("雑談ホットキー", self._hotkey_var), ("再計測ホットキー", self._remeasure_var)
+        )):
+            ttk.Label(keys, text=title).grid(row=i, column=0, sticky=tk.W)
+            ttk.Entry(keys, textvariable=var, width=19, font=("Segoe UI", 10)).grid(
+                row=i, column=1, padx=10, pady=5)
+            state = ttk.Label(keys, width=9, anchor=tk.E)
+            state.grid(row=i, column=2, sticky=tk.E)
+            self._key_states.append(state)
+
+        actions = ttk.Frame(cfg)
+        actions.pack(fill=tk.X, padx=16, pady=(8, 14))
+        ttk.Label(actions, text="ホットキーは空欄で無効にできます。", style="Muted.TLabel").pack(
+            side=tk.LEFT)
+        ttk.Button(actions, text="基本設定を適用", style="Primary.TButton",
+                   command=self._on_apply_global).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="全ゲームへ適用（固定解除）",
+                   command=lambda: self._on_apply_global(unlock_all=True)).pack(side=tk.RIGHT, padx=8)
+
+        nb = self._notebook = ttk.Notebook(win)
+        nb.pack(fill=tk.BOTH, expand=True, padx=18, pady=(0, 16))
         self._build_live_tab(nb)
         self._build_games_tab(nb)
         self._build_rules_tab(nb)
 
-    def _build_live_tab(self, nb: ttk.Notebook) -> None:
-        tab = ttk.Frame(nb, padding=8)
-        nb.add(tab, text="起動中の音声アプリ")
-
-        cols = ("name", "status", "cur_vol", "saved_vol", "raw_db", "device")
-        tree = ttk.Treeview(tab, columns=cols, show="headings", selectmode="browse")
-        tree.heading("name", text="アプリ名")
-        tree.heading("status", text="状態")
-        tree.heading("cur_vol", text="現在音量")
-        tree.heading("saved_vol", text="記憶音量")
-        tree.heading("raw_db", text="計測ピーク")
-        tree.heading("device", text="出力デバイス")
-        tree.column("name", width=180)
-        tree.column("status", width=95, anchor=tk.CENTER)
-        tree.column("cur_vol", width=80, anchor=tk.E)
-        tree.column("saved_vol", width=80, anchor=tk.E)
-        tree.column("raw_db", width=90, anchor=tk.E)
-        tree.column("device", width=240)
+    @staticmethod
+    def _table(tab: ttk.Frame, columns: tuple[Column, ...]) -> ttk.Treeview:
+        area = ttk.Frame(tab)
+        area.pack(fill=tk.BOTH, expand=True)
+        cols = tuple(col[0] for col in columns)
+        tree = ttk.Treeview(area, columns=cols, show="headings", selectmode="browse", height=4)
+        for col, label, width, anchor in columns:
+            tree.heading(col, text=label)
+            tree.column(col, width=width, anchor=anchor)
+        tree.tag_configure("odd", background="#1D2028")
+        scroll = ttk.Scrollbar(area, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
         tree.pack(fill=tk.BOTH, expand=True)
-        self._live_tree = tree
-        self._live_map: dict[str, tuple[str, str]] = {}  # iid -> (exe_path, display_name)
+        return tree
 
-        bar = ttk.Frame(tab, padding=(0, 8, 0, 0))
-        bar.pack(fill=tk.X)
-        ttk.Button(bar, text="再計測", command=self._on_live_remeasure).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(bar, text="対象に追加", command=self._on_live_add_game).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(bar, text="除外", command=self._on_live_ignore).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(
-            bar, text="非アクティブ消音切替", command=self._on_live_toggle_inactive_mute
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            bar, text="この音量を目標基準にする", command=self._on_live_set_target_ref
-        ).pack(side=tk.LEFT, padx=(0, 4))
-
-        # 手動音量微調整
-        ttk.Label(bar, text="手動:").pack(side=tk.LEFT, padx=(10, 2))
-        self._live_vol_var = tk.DoubleVar(value=100.0)
-        self._live_vol_lbl = ttk.Label(bar, text="100%", width=5)
-        ttk.Scale(
-            bar,
-            from_=1.0,
-            to=100.0,
-            variable=self._live_vol_var,
-            command=lambda v: self._live_vol_lbl.config(text=f"{float(v):.0f}%"),
-            length=110,
-        ).pack(side=tk.LEFT)
-        self._live_vol_lbl.pack(side=tk.LEFT, padx=3)
-        ttk.Button(bar, text="固定", command=self._on_live_set_volume).pack(side=tk.LEFT)
-
+    def _build_live_tab(self, nb: ttk.Notebook) -> None:
+        tab = ttk.Frame(nb, padding=12)
+        nb.add(tab, text="起動中の音声アプリ")
+        tree = self._live_tree = self._table(tab, (
+            ("name", "アプリ名", 164, tk.W), ("status", "状態", 180, tk.CENTER),
+            ("cur_vol", "現在音量", 78, tk.E), ("saved_vol", "記憶音量", 78, tk.E),
+            ("raw_db", "計測ピーク", 92, tk.E), ("device", "出力デバイス", 180, tk.W),
+        ))
+        self._live_map: dict[str, tuple[str, str]] = {}
         tree.bind("<<TreeviewSelect>>", self._on_live_select)
 
+        bar = ttk.Frame(tab, padding=(0, 10, 0, 0))
+        bar.pack(fill=tk.X)
+        self._remeasure_btn = ttk.Button(bar, text="再計測", command=self._on_live_remeasure)
+        self._remeasure_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar, text="対象に追加", command=self._on_live_add_game).pack(side=tk.LEFT)
+        ttk.Button(bar, text="除外", command=self._on_live_ignore).pack(side=tk.LEFT, padx=6)
+        self._mute_btn = ttk.Button(
+            bar, text="非アクティブ消音切替", command=self._on_live_toggle_inactive_mute
+        )
+        self._mute_btn.pack(side=tk.LEFT)
+        ttk.Button(bar, text="この音量を目標基準にする", command=self._on_live_set_target_ref).pack(
+            side=tk.LEFT, padx=6)
+        self._live_vol_var, self._live_vol_lbl = self._volume_bar(
+            tab, 100, "固定", self._on_live_set_volume)
+
     def _build_games_tab(self, nb: ttk.Notebook) -> None:
-        tab = ttk.Frame(nb, padding=8)
+        tab = ttk.Frame(nb, padding=12)
         nb.add(tab, text="記憶済みゲーム一覧")
+        tree = self._games_tree = self._table(tab, (
+            ("name", "ゲーム名", 178, tk.W), ("enabled", "有効", 52, tk.CENTER),
+            ("vol", "記憶音量", 78, tk.E), ("raw_db", "計測ピーク", 90, tk.E),
+            ("mode", "方式", 78, tk.CENTER), ("bg_mute", "非アクティブ消音", 118, tk.CENTER),
+            ("last_seen", "最終検出", 150, tk.CENTER),
+        ))
+        self._games_map: dict[str, str] = {}
+        tree.bind("<<TreeviewSelect>>", self._on_game_select)
 
-        cols = ("name", "enabled", "vol", "raw_db", "mode", "bg_mute", "last_seen")
-        tree = ttk.Treeview(tab, columns=cols, show="headings", selectmode="browse")
-        tree.heading("name", text="ゲーム名")
-        tree.heading("enabled", text="有効")
-        tree.heading("vol", text="記憶音量")
-        tree.heading("raw_db", text="計測ピーク")
-        tree.heading("mode", text="方式")
-        tree.heading("bg_mute", text="非アクティブ消音")
-        tree.heading("last_seen", text="最終検出")
-        tree.column("name", width=185)
-        tree.column("enabled", width=55, anchor=tk.CENTER)
-        tree.column("vol", width=75, anchor=tk.E)
-        tree.column("raw_db", width=85, anchor=tk.E)
-        tree.column("mode", width=75, anchor=tk.CENTER)
-        tree.column("bg_mute", width=105, anchor=tk.CENTER)
-        tree.column("last_seen", width=145, anchor=tk.CENTER)
-        tree.pack(fill=tk.BOTH, expand=True)
-        self._games_tree = tree
-        self._games_map: dict[str, str] = {}  # iid -> exe_path
+        bar = ttk.Frame(tab, padding=(0, 10, 0, 0))
+        bar.pack(fill=tk.X)
+        for label, command in (
+            ("有効/無効", self._on_game_toggle_enabled), ("再計測", self._on_game_remeasure),
+            ("固定解除", self._on_game_unlock), ("非アクティブ消音", self._on_game_toggle_inactive_mute),
+            ("目標基準にする", self._on_game_set_target_ref),
+        ):
+            ttk.Button(bar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar, text="削除", style="Danger.TButton", command=self._on_game_remove).pack(
+            side=tk.RIGHT)
+        self._game_vol_var, self._game_vol_lbl = self._volume_bar(
+            tab, 5, "保存", self._on_game_set_volume)
 
+    @staticmethod
+    def _volume_bar(
+        tab: ttk.Frame, value: int, action: str, command: Callable[[], None]
+    ) -> tuple[tk.DoubleVar, ttk.Label]:
         bar = ttk.Frame(tab, padding=(0, 8, 0, 0))
         bar.pack(fill=tk.X)
-        ttk.Button(bar, text="有効/無効", command=self._on_game_toggle_enabled).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(bar, text="再計測", command=self._on_game_remeasure).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(bar, text="固定解除", command=self._on_game_unlock).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(
-            bar, text="非アクティブ消音", command=self._on_game_toggle_inactive_mute
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            bar, text="目標基準にする", command=self._on_game_set_target_ref
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(bar, text="削除", command=self._on_game_remove).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-
-        ttk.Label(bar, text="手動:").pack(side=tk.LEFT, padx=(10, 2))
-        self._game_vol_var = tk.DoubleVar(value=5.0)
-        self._game_vol_lbl = ttk.Label(bar, text="5%", width=5)
-        ttk.Scale(
-            bar,
-            from_=1.0,
-            to=100.0,
-            variable=self._game_vol_var,
-            command=lambda v: self._game_vol_lbl.config(text=f"{float(v):.0f}%"),
-            length=110,
-        ).pack(side=tk.LEFT)
-        self._game_vol_lbl.pack(side=tk.LEFT, padx=3)
-        ttk.Button(bar, text="保存", command=self._on_game_set_volume).pack(side=tk.LEFT)
-
-        tree.bind("<<TreeviewSelect>>", self._on_game_select)
+        ttk.Label(bar, text="手動音量").pack(side=tk.LEFT)
+        var = tk.DoubleVar(tab, value=value)
+        label = ttk.Label(bar, text=f"{value}%", width=6, anchor=tk.E)
+        ttk.Scale(bar, from_=1.0, to=100.0, variable=var,
+                  command=lambda v: label.config(text=f"{float(v):.0f}%")).pack(
+                      side=tk.LEFT, fill=tk.X, expand=True, padx=12)
+        label.pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(bar, text=action, command=command).pack(side=tk.LEFT)
+        return var, label
 
     def _build_rules_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=8)
@@ -360,20 +405,21 @@ class SettingsWindowController:
         # 左: ゲーム検出フォルダ
         left = ttk.LabelFrame(paned, text="自動検出するゲームフォルダ", padding=6)
         paned.add(left, weight=1)
-        self._dir_list = tk.Listbox(left)
-        self._dir_list.pack(fill=tk.BOTH, expand=True)
         lbar = ttk.Frame(left, padding=(0, 6, 0, 0))
-        lbar.pack(fill=tk.X)
-        ttk.Button(lbar, text="フォルダ追加", command=self._on_add_dir).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(lbar, text="削除", command=self._on_remove_dir).pack(side=tk.LEFT)
+        lbar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(lbar, text="フォルダ追加", command=self._on_add_dir).pack(side=tk.LEFT)
+        ttk.Button(lbar, text="削除", command=self._on_remove_dir).pack(side=tk.LEFT, padx=6)
+        self._steam_btn = ttk.Button(lbar, text="Steam フォルダを再検出",
+                                     command=self._on_discover_steam)
+        self._steam_btn.pack(side=tk.RIGHT)
+        self._dir_list = theme.listbox(left)
 
         # 右: 除外 exe
         right = ttk.LabelFrame(paned, text="除外する実行ファイル（exe名）", padding=6)
         paned.add(right, weight=1)
-        self._ign_list = tk.Listbox(right)
-        self._ign_list.pack(fill=tk.BOTH, expand=True)
         rbar = ttk.Frame(right, padding=(0, 6, 0, 0))
-        rbar.pack(fill=tk.X)
+        rbar.pack(side=tk.BOTTOM, fill=tk.X)
+        self._ign_list = theme.listbox(right)
         ttk.Button(rbar, text="除外追加", command=self._on_add_ignore).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(rbar, text="削除", command=self._on_remove_ignore).pack(side=tk.LEFT)
 
@@ -388,16 +434,15 @@ class SettingsWindowController:
 
     def _apply_snapshot(self, snap: EngineSnapshot) -> None:
         if snap.bypass:
-            st = "状態: バイパス中（自動調整停止）"
+            st, color = "バイパス中", theme.MUTED
         elif snap.chat_mode:
-            st = f"状態: 雑談モード ON ({snap.chat_mode_duck_db:+.0f} dB)"
+            st, color = f"雑談モード  {snap.chat_mode_duck_db:+.0f} dB", theme.WARNING
         elif snap.measuring_count > 0:
-            st = f"状態: 音量計測中 ({snap.measuring_count}件)"
+            st, color = f"計測中  {snap.measuring_count} 件", theme.ACCENT
         else:
-            st = f"状態: 稼働中（アクティブ対象 {snap.managed_active_count}件）"
-        self._status_var.set(st)
-        if getattr(self, "_startup_var", None) is not None:
-            self._startup_var.set(is_startup_enabled())
+            st, color = f"稼働中  ·  対象 {snap.managed_active_count} 件", theme.SUCCESS
+        self._status_var.set(f"●  {st}")
+        self._badge.configure(foreground=color)
         if getattr(self, "_update_status_var", None) is not None:
             info = self._get_update_info() if self._get_update_info else None
             if info is not None and info.has_update:
@@ -409,23 +454,27 @@ class SettingsWindowController:
                 if hasattr(self, "_update_btn"):
                     self._update_btn.config(text="アップデート確認")
 
-        self._chat_btn.config(text=f"雑談モード: {'ON' if snap.chat_mode else 'OFF'}")
-        self._bypass_btn.config(text=f"バイパス: {'ON' if snap.bypass else 'OFF'}")
-
-        if self._get_hotkey_status is not None:
-            if not snap.chat_mode_hotkey:
-                self._hotkey_state_var.set("（無効）")
-            elif self._get_hotkey_status():
-                self._hotkey_state_var.set("（登録済み）")
-            else:
-                self._hotkey_state_var.set("（登録失敗・競合）")
+        self._chat_btn.config(text=f"雑談モード  {'ON' if snap.chat_mode else 'OFF'}",
+                              style="Chat.TButton" if snap.chat_mode else "TButton")
+        self._bypass_btn.config(text=f"バイパス  {'ON' if snap.bypass else 'OFF'}")
+        for state, spec, registered in (
+            (self._key_states[0], snap.chat_mode_hotkey, self._get_hotkey_status),
+            (self._key_states[1], snap.remeasure_hotkey, self._get_remeasure_status),
+        ):
+            if not spec.strip():
+                state.configure(text="無効", foreground=theme.MUTED)
+            elif registered:
+                if registered():
+                    state.configure(text="登録済み", foreground=theme.SUCCESS)
+                else:
+                    state.configure(text="登録失敗", foreground=theme.DANGER)
 
         # 起動中セッション一覧の更新（スライダー巻き戻し防止のためインプレース更新＆ガード）
         self._refreshing_ui = True
         try:
             self._live_map.clear()
             desired_live_ids: list[str] = []
-            for s in snap.sessions:
+            for i, s in enumerate(snap.sessions):
                 st_text = _STATUS_LABEL.get(s.status, s.status)
                 if s.status == "measuring":
                     st_text = f"計測中 {int(s.measure_progress * 100)}%"
@@ -446,10 +495,11 @@ class SettingsWindowController:
                     f"{s.measured_raw_db:.1f} dB" if s.measured_raw_db is not None else "-",
                     s.device_name,
                 )
+                tags = ("odd",) if i % 2 else ()
                 if self._live_tree.exists(iid):
-                    self._live_tree.item(iid, values=vals)
+                    self._live_tree.item(iid, values=vals, tags=tags)
                 else:
-                    self._live_tree.insert("", tk.END, iid=iid, values=vals)
+                    self._live_tree.insert("", tk.END, iid=iid, values=vals, tags=tags)
             for existing in list(self._live_tree.get_children()):
                 if existing not in self._live_map:
                     self._live_tree.delete(existing)
@@ -460,7 +510,7 @@ class SettingsWindowController:
             # 記憶済みゲーム一覧の更新（インプレース更新）
             self._games_map.clear()
             desired_game_ids: list[str] = []
-            for g in snap.games:
+            for i, g in enumerate(snap.games):
                 iid = g.exe_path
                 desired_game_ids.append(iid)
                 self._games_map[iid] = g.exe_path
@@ -473,10 +523,11 @@ class SettingsWindowController:
                     "ON" if g.mute_when_inactive else "OFF",
                     g.last_seen or "-",
                 )
+                tags = ("odd",) if i % 2 else ()
                 if self._games_tree.exists(iid):
-                    self._games_tree.item(iid, values=vals)
+                    self._games_tree.item(iid, values=vals, tags=tags)
                 else:
-                    self._games_tree.insert("", tk.END, iid=iid, values=vals)
+                    self._games_tree.insert("", tk.END, iid=iid, values=vals, tags=tags)
             for existing in list(self._games_tree.get_children()):
                 if existing not in self._games_map:
                     self._games_tree.delete(existing)
@@ -509,25 +560,19 @@ class SettingsWindowController:
         self._engine.toggle_bypass()
         self._apply_snapshot(self._engine.get_snapshot())
 
-    def _on_toggle_startup(self) -> None:
-        desired = bool(self._startup_var.get())
-        try:
-            actual = set_startup_enabled(desired)
-            self._startup_var.set(actual)
-        except OSError as exc:
-            messagebox.showerror("スタートアップ設定エラー", f"設定を変更できませんでした:\n{exc}")
-            self._startup_var.set(is_startup_enabled())
-
     def _on_apply_global(self, unlock_all: bool = False) -> None:
         self._engine.update_global_settings(
             target_db=round(self._target_db_var.get(), 1),
             chat_mode_duck_db=round(self._duck_db_var.get(), 1),
             chat_mode_hotkey=self._hotkey_var.get().strip(),
+            remeasure_hotkey=self._remeasure_var.get().strip(),
             unlock_all_games=unlock_all,
         )
         self._apply_snapshot(self._engine.get_snapshot())
 
     def _apply_target_from_exe(self, exe_path: str) -> None:
+        if self._win is None:
+            return
         new_target = self._engine.set_target_from_game(exe_path, unlock_all=True)
         if new_target is None:
             messagebox.showinfo(
@@ -660,12 +705,30 @@ class SettingsWindowController:
 
     def _on_add_dir(self) -> None:
         chosen = filedialog.askdirectory(parent=self._win, title="ゲームフォルダを選択")
-        if not chosen:
-            return
+        if chosen:
+            self._add_dirs([chosen])
+
+    def _add_dirs(self, candidates: list[str]) -> int:
         dirs = list(self._engine.settings.game_dirs)
-        if chosen not in dirs:
-            dirs.append(chosen)
+        seen = {normalize_path(path).casefold() for path in dirs}
+        added = 0
+        for path in candidates:
+            key = normalize_path(path).casefold()
+            if key and key not in seen:
+                dirs.append(path)
+                seen.add(key)
+                added += 1
+        if added:
             self._engine.update_global_settings(game_dirs=dirs)
+            self._apply_snapshot(self._engine.get_snapshot())
+        return added
+
+    def _on_discover_steam(self) -> None:
+        added = self._add_dirs(discover_steam_game_dirs())
+        if self._win:
+            text = (f"対象フォルダに {added} 件追加しました。" if added
+                    else "未登録の Steam フォルダは見つかりませんでした。")
+            messagebox.showinfo("Steam フォルダを再検出", text, parent=self._win)
 
     def _on_remove_dir(self) -> None:
         sel = self._dir_list.curselection()
