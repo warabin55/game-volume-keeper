@@ -182,6 +182,7 @@ class Tutorial:
         if step.tab is not None and self.notebook.index("current") != step.tab:
             self.notebook.select(step.tab)
             return
+        self.win.update_idletasks()
         if step.target == "close":
             x = self.win.winfo_rootx() + self.win.winfo_width() - 24
             y = self.win.winfo_rooty()
