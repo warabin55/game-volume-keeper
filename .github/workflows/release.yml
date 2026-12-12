@@ -74,7 +74,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $sha = $env:SHA256
-          $zipName = "GameVolumeKeeper_$tag.zip"
+          $zipName = "GameVolumeKeeper.zip"
           $stageDir = "dist\package"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "dist\GameVolumeKeeper.exe", "dist\GameVolumeKeeper.exe.sha256", "README.md", "LICENSE" $stageDir
