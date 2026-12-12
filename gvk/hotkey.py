@@ -88,96 +88,126 @@ def parse_hotkey(spec: str) -> tuple[int, int] | None:
 
 
 class HotkeyManager:
-    """専用メッセージループスレッドで 1 つのグローバルホットキーを待機する。"""
+    """単一のメッセージキューで、登録できたホットキーを ID 別に配送する。"""
 
-    def __init__(self, on_trigger: Callable[[], None]) -> None:
-        self._on_trigger = on_trigger
+    def __init__(
+        self,
+        on_trigger: Callable[[], None],
+        on_remeasure: Callable[[], None] | None = None,
+    ) -> None:
+        self._callbacks = {1: on_trigger}
+        if on_remeasure is not None:
+            self._callbacks[2] = on_remeasure
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._spec: str = ""
-        self._registered = False
+        self._registered: dict[int, tuple[int, int]] = {}
         self._ready = threading.Event()
 
     @property
     def is_registered(self) -> bool:
-        return self._registered
+        return 1 in self._registered
+
+    @property
+    def remeasure_registered(self) -> bool:
+        return 2 in self._registered
 
     @property
     def spec(self) -> str:
         return self._spec
 
-    def start(self, spec: str) -> bool:
-        """指定ホットキーの監視を開始する（既存の監視があれば再登録）。"""
+    def start(self, spec: str, remeasure_spec: str = "") -> bool:
+        """両方の設定を反映する。空欄は無効、戻り値は登録成功の有無。"""
         with self._lock:
-            self._stop_locked()
-            self._spec = (spec or "").strip()
-            parsed = parse_hotkey(self._spec)
-            if parsed is None:
-                self._registered = False
+            previous = self._registered.copy()
+            if not self._stop_locked():
                 return False
-
-            mods, vk = parsed
+            self._spec = (spec or "").strip()
+            bindings = []
+            for key_id, value in enumerate((self._spec, remeasure_spec), start=1):
+                if key_id not in self._callbacks or not value.strip():
+                    continue
+                parsed = parse_hotkey(value)
+                if parsed is None:
+                    log.warning("ホットキーの形式が不正です: %s", value)
+                else:
+                    bindings.append((key_id, value, parsed))
+            if not bindings:
+                return False
+            # 競合時は、それまで同じキーを使っていた操作を優先する。
+            bindings.sort(key=lambda item: previous.get(item[0]) != item[2])
             self._ready.clear()
             self._thread = threading.Thread(
                 target=self._loop,
-                args=(mods, vk),
+                args=(bindings,),
                 name="gvk-hotkey",
                 daemon=True,
             )
             self._thread.start()
-            self._ready.wait(timeout=2.0)
-            return self._registered
+            if not self._ready.wait(timeout=2.0):
+                log.warning("ホットキーの登録がタイムアウトしました")
+                return False
+            return bool(self._registered)
 
     def stop(self) -> None:
         with self._lock:
             self._stop_locked()
 
-    def _stop_locked(self) -> None:
+    def _stop_locked(self) -> bool:
         tid = self._thread_id
         th = self._thread
-        if tid is not None:
-            try:
-                ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
-            except Exception:
-                pass
         if th is not None and th.is_alive():
+            if tid is not None:
+                try:
+                    ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+                except OSError:
+                    log.warning("ホットキー監視の停止要求に失敗しました", exc_info=True)
             th.join(timeout=2.0)
+            if th.is_alive():
+                log.warning("ホットキー監視の終了待ちがタイムアウトしました")
+                return False
         self._thread = None
         self._thread_id = None
-        self._registered = False
+        self._registered.clear()
+        return True
 
-    def _loop(self, mods: int, vk: int) -> None:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        self._thread_id = kernel32.GetCurrentThreadId()
-        hotkey_id = 1
-
-        # メッセージキューを確実に生成
-        msg = wintypes.MSG()
-        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-
-        ok = bool(user32.RegisterHotKey(None, hotkey_id, mods, vk))
-        self._registered = ok
-        self._ready.set()
-        if not ok:
-            log.warning("グローバルホットキー登録に失敗しました: %s", self._spec)
-            return
-
-        log.info("グローバルホットキーを登録しました: %s", self._spec)
+    def _loop(self, bindings: list[tuple[int, str, tuple[int, int]]]) -> None:
         try:
-            while True:
+            user32 = ctypes.windll.user32
+            self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            for key_id, spec, parsed in bindings:
+                if parsed in self._registered.values():
+                    log.warning("ホットキーが重複しています: %s", spec)
+                    continue
+                try:
+                    ok = user32.RegisterHotKey(None, key_id, *parsed)
+                except OSError:
+                    ok = False
+                if ok:
+                    self._registered[key_id] = parsed
+                    log.info("ホットキーを登録しました: %s", spec)
+                else:
+                    log.warning("ホットキーを登録できませんでした: %s", spec)
+            self._ready.set()
+            while self._registered:
                 res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if res <= 0:
                     break
-                if msg.message == WM_HOTKEY and msg.wParam == hotkey_id:
+                if msg.message == WM_HOTKEY and msg.wParam in self._registered:
                     try:
-                        self._on_trigger()
+                        self._callbacks[msg.wParam]()
                     except Exception:
                         log.exception("ホットキーコールバックで例外が発生しました")
+        except (OSError, AttributeError):
+            log.warning("ホットキー監視を開始・継続できませんでした", exc_info=True)
         finally:
-            try:
-                user32.UnregisterHotKey(None, hotkey_id)
-            except Exception:
-                pass
-            self._registered = False
+            for key_id in self._registered:
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(None, key_id)
+                except OSError:
+                    log.warning("ホットキー ID %d を解除できませんでした", key_id)
+            self._registered.clear()
+            self._ready.set()

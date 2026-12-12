@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
 import re
+import string
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 DEFAULT_TARGET_DB = -38.0
 DEFAULT_CHAT_DUCK_DB = -12.0
 DEFAULT_MEASURE_SAMPLES = 60  # 10Hz で有音フレーム 60 サンプル（約 6 秒）
 DEFAULT_MIN_VOLUME = 0.005
 DEFAULT_SILENCE_THRESHOLD = 0.01  # -40 dBFS
+DEFAULT_REMEASURE_HOTKEY = "Ctrl+Alt+F11"
 
 # ゲーム以外の常駐・配信・通信・ブラウザ系は既定で除外
 DEFAULT_IGNORE_EXES: list[str] = [
@@ -109,27 +116,83 @@ def clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
-def discover_steam_game_dirs(
-    vdf_path: Path | None = None,
-) -> list[str]:
-    """Steam の libraryfolders.vdf から steamapps\\common フォルダ一覧を検出する。"""
-    if vdf_path is None:
-        vdf_path = Path(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf")
-    dirs: list[str] = []
-    if not vdf_path.exists():
-        return dirs
+def _fixed_drives() -> list[Path]:
+    """ドライブのルートだけを照会し、固定ディスクを列挙する。"""
+    try:
+        kernel = ctypes.windll.kernel32
+        try:
+            mask = kernel.GetLogicalDrives()
+        except (AttributeError, OSError):
+            mask = 0
+        roots = (
+            f"{letter}:\\" for i, letter in enumerate(string.ascii_uppercase)
+            if not mask or mask & (1 << i)
+        )
+        return [Path(root) for root in roots if kernel.GetDriveTypeW(root) == 3]  # DRIVE_FIXED
+    except (AttributeError, OSError):
+        return [Path(os.environ.get("SystemDrive", "C:") + "\\")]
+
+
+def _registry_steam_roots() -> list[Path]:
+    roots = []
+    if winreg is None:
+        return roots
+    for hive, subkey, name in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+    ):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                path, _ = winreg.QueryValueEx(key, name)
+                if isinstance(path, str) and path.strip():
+                    roots.append(Path(os.path.expandvars(path.strip())))
+        except OSError:
+            continue
+    return roots
+
+
+def _vdf_libraries(vdf_path: Path) -> list[Path]:
     try:
         text = vdf_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return dirs
+        return []
+    paths = []
+    for match in re.finditer(r'(?i)//[^\r\n]*|"(?:path|\d+)"\s+"([^"\r\n]+)"', text):
+        if not match[1]:
+            continue
+        path = Path(match[1].strip().replace("\\\\", "\\"))
+        if path.is_absolute():  # apps セクション内の数値ペアは除く
+            paths.append(path)
+    return paths
 
-    for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-        raw = match.group(1).replace("\\\\", "\\")
-        common = Path(raw) / "steamapps" / "common"
-        norm = str(common)
-        if norm not in dirs:
-            dirs.append(norm)
-    return dirs
+
+def discover_steam_game_dirs(vdf_path: Path | None = None) -> list[str]:
+    """レジストリ、固定ドライブの定番配置、Steam のライブラリ設定を調べる。"""
+    if vdf_path is not None:
+        libraries = _vdf_libraries(vdf_path)
+    else:
+        drives = _fixed_drives()
+        roots = _registry_steam_roots()
+        for drive in drives:
+            roots.extend(drive / name for name in (
+                "Program Files (x86)/Steam", "Program Files/Steam", "Steam", "Games/Steam"
+            ))
+        libraries = []
+        for root in dict.fromkeys(roots):
+            if root.is_dir():
+                libraries.append(root)
+                for folder in ("steamapps", "config"):
+                    libraries.extend(_vdf_libraries(root / folder / "libraryfolders.vdf"))
+        for drive in drives:
+            libraries.extend((drive / "SteamLibrary", drive / "Games/SteamLibrary"))
+    result: dict[str, str] = {}
+    for library in libraries:
+        common = os.path.normpath(library / "steamapps" / "common")
+        key = normalize_path(common).casefold()
+        if key not in result and (vdf_path is not None or Path(common).is_dir()):
+            result[key] = common
+    return list(result.values())
 
 
 def default_game_dirs() -> list[str]:
@@ -175,6 +238,8 @@ class AppSettings:
     game_dirs: list[str] = field(default_factory=default_game_dirs)
     ignore_exes: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_EXES))
     games: dict[str, GameEntry] = field(default_factory=dict)
+    remeasure_hotkey: str = DEFAULT_REMEASURE_HOTKEY
+    tutorial_completed: bool = False
 
     def normalized_ignore_set(self) -> set[str]:
         return {x.strip().lower() for x in self.ignore_exes if x.strip()}
@@ -253,7 +318,7 @@ def load_settings(config_path: Path) -> AppSettings:
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return AppSettings()
+        return AppSettings(tutorial_completed=True)
 
     games: dict[str, GameEntry] = {}
     for k, v in (raw.get("games") or {}).items():
@@ -291,6 +356,8 @@ def load_settings(config_path: Path) -> AppSettings:
             float(raw.get("chat_mode_duck_db", DEFAULT_CHAT_DUCK_DB)), -36.0, -1.0
         ),
         chat_mode_hotkey=str(raw.get("chat_mode_hotkey", "ctrl+alt+f10")),
+        remeasure_hotkey=str(raw.get("remeasure_hotkey", DEFAULT_REMEASURE_HOTKEY)),
+        tutorial_completed=bool(raw.get("tutorial_completed", True)),
         measure_samples=max(10, int(raw.get("measure_samples", DEFAULT_MEASURE_SAMPLES))),
         min_volume=clamp(float(raw.get("min_volume", DEFAULT_MIN_VOLUME)), 0.005, 0.5),
         silence_threshold=clamp(
@@ -310,6 +377,8 @@ def save_settings(config_path: Path, settings: AppSettings) -> None:
         "target_db": round(settings.target_db, 2),
         "chat_mode_duck_db": round(settings.chat_mode_duck_db, 2),
         "chat_mode_hotkey": settings.chat_mode_hotkey,
+        "remeasure_hotkey": settings.remeasure_hotkey,
+        "tutorial_completed": settings.tutorial_completed,
         "measure_samples": settings.measure_samples,
         "min_volume": round(settings.min_volume, 4),
         "silence_threshold": round(settings.silence_threshold, 4),

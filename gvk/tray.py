@@ -63,7 +63,6 @@ def run_tray(project_dir: Path | None = None) -> int:
     config_path = root_dir / "data" / "config.json"
 
     tk_thread = TkThread()
-    hotkey_mgr: HotkeyManager | None = None
     app_ref: dict[str, TrayApp] = {}
     update_lock = threading.Lock()
     update_state: dict[str, object] = {"info": None, "busy": False}
@@ -73,8 +72,7 @@ def run_tray(project_dir: Path | None = None) -> int:
             app_ref["app"].set_state(state, detail)
 
     def on_hotkey_change(new_spec: str) -> None:
-        if hotkey_mgr is not None:
-            hotkey_mgr.start(new_spec)
+        hotkey_mgr.start(new_spec, engine.settings.remeasure_hotkey)
 
     engine = VolumeKeeperEngine(
         config_path=config_path,
@@ -84,11 +82,17 @@ def run_tray(project_dir: Path | None = None) -> int:
 
     def on_hotkey_pressed() -> None:
         enabled = engine.toggle_chat_mode()
+        gui.refresh()
         if "app" in app_ref:
             app_ref["app"].notify(
                 f"雑談モードを {'ON' if enabled else 'OFF'} にしました",
                 key=f"chat_{enabled}",
             )
+
+    def on_remeasure() -> None:
+        count = engine.remeasure_active_games()
+        log.info("再計測を受け付けました（対象 %d 件）", count)
+        gui.refresh()
 
     def get_update_info() -> UpdateInfo | None:
         with update_lock:
@@ -199,20 +203,22 @@ def run_tray(project_dir: Path | None = None) -> int:
         except Exception as exc:
             log.debug("起動時アップデート確認をスキップしました: %s", exc)
 
-    hotkey_mgr = HotkeyManager(on_trigger=on_hotkey_pressed)
+    hotkey_mgr = HotkeyManager(on_trigger=on_hotkey_pressed, on_remeasure=on_remeasure)
     gui = SettingsWindowController(
         tk_thread=tk_thread,
         engine=engine,
         get_hotkey_status=lambda: hotkey_mgr.is_registered,
+        get_remeasure_status=lambda: hotkey_mgr.remeasure_registered,
         get_update_info=get_update_info,
         on_check_update=on_check_update_interactive,
+        on_exit_app=lambda: app.stop(),
     )
 
     def on_start(_app: TrayApp) -> None:
         cleanup_old_binary()
-        hk = engine.settings.chat_mode_hotkey
-        if hk:
-            hotkey_mgr.start(hk)
+        on_hotkey_change(engine.settings.chat_mode_hotkey)
+        if not engine.settings.tutorial_completed:
+            gui.open(start_tutorial=True)
         threading.Thread(
             target=_startup_update_check, daemon=True, name="gvk-updater-startup"
         ).start()
@@ -260,7 +266,7 @@ def run_tray(project_dir: Path | None = None) -> int:
             return f"アップデート (v{info.latest_version} あり)"
         return "アップデートを確認"
 
-    app.add_menu("アクティブゲームを再計測", engine.remeasure_active_games)
+    app.add_menu("アクティブゲームを再計測", on_remeasure)
     app.add_menu(
         "Windows 起動時に自動起動",
         on_toggle_startup,
@@ -276,6 +282,6 @@ def run_tray(project_dir: Path | None = None) -> int:
         try:
             gui.close()
         except Exception:
-            pass
+            log.exception("設定画面の終了処理に失敗しました")
         tk_thread.stop()
         tk_thread.join(timeout=3.0)
