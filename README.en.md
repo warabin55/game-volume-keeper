@@ -34,7 +34,10 @@ A lightweight Windows system-tray application that automatically normalizes per-
 - **Chat Mode (Ducking)**: Temporarily lowers active game volume (default: `-12 dB`) via tray menu, settings GUI, or global hotkey (default: `Ctrl+Alt+F10`), and restores it when toggled off.
 - **Multi-Device WASAPI Support**: Works across all active playback devices (including VoiceMeeter / VB-Cable) with minimal CPU overhead using a 30-second device cache, 2-second idle polling, and 10Hz sampling only for sessions currently being measured.
 - **Auto-Mute When Inactive**: Optionally mute specific games whenever they lose focus or are minimized, and unmute within ~0.2 seconds upon returning to the game (automatically unmuted on bypass or exit).
-- **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target dBFS, ducking level, global hotkey, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides.
+- **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target dBFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
+- **Re-measure Hotkey**: Press `Ctrl+Alt+F11` (default) to instantly re-measure the running game's volume (configurable or disable-able in settings).
+- **Steam Folder Auto-Detection**: Automatically detects Steam libraries; game folders and excluded executable names can be edited from the Folders / Exclusions tab.
+- **First-Run Tutorial**: Guides you through the app on first launch (re-open any time via the Tutorial button in settings).
 
 ## Requirements
 
