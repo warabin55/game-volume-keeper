@@ -104,6 +104,7 @@ class Tutorial:
                           if remeasure else "再計測ホットキーは基本設定で指定できます。"),
         }
         popup = self.popup = tk.Toplevel(self.win)
+        popup.bind("<Destroy>", self._on_popup_destroy, add="+")
         popup.withdraw()
         popup.overrideredirect(True)
         popup.transient(self.win)
@@ -151,7 +152,12 @@ class Tutorial:
             self._pending = None
         if self.popup is not None:
             self.popup.destroy()
+
+    def _on_popup_destroy(self, event: tk.Event) -> None:
+        if event.widget is self.popup:
             self.popup = None
+            self.canvas = self.body = self.heading = self.description = None
+            self.counter = self.next_button = None
 
     def _hide(self, event: tk.Event) -> None:
         if event.widget == self.win and self.popup:

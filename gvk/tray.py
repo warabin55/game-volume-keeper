@@ -115,9 +115,10 @@ def run_tray(project_dir: Path | None = None) -> int:
         except Exception as exc:
             log.exception("自動アップデートに失敗しました")
             tk_thread.call(
-                lambda _root: messagebox.showerror(
+                lambda root, error=str(exc): messagebox.showerror(
                     "アップデート失敗",
-                    f"自動アップデートに失敗しました:\n{exc}\n\nGitHub Releases から手動でダウンロードしてください。",
+                    f"自動アップデートに失敗しました:\n{error}\n\nGitHub Releases から手動でダウンロードしてください。",
+                    parent=root,
                 )
             )
         finally:
@@ -139,20 +140,22 @@ def run_tray(project_dir: Path | None = None) -> int:
 
                 if not info.has_update:
                     tk_thread.call(
-                        lambda _root: messagebox.showinfo(
+                        lambda root: messagebox.showinfo(
                             "アップデート確認",
                             f"最新バージョンです (v{info.current_version})。",
+                            parent=root,
                         )
                     )
                     return
 
                 if can_self_update() and info.exe_url:
                     confirmed = tk_thread.call(
-                        lambda _root: messagebox.askyesno(
+                        lambda root: messagebox.askyesno(
                             "アップデートがあります",
                             f"新しいバージョン v{info.latest_version} が公開されています"
                             f"（現在 v{info.current_version}）。\n\n"
                             "今すぐダウンロードして自動更新・再起動しますか？",
+                            parent=root,
                         )
                     ).result(timeout=300)
                     if confirmed:
@@ -165,11 +168,12 @@ def run_tray(project_dir: Path | None = None) -> int:
                         ).start()
                 else:
                     confirmed = tk_thread.call(
-                        lambda _root: messagebox.askyesno(
+                        lambda root: messagebox.askyesno(
                             "アップデートがあります",
                             f"新しいバージョン v{info.latest_version} が公開されています"
                             f"（現在 v{info.current_version}）。\n\n"
                             "GitHub のリリースページを開きますか？",
+                            parent=root,
                         )
                     ).result(timeout=300)
                     if confirmed:
@@ -177,9 +181,10 @@ def run_tray(project_dir: Path | None = None) -> int:
             except Exception as exc:
                 log.warning("アップデート確認に失敗しました: %s", exc)
                 tk_thread.call(
-                    lambda _root: messagebox.showerror(
+                    lambda root, error=str(exc): messagebox.showerror(
                         "アップデート確認エラー",
-                        f"最新バージョンの確認に失敗しました:\n{exc}",
+                        f"最新バージョンの確認に失敗しました:\n{error}",
+                        parent=root,
                     )
                 )
             finally:

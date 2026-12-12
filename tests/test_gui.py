@@ -3,15 +3,71 @@
 from __future__ import annotations
 
 import tkinter as tk
+from threading import current_thread
 from tkinter import ttk
 from unittest.mock import Mock
 
 import pytest
+from trayhost.tk import TkThread
 
 from gvk import gui, startup
 from gvk.config import AppSettings, load_settings, save_settings
 from gvk.engine import VolumeKeeperEngine
 from gvk.tutorial import TUTORIAL_STEPS, placement
+
+
+@pytest.mark.parametrize("scenario", ["tutorial", "close_dialog", "startup_error"])
+def test_tk_thread_releases_window_variables(tmp_path, monkeypatch, caplog, scenario):
+    finalized_on = []
+    original_del = tk.Variable.__del__
+
+    def record_del(var):
+        finalized_on.append(current_thread())
+        original_del(var)
+
+    monkeypatch.setattr(tk.Variable, "__del__", record_del)
+    monkeypatch.setattr(startup, "is_startup_enabled", lambda: False)
+    tk_thread = TkThread()
+    controller = gui.SettingsWindowController(
+        tk_thread, VolumeKeeperEngine(tmp_path / "config.json")
+    )
+    if scenario == "startup_error":
+        build_ui = controller._build_ui
+
+        def fail_build(win):
+            build_ui(win)
+            var = tk.StringVar(win, value="起動失敗のテスト")
+            raise RuntimeError(var.get())
+
+        monkeypatch.setattr(controller, "_build_ui", fail_build)
+
+    try:
+        controller.open(start_tutorial=True)
+
+        def verify_open(root):
+            if scenario == "startup_error":
+                assert controller._win is None
+                return
+            assert controller._tutorial.popup is not None
+            if scenario == "close_dialog":
+                controller._confirm_close(root)
+                assert controller._startup_var is not None
+
+        tk_thread.call(verify_open).result(timeout=5)
+    finally:
+        # close() が実行されずルートが先に破棄される経路を検証する。
+        tk_thread.stop()
+        tk_thread.join(timeout=5)
+
+    assert not tk_thread.thread.is_alive()
+    assert controller._win is None
+    assert controller._tutorial is None
+    assert controller._startup_var is None
+    assert finalized_on and all(thread is tk_thread.thread for thread in finalized_on)
+    if scenario == "startup_error":
+        record = next(record for record in caplog.records if record.name == gui.__name__)
+        assert "起動失敗のテスト" in record.getMessage()
+        assert record.exc_info is None
 
 
 def widgets(parent):
@@ -56,6 +112,14 @@ def window(tmp_path, monkeypatch, tk_root):
         controller._close_on_tk(root)
         root.update()
         assert not errors
+
+
+def test_tutorial_button_is_left_of_chat_button(window):
+    _, controller, _ = window
+    chat = controller._chat_btn
+    tutorial = next(widget for widget in chat.master.winfo_children()
+                    if isinstance(widget, ttk.Button) and widget.cget("text") == "チュートリアル")
+    assert tutorial.winfo_x() + tutorial.winfo_width() <= chat.winfo_x()
 
 
 def test_guide_steps_and_bounds():
