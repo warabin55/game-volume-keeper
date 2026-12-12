@@ -23,6 +23,12 @@ Windows 専用の軽量なゲーム音量自動調整・記憶・雑談モード
   <img src="docs/screenshot-settings.png" alt="GameVolumeKeeper 設定画面" width="760" />
 </p>
 
+<p align="center">
+  <a href="docs/screenshot-games.png">記憶済みゲーム一覧</a> ·
+  <a href="docs/screenshot-rules.png">対象フォルダ・除外設定</a> ·
+  <a href="docs/screenshot-update.png">アップデート通知の表示例</a>
+</p>
+
 ## 主な機能
 
 - **自動音量計測＆固定**: ゲーム起動直後の有音フレーム（既定 6 秒・P90 代表ピーク）を計測し、目標音量（既定 `-38 dBFS` / 標準ゲームでミキサー約 5%）を超える場合のみ Windows 音量ミキサー（`ISimpleAudioVolume`）で下げて固定します（増幅なし・ダイナミクス維持・爆音保護付き）。

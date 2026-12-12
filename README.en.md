@@ -21,6 +21,12 @@ A lightweight Windows system-tray application that automatically normalizes per-
   <img src="docs/screenshot-settings.png" alt="GameVolumeKeeper Settings UI" width="760" />
 </p>
 
+<p align="center">
+  <a href="docs/screenshot-games.png">Saved games</a> ·
+  <a href="docs/screenshot-rules.png">Game folders and exclusions</a> ·
+  <a href="docs/screenshot-update.png">Example update notification</a>
+</p>
+
 ## Key Features
 
 - **Automatic Volume Measurement & Normalization**: Samples active audio frames right after a game launches (default: 6 seconds, P90 representative peak) and attenuates only games exceeding the target level (default: `-38 dBFS`, roughly 5% mixer volume for typical games) via `ISimpleAudioVolume` — no amplification, preserving in-game dynamics, with loud-spike protection.
