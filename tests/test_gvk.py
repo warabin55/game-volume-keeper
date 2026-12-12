@@ -94,7 +94,7 @@ def test_config_roundtrip_and_game_detection(tmp_path: Path) -> None:
 
     assert loaded.target_lufs == pytest.approx(-20.0)
     assert loaded.chat_mode_duck_db == pytest.approx(-10.0)
-    assert loaded.chat_mode_hotkey == "ctrl+alt+v"
+    assert loaded.chat_mode_hotkey == "Ctrl+Alt+V"
 
     ok, reason = is_game_exe(
         r"C:\SquareEnix\FINAL FANTASY XIV - A Realm Reborn\game\ffxiv_dx11.exe", loaded

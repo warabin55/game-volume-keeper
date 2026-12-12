@@ -23,6 +23,24 @@ DEFAULT_CHAT_DUCK_DB = -12.0
 DEFAULT_MEASURE_SAMPLES = 60  # 10Hz で有音フレーム 60 サンプル（約 6 秒）
 DEFAULT_MIN_VOLUME = 0.005
 DEFAULT_REMEASURE_HOTKEY = "Ctrl+Alt+F11"
+DEFAULT_CHAT_HOTKEY = "Ctrl+Alt+F10"
+
+
+def normalize_hotkey(spec: str) -> str:
+    """ホットキー表記を 'Ctrl+Alt+F10' 形式へ統一する（修飾キーは先頭大文字、F キー・英字は大文字）。"""
+    names = {"ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win", "meta": "Win"}
+    out = []
+    for part in (p.strip() for p in (spec or "").split("+")):
+        if not part:
+            continue
+        low = part.lower()
+        if low in names:
+            out.append(names[low])
+        elif len(low) == 1 or (low[0] == "f" and low[1:].isdigit()):
+            out.append(low.upper())
+        else:
+            out.append(low.capitalize())
+    return "+".join(out)
 
 # ゲーム以外の常駐・配信・通信・ブラウザ系は既定で除外
 DEFAULT_IGNORE_EXES: list[str] = [
@@ -230,7 +248,7 @@ class AppSettings:
 
     target_lufs: float = DEFAULT_TARGET_LUFS
     chat_mode_duck_db: float = DEFAULT_CHAT_DUCK_DB
-    chat_mode_hotkey: str = "ctrl+alt+f10"
+    chat_mode_hotkey: str = DEFAULT_CHAT_HOTKEY
     measure_samples: int = DEFAULT_MEASURE_SAMPLES
     min_volume: float = DEFAULT_MIN_VOLUME
     auto_detect_dirs: bool = True
@@ -354,8 +372,12 @@ def load_settings(config_path: Path) -> AppSettings:
         chat_mode_duck_db=clamp(
             float(raw.get("chat_mode_duck_db", DEFAULT_CHAT_DUCK_DB)), -36.0, -1.0
         ),
-        chat_mode_hotkey=str(raw.get("chat_mode_hotkey", "ctrl+alt+f10")),
-        remeasure_hotkey=str(raw.get("remeasure_hotkey", DEFAULT_REMEASURE_HOTKEY)),
+        chat_mode_hotkey=normalize_hotkey(
+            str(raw.get("chat_mode_hotkey", DEFAULT_CHAT_HOTKEY))
+        ),
+        remeasure_hotkey=normalize_hotkey(
+            str(raw.get("remeasure_hotkey", DEFAULT_REMEASURE_HOTKEY))
+        ),
         tutorial_completed=bool(raw.get("tutorial_completed", True)),
         measure_samples=max(10, int(raw.get("measure_samples", DEFAULT_MEASURE_SAMPLES))),
         min_volume=clamp(float(raw.get("min_volume", DEFAULT_MIN_VOLUME)), 0.005, 0.5),

@@ -218,12 +218,12 @@ def test_tray_start_hotkeys_and_exit(tmp_path, monkeypatch, existing):
             gui.open.assert_not_called()
         else:
             gui.open.assert_called_once_with(start_tutorial=True)
-        manager.start.assert_called_once_with("ctrl+alt+f10", "Ctrl+Alt+F11")
+        manager.start.assert_called_once_with("Ctrl+Alt+F10", "Ctrl+Alt+F11")
         args = tray.SettingsWindowController.call_args.kwargs
         engine = args["engine"]
         engine.update_global_settings(remeasure_hotkey=" Shift+G ")
         engine.update_global_settings(chat_mode_hotkey="")
-        assert manager.start.call_args_list[-2:] == [call("ctrl+alt+f10", "Shift+G"), call("", "Shift+G")]
+        assert manager.start.call_args_list[-2:] == [call("Ctrl+Alt+F10", "Shift+G"), call("", "Shift+G")]
         assert load_settings(path).remeasure_hotkey == "Shift+G"
         assert engine.get_snapshot().remeasure_hotkey == "Shift+G"
         exe = r"d:\games\sample.exe"
