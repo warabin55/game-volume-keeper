@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -15,6 +16,8 @@ from gvk.config import db_to_linear, discover_steam_game_dirs, normalize_path
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
 from gvk.tutorial import Tutorial, work_area
 from gvk.updater import UpdateInfo
+
+log = logging.getLogger(__name__)
 
 
 def _format_target_db_label(db: float) -> str:
@@ -62,6 +65,7 @@ class SettingsWindowController:
         self._get_remeasure_status = get_remeasure_status
         self._on_exit_app = on_exit_app
         self._dialog: tk.Toplevel | None = None
+        self._startup_var: tk.BooleanVar | None = None
         self._key_states: list[ttk.Label] = []
         self._tutorial: Tutorial | None = None
         self._get_update_info = get_update_info
@@ -71,7 +75,15 @@ class SettingsWindowController:
         self._refreshing_ui: bool = False
 
     def open(self, start_tutorial: bool = False) -> None:
-        self._tk.call(lambda root: self._open_on_tk(root, start_tutorial))
+        def show(root: tk.Tk) -> None:
+            try:
+                self._open_on_tk(root, start_tutorial)
+            except Exception as exc:
+                # Tk オブジェクトを保持するトレースバックをスレッド外へ渡さない。
+                log.error("設定画面を開けませんでした: %s", str(exc))
+                self._close_on_tk(root)
+
+        self._tk.call(show)
 
     def refresh(self) -> None:
         def apply(_root: tk.Tk) -> None:
@@ -85,22 +97,21 @@ class SettingsWindowController:
         self._tk.call(self._close_on_tk).result(timeout=3.0)
 
     def _close_on_tk(self, _root: tk.Tk) -> None:
+        if self._win is not None:
+            self._win.destroy()
+
+    def _on_window_destroy(self, event: tk.Event) -> None:
+        win = self._win
+        if win is None or event.widget is not win:
+            return
+
+        # ルートの破棄から呼ばれた場合も、Tk スレッドで参照を解放する。
+        if self._after_id is not None:
+            win.after_cancel(self._after_id)
+            self._after_id = None
         if self._tutorial is not None:
             self._tutorial.close()
             self._tutorial = None
-        self._cancel_close()
-        if self._win is not None:
-            try:
-                if self._after_id is not None:
-                    self._win.after_cancel(self._after_id)
-            except Exception:
-                pass
-            self._after_id = None
-            try:
-                self._win.destroy()
-            except Exception:
-                pass
-            self._win = None
         # 破棄済みの子ウィジェットも Tcl インタープリターを参照する。
         # TkThread 終了後にメインスレッドで最後の参照が外れないよう、ここで解放する。
         self._key_states.clear()
@@ -122,6 +133,8 @@ class SettingsWindowController:
             return
 
         win = tk.Toplevel(root)
+        self._win = win
+        win.bind("<Destroy>", self._on_window_destroy, add="+")
         win.title("GameVolumeKeeper 設定")
         for base in (
             Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None,
@@ -135,7 +148,6 @@ class SettingsWindowController:
                 break
         win.withdraw()
         win.protocol("WM_DELETE_WINDOW", lambda: self._confirm_close(root))
-        self._win = win
         theme.apply_theme(win)
         self._build_ui(win)
         self._tutorial = Tutorial(win, self._notebook, {
@@ -162,6 +174,7 @@ class SettingsWindowController:
         if self._dialog is not None:
             self._dialog.destroy()
             self._dialog = None
+            self._startup_var = None
             if self._win:
                 self._win.focus_set()
 
@@ -188,16 +201,16 @@ class SettingsWindowController:
         ttk.Label(panel, text="設定画面を閉じますか？", style="Heading.TLabel").pack(anchor=tk.W)
         ttk.Label(panel, text="トレイに最小化すると、ゲームの音量調整を続けます。",
                   style="Muted.TLabel").pack(anchor=tk.W, pady=(5, 16))
-        enabled = tk.BooleanVar(dialog, value=startup.is_startup_enabled())
+        self._startup_var = tk.BooleanVar(dialog, value=startup.is_startup_enabled())
         ttk.Checkbutton(panel, text="Windows 起動時に自動起動（次回自動起動）",
-                        variable=enabled).pack(anchor=tk.W)
+                        variable=self._startup_var).pack(anchor=tk.W)
         bar = ttk.Frame(panel)
         bar.pack(fill=tk.X, pady=(22, 0))
         minimize = ttk.Button(bar, text="トレイに最小化", style="Primary.TButton",
-                              command=lambda: self._accept_close(root, enabled.get(), False))
+                              command=lambda: self._accept_close(root, False))
         minimize.pack(side=tk.LEFT)
         ttk.Button(bar, text="アプリを終了", style="Danger.TButton",
-                   command=lambda: self._accept_close(root, enabled.get(), True)).pack(
+                   command=lambda: self._accept_close(root, True)).pack(
                        side=tk.LEFT, padx=10)
         ttk.Button(bar, text="キャンセル", command=self._cancel_close).pack(side=tk.RIGHT)
         theme.dark_titlebar(dialog)
@@ -212,7 +225,10 @@ class SettingsWindowController:
         dialog.grab_set()
         minimize.focus_set()
 
-    def _accept_close(self, root: tk.Tk, enabled: bool, exit_app: bool) -> None:
+    def _accept_close(self, root: tk.Tk, exit_app: bool) -> None:
+        if self._startup_var is None:
+            return
+        enabled = self._startup_var.get()
         try:
             if enabled != startup.is_startup_enabled():
                 startup.set_startup_enabled(enabled)
@@ -235,10 +251,10 @@ class SettingsWindowController:
         self._badge.pack(side=tk.LEFT, padx=14)
         self._bypass_btn = ttk.Button(top, command=self._on_toggle_bypass)
         self._bypass_btn.pack(side=tk.RIGHT)
-        ttk.Button(top, text="チュートリアル", command=self._start_tutorial).pack(
-            side=tk.RIGHT, padx=8)
         self._chat_btn = ttk.Button(top, command=self._on_toggle_chat)
         self._chat_btn.pack(side=tk.RIGHT)
+        ttk.Button(top, text="チュートリアル", command=self._start_tutorial).pack(
+            side=tk.RIGHT, padx=8)
 
         cfg = theme.card(win)
         cfg.pack(fill=tk.X, padx=18, pady=(0, 14))
