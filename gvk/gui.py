@@ -449,7 +449,7 @@ class SettingsWindowController:
                                    command=self._on_toggle_hide_ignored)
         hide_chk.pack(side=tk.RIGHT)
         self._tip(self._remeasure_btn, "選択したアプリの音量を測り直します。")
-        self._tip(add_btn, "選択したアプリを音量管理の対象に登録します（除外リストからも外します）。")
+        self._tip(add_btn, "選択したアプリを音量管理の対象に登録します。（除外リストからも外します）")
         self._tip(ignore_btn, "選択したアプリを除外リストに追加し、音量管理の対象から外します。")
         self._tip(self._mute_btn, "選択したアプリが背面（非アクティブ）にある間だけ自動ミュートする設定を"
                                   "切り替えます。複数選択時は先頭の状態の反対にそろえます。")
