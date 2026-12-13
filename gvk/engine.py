@@ -80,6 +80,8 @@ class EngineSnapshot:
     ignore_exes: list[str]
     sessions: list[LiveSessionView]
     games: list[GameEntry]
+    show_tooltips: bool = True
+    hide_ignored_sessions: bool = False
 
 
 class VolumeKeeperEngine:
@@ -459,6 +461,20 @@ class VolumeKeeperEngine:
         self._wake.set()
         self._emit_state()
 
+    def set_ui_preferences(
+        self,
+        *,
+        show_tooltips: bool | None = None,
+        hide_ignored_sessions: bool | None = None,
+    ) -> None:
+        """設定画面の表示設定（音量制御には影響しない）を保存する。"""
+        with self._lock:
+            if show_tooltips is not None:
+                self._settings.show_tooltips = bool(show_tooltips)
+            if hide_ignored_sessions is not None:
+                self._settings.hide_ignored_sessions = bool(hide_ignored_sessions)
+            self._save_locked()
+
     def complete_tutorial(self) -> None:
         with self._lock:
             self._settings.tutorial_completed = True
@@ -581,6 +597,8 @@ class VolumeKeeperEngine:
                 ignore_exes=list(self._settings.ignore_exes),
                 sessions=views,
                 games=saved_games,
+                show_tooltips=self._settings.show_tooltips,
+                hide_ignored_sessions=self._settings.hide_ignored_sessions,
             )
 
     def _queue_reapply_for_exe_locked(self, norm_exe: str, base_volume: float) -> None:

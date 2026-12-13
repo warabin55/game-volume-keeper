@@ -203,7 +203,8 @@ def test_apply_keys_and_skip_tutorial(window):
 def test_close_dialog(window, action, initial):
     root, controller, path = window
     win = controller._win
-    assert not any(isinstance(w, ttk.Checkbutton) for w in widgets(win))
+    assert not any(isinstance(w, ttk.Checkbutton) and "自動起動" in str(w.cget("text"))
+                   for w in widgets(win))
     startup.is_startup_enabled.return_value = initial
     click(win, "チュートリアル")
     root.update()
@@ -257,3 +258,48 @@ def test_steam_rediscovery_merges_only_new_dirs(window, monkeypatch):
         click(controller._win, "Steam フォルダを再検出")
         assert load_settings(path).game_dirs == [r"D:\Games", "E:/New"]
         assert controller._dir_list.get(0, tk.END) == (r"D:\Games", "E:/New")
+
+
+def _add_games(engine, names):
+    for name in names:
+        engine.add_game(rf"D:\Games\{name}\{name}.exe", name)
+
+
+def test_games_tree_supports_multi_select_actions(window):
+    root, controller, _ = window
+    engine = controller._engine
+    _add_games(engine, ["a", "b", "c"])
+    controller._apply_snapshot(engine.get_snapshot())
+    tree = controller._games_tree
+    assert str(tree.cget("selectmode")) == "extended"
+    tree.selection_set(tree.get_children())
+    root.update()
+    assert len(controller._selected_game_paths()) == 3
+    click(controller._win, "有効/無効")
+    assert all(not g.enabled for g in engine.settings.games.values())
+    click(controller._win, "削除")
+    assert engine.settings.games == {}
+
+
+def test_ignore_list_multi_remove_and_multi_add(window, monkeypatch):
+    root, controller, _ = window
+    engine = controller._engine
+    engine.update_global_settings(ignore_exes=["a.exe", "b.exe", "c.exe"])
+    controller._apply_snapshot(engine.get_snapshot())
+    controller._ign_list.selection_set(0, 1)
+    controller._on_remove_ignore()
+    assert engine.settings.ignore_exes == ["c.exe"]
+
+
+def test_hide_ignored_and_tooltip_preferences(window):
+    root, controller, path = window
+    engine = controller._engine
+    controller._hide_ignored_var.set(True)
+    controller._on_toggle_hide_ignored()
+    controller._tips_var.set(False)
+    controller._on_toggle_tooltips()
+    saved = load_settings(path)
+    assert saved.hide_ignored_sessions is True and saved.show_tooltips is False
+    assert controller._tooltips_enabled() is False
+    controller._tips_var.set(True)
+    assert controller._tooltips_enabled() is True

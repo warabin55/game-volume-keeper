@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -14,6 +15,7 @@ from trayhost.tk import TkThread
 from gvk import __version__, startup, theme
 from gvk.config import discover_steam_game_dirs, normalize_path
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
+from gvk.tooltip import Tooltip
 from gvk.tutorial import Tutorial, work_area
 from gvk.updater import UpdateInfo
 
@@ -69,6 +71,8 @@ class SettingsWindowController:
         self._win: tk.Toplevel | None = None
         self._after_id: str | None = None
         self._refreshing_ui: bool = False
+        self._tooltips: list[Tooltip] = []
+        self._menus: list[tk.Menu] = []
 
     def open(self, start_tutorial: bool = False) -> None:
         def show(root: tk.Tk) -> None:
@@ -111,6 +115,10 @@ class SettingsWindowController:
         # 破棄済みの子ウィジェットも Tcl インタープリターを参照する。
         # TkThread 終了後にメインスレッドで最後の参照が外れないよう、ここで解放する。
         self._key_states.clear()
+        for tip in self._tooltips:
+            tip.hide()
+        self._tooltips.clear()
+        self._menus.clear()
         for name, value in vars(self).items():
             if isinstance(value, (tk.Misc, tk.Variable)):
                 setattr(self, name, None)
@@ -249,8 +257,17 @@ class SettingsWindowController:
         self._bypass_btn.pack(side=tk.RIGHT)
         self._chat_btn = ttk.Button(top, command=self._on_toggle_chat)
         self._chat_btn.pack(side=tk.RIGHT)
-        ttk.Button(top, text="チュートリアル", command=self._start_tutorial).pack(
-            side=tk.RIGHT, padx=8)
+        tutorial_btn = ttk.Button(top, text="チュートリアル", command=self._start_tutorial)
+        tutorial_btn.pack(side=tk.RIGHT, padx=8)
+        self._tips_var = tk.BooleanVar(win, value=snap.show_tooltips)
+        tips_chk = ttk.Checkbutton(top, text="ヒント表示", variable=self._tips_var,
+                                   command=self._on_toggle_tooltips)
+        tips_chk.pack(side=tk.RIGHT, padx=(0, 6))
+        self._tip(tips_chk, "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。")
+        self._tip(tutorial_btn, "使い方ガイドをもう一度表示します。")
+        self._tip(self._chat_btn, "稼働中ゲームの音量を「雑談モード減衰量」だけ一時的に下げます。"
+                                  "もう一度押すと元に戻ります。")
+        self._tip(self._bypass_btn, "自動音量調整を一時停止します。もう一度押すと再開します。")
 
         cfg = theme.card(win)
         cfg.pack(fill=tk.X, padx=18, pady=(0, 14))
@@ -263,6 +280,7 @@ class SettingsWindowController:
                 header, text="アップデート確認", command=self._on_check_update
             )
             self._update_btn.pack(side=tk.RIGHT)
+            self._tip(self._update_btn, "GitHub の最新版を確認し、新しい版があれば更新します。")
         ttk.Label(header, textvariable=self._update_status_var, style="Muted.TLabel").pack(
             side=tk.RIGHT, padx=10)
 
@@ -294,6 +312,9 @@ class SettingsWindowController:
         for row, scale in ((1, self._target_scale), (3, duck_scale)):
             scale.grid(row=row, column=0, columnspan=2, sticky=tk.EW, pady=2)
             scale.bind("<ButtonRelease-1>", lambda _e: self._on_apply_global())
+        self._tip(self._target_scale, "ゲーム音量をそろえる目標ラウドネスです。左ほど静かになります。"
+                                      "つまみを離すと適用されます。")
+        self._tip(duck_scale, "雑談モード中に、ゲーム音量をさらに下げる量です。")
 
         keys = ttk.Frame(controls)
         keys.pack(side=tk.RIGHT, padx=(30, 0))
@@ -303,8 +324,10 @@ class SettingsWindowController:
             ("雑談ホットキー", self._hotkey_var), ("再計測ホットキー", self._remeasure_var)
         )):
             ttk.Label(keys, text=title).grid(row=i, column=0, sticky=tk.W)
-            ttk.Entry(keys, textvariable=var, width=19, font=("Segoe UI", 10)).grid(
-                row=i, column=1, padx=10, pady=5)
+            entry = ttk.Entry(keys, textvariable=var, width=19, font=("Segoe UI", 10))
+            entry.grid(row=i, column=1, padx=10, pady=5)
+            self._tip(entry, f"{title}を入力します（例: Ctrl+Alt+F10）。空欄で無効。"
+                             "「基本設定を適用」で反映されます。")
             state = ttk.Label(keys, width=9, anchor=tk.E)
             state.grid(row=i, column=2, sticky=tk.E)
             self._key_states.append(state)
@@ -313,10 +336,15 @@ class SettingsWindowController:
         actions.pack(fill=tk.X, padx=16, pady=(8, 14))
         ttk.Label(actions, text="ホットキーは空欄で無効にできます。", style="Muted.TLabel").pack(
             side=tk.LEFT)
-        ttk.Button(actions, text="基本設定を適用", style="Primary.TButton",
-                   command=self._on_apply_global).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="全ゲームへ適用（固定解除）",
-                   command=lambda: self._on_apply_global(unlock_all=True)).pack(side=tk.RIGHT, padx=8)
+        apply_btn = ttk.Button(actions, text="基本設定を適用", style="Primary.TButton",
+                               command=self._on_apply_global)
+        apply_btn.pack(side=tk.RIGHT)
+        unlock_all_btn = ttk.Button(actions, text="全ゲームへ適用（固定解除）",
+                                    command=lambda: self._on_apply_global(unlock_all=True))
+        unlock_all_btn.pack(side=tk.RIGHT, padx=8)
+        self._tip(apply_btn, "目標音量・減衰量・ホットキーを保存して反映します。"
+                             "手動固定したゲームの音量はそのままです。")
+        self._tip(unlock_all_btn, "全ゲームの手動固定を解除し、現在の目標音量で音量を再計算します。")
 
         nb = self._notebook = ttk.Notebook(win)
         nb.pack(fill=tk.BOTH, expand=True, padx=18, pady=(0, 16))
@@ -324,12 +352,50 @@ class SettingsWindowController:
         self._build_games_tab(nb)
         self._build_rules_tab(nb)
 
+    def _tip(self, widget: tk.Misc, text: str) -> None:
+        self._tooltips.append(Tooltip(widget, text, self._tooltips_enabled))
+
+    def _tooltips_enabled(self) -> bool:
+        var = getattr(self, "_tips_var", None)
+        return bool(var.get()) if var is not None else False
+
+    def _on_toggle_tooltips(self) -> None:
+        enabled = bool(self._tips_var.get())
+        if not enabled:
+            for tip in self._tooltips:
+                tip.hide()
+        self._engine.set_ui_preferences(show_tooltips=enabled)
+
+    def _context_menu(self, tree: ttk.Treeview, entries: list[tuple[str, Callable[[], None]]]) -> None:
+        """右クリックで選択中の項目向けメニューを出す（未選択の行なら先にその行だけ選ぶ）。"""
+        menu = tk.Menu(tree, tearoff=0, bg=theme.CARD, fg=theme.TEXT, activebackground="#284D83",
+                       activeforeground=theme.TEXT, relief="flat", font=theme.FONT)
+        for label, command in entries:
+            menu.add_command(label=label, command=command)
+
+        def popup(event: tk.Event) -> None:
+            row = tree.identify_row(event.y)
+            if row and row not in tree.selection():
+                tree.selection_set(row)
+            if tree.selection():
+                menu.tk_popup(event.x_root, event.y_root)
+                menu.grab_release()
+
+        tree.bind("<Button-3>", popup, add="+")
+        self._menus.append(menu)
+
+    @staticmethod
+    def _select_all(tree: ttk.Treeview) -> str:
+        tree.selection_set(tree.get_children())
+        return "break"
+
     @staticmethod
     def _table(tab: ttk.Frame, columns: tuple[Column, ...]) -> ttk.Treeview:
         area = ttk.Frame(tab)
         area.pack(fill=tk.BOTH, expand=True)
         cols = tuple(col[0] for col in columns)
-        tree = ttk.Treeview(area, columns=cols, show="headings", selectmode="browse", height=4)
+        # Shift / Ctrl + クリックで複数選択できるようにする
+        tree = ttk.Treeview(area, columns=cols, show="headings", selectmode="extended", height=4)
         for col, label, width, anchor in columns:
             tree.heading(col, text=label)
             tree.column(col, width=width, anchor=anchor)
@@ -338,6 +404,8 @@ class SettingsWindowController:
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         tree.pack(fill=tk.BOTH, expand=True)
+        tree.bind("<Control-a>", lambda _e: SettingsWindowController._select_all(tree))
+        tree.bind("<Escape>", lambda _e: tree.selection_set(()))
         return tree
 
     def _build_live_tab(self, nb: ttk.Notebook) -> None:
@@ -350,21 +418,46 @@ class SettingsWindowController:
         ))
         self._live_map: dict[str, tuple[str, str]] = {}
         tree.bind("<<TreeviewSelect>>", self._on_live_select)
+        self._tip(tree, "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。"
+                        "下のボタンは選択中のすべてのアプリに適用されます。")
 
         bar = ttk.Frame(tab, padding=(0, 10, 0, 0))
         bar.pack(fill=tk.X)
         self._remeasure_btn = ttk.Button(bar, text="再計測", command=self._on_live_remeasure)
         self._remeasure_btn.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(bar, text="対象に追加", command=self._on_live_add_game).pack(side=tk.LEFT)
-        ttk.Button(bar, text="除外", command=self._on_live_ignore).pack(side=tk.LEFT, padx=6)
+        add_btn = ttk.Button(bar, text="対象に追加", command=self._on_live_add_game)
+        add_btn.pack(side=tk.LEFT)
+        ignore_btn = ttk.Button(bar, text="除外", command=self._on_live_ignore)
+        ignore_btn.pack(side=tk.LEFT, padx=6)
         self._mute_btn = ttk.Button(
             bar, text="非アクティブ消音切替", command=self._on_live_toggle_inactive_mute
         )
         self._mute_btn.pack(side=tk.LEFT)
-        ttk.Button(bar, text="この音量を目標基準にする", command=self._on_live_set_target_ref).pack(
-            side=tk.LEFT, padx=6)
+        target_btn = ttk.Button(bar, text="この音量を目標基準にする",
+                                command=self._on_live_set_target_ref)
+        target_btn.pack(side=tk.LEFT, padx=6)
+        self._live_count_var = tk.StringVar(tab)
+        ttk.Label(bar, textvariable=self._live_count_var, style="Muted.TLabel").pack(
+            side=tk.RIGHT, padx=10)
+        self._context_menu(tree, [
+            ("再計測", self._on_live_remeasure), ("対象に追加", self._on_live_add_game),
+            ("除外", self._on_live_ignore),
+            ("非アクティブ消音切替", self._on_live_toggle_inactive_mute),
+        ])
+        self._hide_ignored_var = tk.BooleanVar(tab, value=self._engine.settings.hide_ignored_sessions)
+        hide_chk = ttk.Checkbutton(bar, text="除外を非表示", variable=self._hide_ignored_var,
+                                   command=self._on_toggle_hide_ignored)
+        hide_chk.pack(side=tk.RIGHT)
+        self._tip(self._remeasure_btn, "選択したアプリの音量を測り直します。")
+        self._tip(add_btn, "選択したアプリを音量管理の対象に登録します（除外リストからも外します）。")
+        self._tip(ignore_btn, "選択したアプリを除外リストに追加し、音量管理の対象から外します。")
+        self._tip(self._mute_btn, "選択したアプリが背面（非アクティブ）にある間だけ自動ミュートする設定を"
+                                  "切り替えます。複数選択時は先頭の状態の反対にそろえます。")
+        self._tip(target_btn, "選択したアプリ（先頭の 1 件）の計測音量を新しい目標音量にします。")
+        self._tip(hide_chk, "状態が「除外」のアプリを一覧に表示しません。")
         self._live_vol_var, self._live_vol_lbl = self._volume_bar(
-            tab, 100, "固定", self._on_live_set_volume)
+            tab, 100, "固定", self._on_live_set_volume,
+            "スライダーの音量で、選択したアプリを手動固定します。")
 
     def _build_games_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=12)
@@ -377,23 +470,44 @@ class SettingsWindowController:
         ))
         self._games_map: dict[str, str] = {}
         tree.bind("<<TreeviewSelect>>", self._on_game_select)
+        tree.bind("<Delete>", lambda _e: self._on_game_remove())
+        self._tip(tree, "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。"
+                        "下のボタンは選択中のすべてのゲームに適用されます。")
 
         bar = ttk.Frame(tab, padding=(0, 10, 0, 0))
         bar.pack(fill=tk.X)
-        for label, command in (
-            ("有効/無効", self._on_game_toggle_enabled), ("再計測", self._on_game_remeasure),
-            ("固定解除", self._on_game_unlock), ("非アクティブ消音", self._on_game_toggle_inactive_mute),
-            ("目標基準にする", self._on_game_set_target_ref),
+        for label, command, tip in (
+            ("有効/無効", self._on_game_toggle_enabled,
+             "選択したゲームの音量管理を有効/無効に切り替えます。複数選択時は先頭の状態の反対にそろえます。"),
+            ("再計測", self._on_game_remeasure, "選択したゲームの音量を次回の有音時に測り直します。"),
+            ("固定解除", self._on_game_unlock, "手動固定を解除し、現在の目標音量で自動計算に戻します。"),
+            ("非アクティブ消音", self._on_game_toggle_inactive_mute,
+             "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。"),
+            ("目標基準にする", self._on_game_set_target_ref,
+             "選択したゲーム（先頭の 1 件）の計測音量を新しい目標音量にします。"),
         ):
-            ttk.Button(bar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(bar, text="削除", style="Danger.TButton", command=self._on_game_remove).pack(
-            side=tk.RIGHT)
+            btn = ttk.Button(bar, text=label, command=command)
+            btn.pack(side=tk.LEFT, padx=(0, 6))
+            self._tip(btn, tip)
+        remove_btn = ttk.Button(bar, text="削除", style="Danger.TButton", command=self._on_game_remove)
+        remove_btn.pack(side=tk.RIGHT)
+        self._game_count_var = tk.StringVar(tab)
+        ttk.Label(bar, textvariable=self._game_count_var, style="Muted.TLabel").pack(
+            side=tk.RIGHT, padx=10)
+        self._context_menu(tree, [
+            ("有効/無効", self._on_game_toggle_enabled), ("再計測", self._on_game_remeasure),
+            ("固定解除", self._on_game_unlock),
+            ("非アクティブ消音", self._on_game_toggle_inactive_mute),
+            ("削除", self._on_game_remove),
+        ])
+        self._tip(remove_btn, "選択したゲームの記憶を削除します（Delete キーでも可）。"
+                              "除外はされず、対象フォルダ内なら再検出されます。")
         self._game_vol_var, self._game_vol_lbl = self._volume_bar(
-            tab, 5, "保存", self._on_game_set_volume)
+            tab, 5, "保存", self._on_game_set_volume,
+            "スライダーの音量を、選択したゲームの記憶音量として手動固定します。")
 
-    @staticmethod
     def _volume_bar(
-        tab: ttk.Frame, value: int, action: str, command: Callable[[], None]
+        self, tab: ttk.Frame, value: int, action: str, command: Callable[[], None], tip: str
     ) -> tuple[tk.DoubleVar, ttk.Label]:
         bar = ttk.Frame(tab, padding=(0, 8, 0, 0))
         bar.pack(fill=tk.X)
@@ -404,7 +518,9 @@ class SettingsWindowController:
                   command=lambda v: label.config(text=f"{float(v):.0f}%")).pack(
                       side=tk.LEFT, fill=tk.X, expand=True, padx=12)
         label.pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(bar, text=action, command=command).pack(side=tk.LEFT)
+        button = ttk.Button(bar, text=action, command=command)
+        button.pack(side=tk.LEFT)
+        self._tip(button, tip)
         return var, label
 
     def _build_rules_tab(self, nb: ttk.Notebook) -> None:
@@ -419,12 +535,19 @@ class SettingsWindowController:
         paned.add(left, weight=1)
         lbar = ttk.Frame(left, padding=(0, 6, 0, 0))
         lbar.pack(side=tk.BOTTOM, fill=tk.X)
-        ttk.Button(lbar, text="フォルダ追加", command=self._on_add_dir).pack(side=tk.LEFT)
-        ttk.Button(lbar, text="削除", command=self._on_remove_dir).pack(side=tk.LEFT, padx=6)
+        add_dir_btn = ttk.Button(lbar, text="フォルダ追加", command=self._on_add_dir)
+        add_dir_btn.pack(side=tk.LEFT)
+        rm_dir_btn = ttk.Button(lbar, text="削除", command=self._on_remove_dir)
+        rm_dir_btn.pack(side=tk.LEFT, padx=6)
         self._steam_btn = ttk.Button(lbar, text="Steam フォルダを再検出",
                                      command=self._on_discover_steam)
         self._steam_btn.pack(side=tk.RIGHT)
         self._dir_list = theme.listbox(left)
+        self._dir_list.bind("<Delete>", lambda _e: self._on_remove_dir())
+        self._tip(self._dir_list, "Shift / Ctrl + クリックで複数選択できます。Delete キーで削除。")
+        self._tip(add_dir_btn, "ゲームの検出対象にするフォルダを追加します。")
+        self._tip(rm_dir_btn, "選択したフォルダを検出対象から外します（複数選択可）。")
+        self._tip(self._steam_btn, "Steam ライブラリを検出し、未登録のフォルダだけ追加します。")
 
         # 右: 除外 exe
         right = ttk.LabelFrame(paned, text="除外する実行ファイル（exe名）", padding=6)
@@ -432,8 +555,14 @@ class SettingsWindowController:
         rbar = ttk.Frame(right, padding=(0, 6, 0, 0))
         rbar.pack(side=tk.BOTTOM, fill=tk.X)
         self._ign_list = theme.listbox(right)
-        ttk.Button(rbar, text="除外追加", command=self._on_add_ignore).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(rbar, text="削除", command=self._on_remove_ignore).pack(side=tk.LEFT)
+        add_ign_btn = ttk.Button(rbar, text="除外追加", command=self._on_add_ignore)
+        add_ign_btn.pack(side=tk.LEFT, padx=(0, 6))
+        rm_ign_btn = ttk.Button(rbar, text="削除", command=self._on_remove_ignore)
+        rm_ign_btn.pack(side=tk.LEFT)
+        self._ign_list.bind("<Delete>", lambda _e: self._on_remove_ignore())
+        self._tip(self._ign_list, "Shift / Ctrl + クリックで複数選択できます。Delete キーで削除。")
+        self._tip(add_ign_btn, "除外する exe 名を追加します（カンマ・空白区切りで複数同時に追加可）。")
+        self._tip(rm_ign_btn, "選択した exe を除外リストから外します（複数選択可）。")
 
     # --- 定期リフレッシュ（ウィンドウ表示中のみ 1 秒間隔） ---
 
@@ -486,7 +615,10 @@ class SettingsWindowController:
         try:
             self._live_map.clear()
             desired_live_ids: list[str] = []
-            for i, s in enumerate(snap.sessions):
+            sessions = snap.sessions
+            if snap.hide_ignored_sessions:
+                sessions = [s for s in sessions if s.status != "ignored"]
+            for i, s in enumerate(sessions):
                 st_text = _STATUS_LABEL.get(s.status, s.status)
                 if s.status == "measuring":
                     st_text = f"計測中 {int(s.measure_progress * 100)}%"
@@ -597,16 +729,28 @@ class SettingsWindowController:
         self._target_lufs_label.config(text=_format_target_lufs_label(new_target))
         self._apply_snapshot(self._engine.get_snapshot())
 
+    def _on_toggle_hide_ignored(self) -> None:
+        self._engine.set_ui_preferences(hide_ignored_sessions=bool(self._hide_ignored_var.get()))
+        self._apply_snapshot(self._engine.get_snapshot())
+
+    def _selected_lives(self) -> list[tuple[str, str]]:
+        """選択中の起動中アプリ（exe_path, 表示名）。同じ exe の複数セッションは 1 件にまとめる。"""
+        items: dict[str, tuple[str, str]] = {}
+        for iid in self._live_tree.selection():
+            item = self._live_map.get(iid)
+            if item and normalize_path(item[0]) not in items:
+                items[normalize_path(item[0])] = item
+        return list(items.values())
+
     def _selected_live(self) -> tuple[str, str] | None:
-        sel = self._live_tree.selection()
-        if not sel:
-            return None
-        return self._live_map.get(sel[0])
+        items = self._selected_lives()
+        return items[0] if items else None
 
     def _on_live_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
         sel = self._live_tree.selection()
+        self._live_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
             return
         vals = self._live_tree.item(sel[0], "values")
@@ -619,27 +763,26 @@ class SettingsWindowController:
                 pass
 
     def _on_live_remeasure(self) -> None:
-        item = self._selected_live()
-        if item:
-            self._engine.remeasure_game(item[0])
+        for exe_path, _name in self._selected_lives():
+            self._engine.remeasure_game(exe_path)
 
     def _on_live_add_game(self) -> None:
-        item = self._selected_live()
-        if item:
-            self._engine.add_game(item[0], item[1])
+        for exe_path, name in self._selected_lives():
+            self._engine.add_game(exe_path, name)
 
     def _on_live_ignore(self) -> None:
-        item = self._selected_live()
-        if item:
-            self._engine.ignore_exe(item[0])
+        for exe_path, _name in self._selected_lives():
+            self._engine.ignore_exe(exe_path)
 
     def _on_live_toggle_inactive_mute(self) -> None:
-        item = self._selected_live()
-        if not item:
+        items = self._selected_lives()
+        if not items:
             return
-        entry = self._engine.settings.get_game(item[0])
+        # 複数選択時は先頭の状態を反転した値にそろえる
+        entry = self._engine.settings.get_game(items[0][0])
         new_val = not entry.mute_when_inactive if entry is not None else True
-        self._engine.set_game_mute_when_inactive(item[0], new_val, display_name=item[1])
+        for exe_path, name in items:
+            self._engine.set_game_mute_when_inactive(exe_path, new_val, display_name=name)
 
     def _on_live_set_target_ref(self) -> None:
         item = self._selected_live()
@@ -647,22 +790,24 @@ class SettingsWindowController:
             self._apply_target_from_exe(item[0])
 
     def _on_live_set_volume(self) -> None:
-        item = self._selected_live()
-        if item:
+        for exe_path, name in self._selected_lives():
             self._engine.set_game_volume(
-                item[0], self._live_vol_var.get() / 100.0, display_name=item[1], locked=True
+                exe_path, self._live_vol_var.get() / 100.0, display_name=name, locked=True
             )
 
+    def _selected_game_paths(self) -> list[str]:
+        return [path for iid in self._games_tree.selection()
+                if (path := self._games_map.get(iid))]
+
     def _selected_game_path(self) -> str | None:
-        sel = self._games_tree.selection()
-        if not sel:
-            return None
-        return self._games_map.get(sel[0])
+        paths = self._selected_game_paths()
+        return paths[0] if paths else None
 
     def _on_game_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
         sel = self._games_tree.selection()
+        self._game_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
             return
         vals = self._games_tree.item(sel[0], "values")
@@ -675,30 +820,31 @@ class SettingsWindowController:
                 pass
 
     def _on_game_toggle_enabled(self) -> None:
-        path = self._selected_game_path()
-        if not path:
+        paths = self._selected_game_paths()
+        entry = self._engine.settings.get_game(paths[0]) if paths else None
+        if entry is None:
             return
-        entry = self._engine.settings.get_game(path)
-        if entry is not None:
-            self._engine.set_game_enabled(path, not entry.enabled)
+        # 複数選択時は先頭の状態を反転した値にそろえる
+        new_val = not entry.enabled
+        for path in paths:
+            self._engine.set_game_enabled(path, new_val)
 
     def _on_game_remeasure(self) -> None:
-        path = self._selected_game_path()
-        if path:
+        for path in self._selected_game_paths():
             self._engine.remeasure_game(path)
 
     def _on_game_unlock(self) -> None:
-        path = self._selected_game_path()
-        if path:
+        for path in self._selected_game_paths():
             self._engine.unlock_game(path)
 
     def _on_game_toggle_inactive_mute(self) -> None:
-        path = self._selected_game_path()
-        if not path:
+        paths = self._selected_game_paths()
+        entry = self._engine.settings.get_game(paths[0]) if paths else None
+        if entry is None:
             return
-        entry = self._engine.settings.get_game(path)
-        if entry is not None:
-            self._engine.set_game_mute_when_inactive(path, not entry.mute_when_inactive)
+        new_val = not entry.mute_when_inactive
+        for path in paths:
+            self._engine.set_game_mute_when_inactive(path, new_val)
 
     def _on_game_set_target_ref(self) -> None:
         path = self._selected_game_path()
@@ -706,13 +852,11 @@ class SettingsWindowController:
             self._apply_target_from_exe(path)
 
     def _on_game_remove(self) -> None:
-        path = self._selected_game_path()
-        if path:
+        for path in self._selected_game_paths():
             self._engine.remove_game(path)
 
     def _on_game_set_volume(self) -> None:
-        path = self._selected_game_path()
-        if path:
+        for path in self._selected_game_paths():
             self._engine.set_game_volume(path, self._game_vol_var.get() / 100.0, locked=True)
 
     def _on_add_dir(self) -> None:
@@ -743,14 +887,11 @@ class SettingsWindowController:
             messagebox.showinfo("Steam フォルダを再検出", text, parent=self._win)
 
     def _on_remove_dir(self) -> None:
-        sel = self._dir_list.curselection()
+        sel = set(self._dir_list.curselection())
         if not sel:
             return
-        idx = sel[0]
-        dirs = list(self._engine.settings.game_dirs)
-        if 0 <= idx < len(dirs):
-            dirs.pop(idx)
-            self._engine.update_global_settings(game_dirs=dirs)
+        dirs = [d for i, d in enumerate(self._engine.settings.game_dirs) if i not in sel]
+        self._engine.update_global_settings(game_dirs=dirs)
 
     def _on_add_ignore(self) -> None:
         exe = simpledialog.askstring(
@@ -761,15 +902,12 @@ class SettingsWindowController:
         if not exe or not exe.strip():
             return
         igns = list(self._engine.settings.ignore_exes)
-        igns.append(exe.strip().lower())
+        igns.extend(x.lower() for x in re.split(r"[,\s;]+", exe) if x)
         self._engine.update_global_settings(ignore_exes=igns)
 
     def _on_remove_ignore(self) -> None:
-        sel = self._ign_list.curselection()
+        sel = set(self._ign_list.curselection())
         if not sel:
             return
-        idx = sel[0]
-        igns = list(self._engine.settings.ignore_exes)
-        if 0 <= idx < len(igns):
-            igns.pop(idx)
-            self._engine.update_global_settings(ignore_exes=igns)
+        igns = [x for i, x in enumerate(self._engine.settings.ignore_exes) if i not in sel]
+        self._engine.update_global_settings(ignore_exes=igns)

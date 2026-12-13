@@ -257,6 +257,8 @@ class AppSettings:
     games: dict[str, GameEntry] = field(default_factory=dict)
     remeasure_hotkey: str = DEFAULT_REMEASURE_HOTKEY
     tutorial_completed: bool = False
+    show_tooltips: bool = True  # 設定画面のマウスホバー説明を表示する
+    hide_ignored_sessions: bool = False  # 起動中アプリ一覧で「除外」状態を隠す
 
     def normalized_ignore_set(self) -> set[str]:
         return {x.strip().lower() for x in self.ignore_exes if x.strip()}
@@ -379,6 +381,8 @@ def load_settings(config_path: Path) -> AppSettings:
             str(raw.get("remeasure_hotkey", DEFAULT_REMEASURE_HOTKEY))
         ),
         tutorial_completed=bool(raw.get("tutorial_completed", True)),
+        show_tooltips=bool(raw.get("show_tooltips", True)),
+        hide_ignored_sessions=bool(raw.get("hide_ignored_sessions", False)),
         measure_samples=max(10, int(raw.get("measure_samples", DEFAULT_MEASURE_SAMPLES))),
         min_volume=clamp(float(raw.get("min_volume", DEFAULT_MIN_VOLUME)), 0.005, 0.5),
         auto_detect_dirs=bool(raw.get("auto_detect_dirs", True)),
@@ -397,6 +401,8 @@ def save_settings(config_path: Path, settings: AppSettings) -> None:
         "chat_mode_hotkey": settings.chat_mode_hotkey,
         "remeasure_hotkey": settings.remeasure_hotkey,
         "tutorial_completed": settings.tutorial_completed,
+        "show_tooltips": settings.show_tooltips,
+        "hide_ignored_sessions": settings.hide_ignored_sessions,
         "measure_samples": settings.measure_samples,
         "min_volume": round(settings.min_volume, 4),
         "auto_detect_dirs": settings.auto_detect_dirs,

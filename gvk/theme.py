@@ -91,7 +91,8 @@ def card(parent: tk.Misc) -> tk.Frame:
 def listbox(parent: tk.Misc) -> tk.Listbox:
     box = tk.Listbox(parent, font=FONT, height=4, bg=BG, fg=TEXT, selectbackground="#284D83",
                      selectforeground=TEXT, relief="flat", highlightthickness=1,
-                     highlightbackground=BORDER, highlightcolor=ACCENT, activestyle="none")
+                     highlightbackground=BORDER, highlightcolor=ACCENT, activestyle="none",
+                     selectmode=tk.EXTENDED, exportselection=False)
     scroll = ttk.Scrollbar(parent, command=box.yview)
     box.configure(yscrollcommand=scroll.set)
     scroll.pack(side=tk.RIGHT, fill=tk.Y)
