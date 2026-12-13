@@ -325,22 +325,23 @@ class WasapiBackend:
         except (COMError, OSError):
             return False
 
-    def set_mute(self, session_key: str, muted: bool) -> bool:
+    def set_mute(self, session_key: str, muted: bool) -> bool | None:
         """指定セッションの Windows 音量ミキサーのミュート状態を設定する。"""
         handle = self._handles.get(session_key)
         if handle is None:
-            return False
+            return None
+        # True: changed; False: already in the requested state; None: unavailable.
         want = bool(muted)
         try:
             current = bool(handle.simple_volume.GetMute())
             if current == want:
                 handle.snapshot.muted = current
-                return True
+                return False
             handle.simple_volume.SetMute(1 if want else 0, None)
             handle.snapshot.muted = want
             return True
         except (COMError, OSError):
-            return False
+            return None
 
     def get_foreground_info(self) -> tuple[int, str, bool]:
         """現在のフォアグラウンドウィンドウの (pid, 正規化exeパス, 最小化中か) を返す。"""

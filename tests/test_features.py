@@ -205,9 +205,11 @@ def test_tray_start_hotkeys_and_exit(tmp_path, monkeypatch, existing):
     monkeypatch.setattr(config, "discover_steam_game_dirs", lambda: [])
     monkeypatch.setattr(tray, "_resolve_root_and_config", lambda _: (tmp_path, Mock()))
     for name in ("TkThread", "TrayApp", "HotkeyManager", "SettingsWindowController",
-                 "cleanup_old_binary", "ThreadWorker"):
+                 "mark_update_ready", "ThreadWorker"):
         monkeypatch.setattr(tray, name, Mock())
-    monkeypatch.setattr(tray, "threading", SimpleNamespace(Lock=threading.Lock, Thread=Mock()))
+    monkeypatch.setattr(tray, "threading", SimpleNamespace(
+        Lock=threading.Lock, Thread=Mock(), local=threading.local,
+    ))
     app = tray.TrayApp.return_value
     manager = tray.HotkeyManager.return_value
     gui = tray.SettingsWindowController.return_value
@@ -235,6 +237,16 @@ def test_tray_start_hotkeys_and_exit(tmp_path, monkeypatch, existing):
         assert not engine.settings.get_game(exe).locked
         assert engine.get_snapshot().measuring_count == 1
         gui.refresh.assert_called_once()
+        tray.mark_update_ready.assert_not_called()
+
+        def fake_loop(_stop, _ctx):
+            engine._emit_state()
+            tray.mark_update_ready.assert_not_called()
+            engine._emit_state()
+            tray.mark_update_ready.assert_called_once_with()
+
+        engine.run_loop = fake_loop
+        tray.ThreadWorker.call_args.args[0](threading.Event(), None)
         args["on_exit_app"]()
         app.stop.assert_called_once()
         return 0

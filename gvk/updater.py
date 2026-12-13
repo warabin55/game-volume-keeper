@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -156,19 +158,163 @@ def can_self_update() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def cleanup_old_binary(exe_path: Path | None = None) -> None:
-    """前回アップデート時の退避ファイル（.old）が残っていれば削除する。"""
-    if exe_path is None:
-        if not can_self_update():
-            return
-        exe_path = Path(sys.executable).resolve()
-    old_path = exe_path.with_suffix(exe_path.suffix + ".old")
-    if old_path.exists():
+_UPDATE_TOKEN_ENV = "GVK_UPDATE_TOKEN"
+
+
+def mark_update_ready() -> None:
+    """音声ワーカー起動後、更新ヘルパーへ今回の起動成功を通知する。"""
+    token = os.environ.get(_UPDATE_TOKEN_ENV)
+    if not can_self_update() or token is None or not re.fullmatch(r"[0-9a-f]{32}", token):
+        return
+    target = Path(sys.executable).resolve()
+    ready = target.with_name(f"{target.name}.ready-{token}")
+    temporary = ready.with_name(f"{ready.name}.tmp")
+    try:
+        temporary.write_text(token, encoding="ascii")
+        temporary.replace(ready)
+    except OSError:
+        log.warning("アップデート起動確認を記録できませんでした", exc_info=True)
+        return
+    finally:
         try:
-            old_path.unlink()
-            log.info("旧バイナリを削除しました: %s", old_path)
+            temporary.unlink(missing_ok=True)
         except OSError:
             pass
+    os.environ.pop(_UPDATE_TOKEN_ENV, None)
+
+
+_REPLACE_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+function Write-UpdateLog([string]$message) {
+    try {
+        $logDir = Join-Path ([IO.Path]::GetDirectoryName($target)) 'logs'
+        [IO.Directory]::CreateDirectory($logDir) | Out-Null
+        $line = ('{0:o} {1}' -f [DateTime]::Now, $message) + [Environment]::NewLine
+        [IO.File]::AppendAllText((Join-Path $logDir 'game-volume-keeper-update.log'), $line)
+    } catch { }
+}
+function Restore-Previous {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            if ([IO.File]::Exists($target)) {
+                [IO.File]::Replace($oldFile, $target, [NullString]::Value, $true)
+            } else {
+                [IO.File]::Move($oldFile, $target)
+            }
+            return
+        } catch {
+            if ($i -eq 19) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+# The old app must be gone before touching the binary. If the bootloader
+# still holds it briefly, retry the atomic swap without discarding backups.
+$parent = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+if ($null -ne $parent -and -not $parent.WaitForExit($parentTimeoutMs)) {
+    Write-UpdateLog 'Update cancelled: original process did not exit.'
+    exit 1
+}
+$started = $null
+$startedAt = $null
+try {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            [IO.File]::Replace($newFile, $target, $oldFile, $true)
+            break
+        } catch {
+            if ($i -eq 19 -or [IO.File]::Exists($oldFile) -or -not [IO.File]::Exists($target)) {
+                throw
+            }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    $env:GVK_UPDATE_TOKEN = $token
+    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+    try {
+        $started = Start-Process -FilePath $target -WindowStyle Hidden -PassThru
+        $startedAt = $started.StartTime
+    } finally {
+        Remove-Item Env:GVK_UPDATE_TOKEN -ErrorAction SilentlyContinue
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt $startupTimeoutMs) {
+        if ($started.HasExited) { throw 'The updated process exited before startup completed.' }
+        if ([IO.File]::Exists($readyFile) -and [IO.File]::ReadAllText($readyFile) -eq $token) {
+            if ($started.WaitForExit($readyGraceMs)) {
+                throw 'The updated process exited immediately after startup.'
+            }
+            try {
+                [IO.File]::Delete($oldFile)
+            } catch {
+                Write-UpdateLog ("Updated process is ready; backup retained: " + $oldFile)
+            }
+            exit 0
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'Timed out waiting for startup confirmation.'
+} catch {
+    Write-UpdateLog ("Update failed: " + $_.Exception.Message)
+    if ([IO.File]::Exists($oldFile)) {
+        try {
+            if ($null -ne $started -and -not $started.HasExited) {
+                # Stop only the same launched app; the one-file bootloader owns
+                # a child process that must release the executable as well.
+                $current = Get-Process -Id $started.Id -ErrorAction SilentlyContinue
+                if ($null -ne $current -and $null -ne $startedAt -and
+                    $current.StartTime -eq $startedAt -and $current.Path -eq $target) {
+                    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        & $taskkill /PID $started.Id /T /F 2>$null | Out-Null
+                    } finally {
+                        $ErrorActionPreference = 'Stop'
+                    }
+                }
+            }
+            Restore-Previous
+            Write-UpdateLog 'Previous executable restored.'
+            Start-Process -FilePath $target -WindowStyle Hidden
+        } catch {
+            Write-UpdateLog ("Automatic recovery failed. Check for the backup at " + $oldFile + ": " +
+                $_.Exception.Message)
+        }
+    } elseif ([IO.File]::Exists($target)) {
+        # Swap never took place; reopen the unchanged original.
+        try { Start-Process -FilePath $target -WindowStyle Hidden } catch {
+            Write-UpdateLog ("Could not reopen the original executable: " + $_.Exception.Message)
+        }
+    }
+    exit 1
+} finally {
+    try { [IO.File]::Delete($readyFile) } catch { }
+}
+"""
+
+
+def _replace_script(
+    new_file: Path,
+    target: Path,
+    parent_pid: int,
+    token: str,
+    *,
+    parent_timeout_ms: int = 30_000,
+    startup_timeout_ms: int = 45_000,
+    ready_grace_ms: int = 2_000,
+) -> str:
+    def ps_quote(value: str | Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    old_file = target.with_name(f"{target.name}.old-{token}")
+    ready_file = target.with_name(f"{target.name}.ready-{token}")
+    return (
+        f"$pidToWait = {int(parent_pid)}; $parentTimeoutMs = {int(parent_timeout_ms)}; "
+        f"$startupTimeoutMs = {int(startup_timeout_ms)}; $readyGraceMs = {int(ready_grace_ms)}; "
+        f"$target = {ps_quote(target)}; $newFile = {ps_quote(new_file)}; "
+        f"$oldFile = {ps_quote(old_file)}; $readyFile = {ps_quote(ready_file)}; "
+        f"$token = {ps_quote(token)};\n" + _REPLACE_SCRIPT
+    )
 
 
 def launch_self_replace_helper(
@@ -176,40 +322,14 @@ def launch_self_replace_helper(
     target_exe: Path | None = None,
     parent_pid: int | None = None,
 ) -> None:
-    """親プロセス終了後に exe を差し替えて再起動する非表示ヘルパーを起動する。"""
+    """通常終了を待ち、差し替え後の起動確認まで旧版を保持する。"""
     target = (target_exe or Path(sys.executable)).resolve()
     new_file = new_exe.resolve()
-    old_file = target.with_suffix(target.suffix + ".old")
+    if new_file == target or new_file.parent != target.parent:
+        raise ValueError("更新ファイルは実行中の exe と同じフォルダーの別ファイルにしてください")
     pid = os.getpid() if parent_pid is None else parent_pid
-
-    def _ps_quote(p: Path) -> str:
-        return "'" + str(p).replace("'", "''") + "'"
-
-    ps_script = (
-        f"$pidToWait = {int(pid)}; "
-        f"$target = {_ps_quote(target)}; "
-        f"$newFile = {_ps_quote(new_file)}; "
-        f"$oldFile = {_ps_quote(old_file)}; "
-        "for ($i = 0; $i -lt 75; $i++) { "
-        "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break } "
-        "  Start-Sleep -Milliseconds 200 "
-        "} "
-        "Start-Sleep -Milliseconds 300; "
-        "for ($r = 0; $r -lt 20; $r++) { "
-        "  try { "
-        "    if (Test-Path -LiteralPath $oldFile) { Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue } "
-        "    if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $oldFile -Force } "
-        "    Move-Item -LiteralPath $newFile -Destination $target -Force; "
-        "    Start-Process -FilePath $target; "
-        "    break "
-        "  } catch { "
-        "    if ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $oldFile)) { "
-        "      Move-Item -LiteralPath $oldFile -Destination $target -Force -ErrorAction SilentlyContinue "
-        "    } "
-        "    Start-Sleep -Milliseconds 300 "
-        "  } "
-        "}"
-    )
+    ps_script = _replace_script(new_file, target, pid, uuid.uuid4().hex)
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
 
     flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -220,12 +340,13 @@ def launch_self_replace_helper(
         [
             "powershell.exe",
             "-NoProfile",
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-WindowStyle",
             "Hidden",
-            "-Command",
-            ps_script,
+            "-EncodedCommand",
+            encoded,
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

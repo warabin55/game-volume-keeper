@@ -38,7 +38,7 @@ class AudioBackendProtocol(Protocol):
     def read_loudness(self, session_key: str) -> tuple[list[float], float] | None: ...
     def retain_captures(self, keys: set[str]) -> None: ...
     def set_volume(self, session_key: str, volume: float) -> bool: ...
-    def set_mute(self, session_key: str, muted: bool) -> bool: ...
+    def set_mute(self, session_key: str, muted: bool) -> bool | None: ...
     def get_foreground_info(self) -> tuple[int, str, bool]: ...
 
 
@@ -201,6 +201,7 @@ class VolumeKeeperEngine:
             new_val = self._bypass
             if new_val:
                 self._calibrators.clear()
+                self._pending_volumes.clear()
             else:
                 self._queue_reapply_all_locked()
         log.info("バイパスを %s に切り替えました", "ON" if new_val else "OFF")
@@ -215,6 +216,7 @@ class VolumeKeeperEngine:
             self._bypass = enabled
             if enabled:
                 self._calibrators.clear()
+                self._pending_volumes.clear()
             else:
                 self._queue_reapply_all_locked()
         self._wake.set()
@@ -636,11 +638,10 @@ class VolumeKeeperEngine:
 
         # 1. GUI/トレイからの即時音量反映キューを処理
         with self._lock:
-            pending = dict(self._pending_volumes)
+            pending = {} if self._bypass else dict(self._pending_volumes)
             self._pending_volumes.clear()
-        for skey, vol in pending.items():
-            if self._backend.set_volume(skey, vol):
-                with self._lock:
+            for skey, vol in pending.items():
+                if self._backend.set_volume(skey, vol):
                     self._applied_volumes[skey] = vol
 
         # 2. 定期セッションスキャン（最低 2 秒間隔）
@@ -684,7 +685,7 @@ class VolumeKeeperEngine:
                     unmute_now.append(skey)
 
         for skey in unmute_now:
-            if self._backend.set_mute(skey, False):
+            if self._backend.set_mute(skey, False) is not None:
                 with self._lock:
                     self._auto_muted_keys.discard(skey)
 
@@ -709,7 +710,7 @@ class VolumeKeeperEngine:
                         log.info("非アクティブのため自動ミュート: %s", s.exe_name)
             else:
                 if already_auto_muted:
-                    if self._backend.set_mute(s.session_key, False):
+                    if self._backend.set_mute(s.session_key, False) is not None:
                         with self._lock:
                             self._auto_muted_keys.discard(s.session_key)
                         log.info("アクティブ復帰のためミュート解除: %s", s.exe_name)
@@ -828,8 +829,10 @@ class VolumeKeeperEngine:
                 self._save_locked()
 
         for skey, vol in apply_list:
-            if self._backend.set_volume(skey, vol):
-                with self._lock:
+            with self._lock:
+                if self._bypass:
+                    break
+                if self._backend.set_volume(skey, vol):
                     self._applied_volumes[skey] = vol
 
     def _step_calibrators(self) -> bool:

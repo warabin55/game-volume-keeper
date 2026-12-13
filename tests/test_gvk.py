@@ -61,13 +61,15 @@ class FakeAudioBackend:
                 return True
         return False
 
-    def set_mute(self, session_key: str, muted: bool) -> bool:
+    def set_mute(self, session_key: str, muted: bool) -> bool | None:
         self.mute_calls.append((session_key, muted))
         for s in self.sessions:
             if s.session_key == session_key:
+                if s.muted == muted:
+                    return False
                 s.muted = muted
                 return True
-        return False
+        return None
 
     def get_foreground_info(self) -> tuple[int, str, bool]:
         return self.foreground
@@ -408,7 +410,6 @@ def test_updater_version_check_and_sha256_verify(tmp_path: Path) -> None:
     import json
     from gvk.updater import (
         check_for_update,
-        cleanup_old_binary,
         download_and_verify_update,
         is_newer_version,
         parse_version,
@@ -467,9 +468,53 @@ def test_updater_version_check_and_sha256_verify(tmp_path: Path) -> None:
         download_and_verify_update(info, bad_dest, fetcher=bad_sha_fetcher)
     assert not bad_dest.exists()
 
-    # Old binary cleanup
-    cur_exe = tmp_path / "GameVolumeKeeper.exe"
-    old_exe = tmp_path / "GameVolumeKeeper.exe.old"
-    old_exe.write_bytes(b"old")
-    cleanup_old_binary(cur_exe)
-    assert not old_exe.exists()
+
+def _make_audio_control_case(monkeypatch, *, application_already_muted=False):
+    exe = normalize_path(r"C:\Games\Test\game.exe")
+    settings = AppSettings(game_dirs=[])
+    settings.upsert_game(GameEntry(
+        exe_path=exe, display_name="Test", volume=0.65, locked=True,
+        mute_when_inactive=True,
+    ))
+    session = AudioSessionSnapshot(
+        session_key="game", device_id="device", device_name="Device",
+        pid=56, exe_path=exe, exe_name="game.exe", display_name="Test",
+        volume=0.65, muted=application_already_muted, active=True,
+    )
+    backend = FakeAudioBackend()
+    backend.sessions = [session]
+    monkeypatch.setattr("gvk.engine.load_settings", lambda _: settings)
+    return VolumeKeeperEngine(Path("unused.json"), backend), backend, session
+
+
+def test_auto_mute_preserves_preexisting_manual_mute(monkeypatch):
+    engine, backend, session = _make_audio_control_case(
+        monkeypatch, application_already_muted=True,
+    )
+    engine.step(now=10)
+    backend.foreground = (session.pid, session.exe_path, False)
+    engine.step(now=10.2)
+    engine.set_bypass(True)
+    engine.step(now=10.4)
+    engine.unmute_all_auto_muted()
+    assert session.muted
+    assert not any(not muted for _, muted in backend.mute_calls)
+
+
+@pytest.mark.parametrize("toggle", [True, False])
+def test_bypass_discards_queued_volume_and_reapplies_when_resumed(monkeypatch, toggle):
+    engine, backend, session = _make_audio_control_case(monkeypatch)
+    backend.foreground = (session.pid, session.exe_path, False)
+    engine.step(now=10)
+    engine.set_chat_mode(True)
+    if toggle:
+        engine.toggle_bypass()
+    else:
+        engine.set_bypass(True)
+    engine.step(now=10.2)
+    assert backend.set_calls == []
+    assert session.volume == pytest.approx(0.65)
+
+    engine.set_bypass(False)
+    engine.step(now=10.4)
+    assert session.volume == pytest.approx(0.65 * db_to_linear(-12))

@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from .hotkey import parse_hotkey
+
 if sys.platform == "win32":
     import winreg
 else:
@@ -330,64 +332,99 @@ def is_game_exe(exe_path: str, settings: AppSettings) -> tuple[bool, str]:
     return False, "unmatched"
 
 
+def _setting_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _bounded_setting(value: object, default: float, lo: float, hi: float) -> float:
+    number = _setting_float(value)
+    return default if number is None else clamp(number, lo, hi)
+
+
+def _setting_bool(value: object, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _setting_samples(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return DEFAULT_MEASURE_SAMPLES
+    try:
+        return max(10, int(value))
+    except (ValueError, OverflowError):
+        return DEFAULT_MEASURE_SAMPLES
+
+
+def _setting_hotkey(value: object, default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    if not value.strip():
+        return ""  # Explicitly disabled.
+    normalized = normalize_hotkey(value)
+    return normalized if parse_hotkey(normalized) is not None else default
+
+
+def _setting_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) and "\0" not in value else ""
+
+
+def _setting_text_list(values: list) -> list[str]:
+    return [value for item in values if (value := _setting_text(item))]
+
+
 def load_settings(config_path: Path) -> AppSettings:
-    """JSON 設定ファイルを読み込む。存在しなければ既定値を生成する。"""
-    if not config_path.exists():
-        return AppSettings()
+    """Load settings, keeping healthy fields when individual saved values are invalid."""
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return AppSettings()
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return AppSettings(tutorial_completed=True)
+    if not isinstance(raw, dict):
         return AppSettings(tutorial_completed=True)
 
     games: dict[str, GameEntry] = {}
-    for k, v in (raw.get("games") or {}).items():
-        if not isinstance(v, dict):
-            continue
-        nk = normalize_path(v.get("exe_path") or k)
-        if not nk:
-            continue
-        games[nk] = GameEntry(
-            exe_path=nk,
-            display_name=str(v.get("display_name") or os.path.basename(nk)),
-            volume=clamp(float(v.get("volume", 1.0)), DEFAULT_MIN_VOLUME, 1.0),
-            measured_lufs=(
-                float(v["measured_lufs"])
-                if v.get("measured_lufs") is not None
-                else None
-            ),
-            enabled=bool(v.get("enabled", True)),
-            locked=bool(v.get("locked", False)),
-            mute_when_inactive=bool(v.get("mute_when_inactive", False)),
-            last_seen=str(v.get("last_seen", "")),
-        )
+    raw_games = raw.get("games")
+    if isinstance(raw_games, dict):
+        for key, entry in raw_games.items():
+            if not isinstance(entry, dict):
+                continue
+            exe_path = normalize_path(_setting_text(entry.get("exe_path")) or _setting_text(key))
+            if not exe_path:
+                continue
+            volume = _setting_float(entry.get("volume", 1.0))
+            games[exe_path] = GameEntry(
+                exe_path=exe_path,
+                display_name=_setting_text(entry.get("display_name")) or os.path.basename(exe_path),
+                volume=1.0 if volume is None else clamp(volume, DEFAULT_MIN_VOLUME, 1.0),
+                # A corrupt saved volume must not be immediately restored as a measured/manual value.
+                measured_lufs=None if volume is None else _setting_float(entry.get("measured_lufs")),
+                enabled=_setting_bool(entry.get("enabled"), True),
+                locked=volume is not None and _setting_bool(entry.get("locked"), False),
+                mute_when_inactive=_setting_bool(entry.get("mute_when_inactive"), False),
+                last_seen=_setting_text(entry.get("last_seen")),
+            )
 
     game_dirs = raw.get("game_dirs")
-    if not isinstance(game_dirs, list):
-        game_dirs = default_game_dirs()
-
     ignore_exes = raw.get("ignore_exes")
-    if not isinstance(ignore_exes, list):
-        ignore_exes = list(DEFAULT_IGNORE_EXES)
-
     return AppSettings(
-        target_lufs=clamp(float(raw.get("target_lufs", DEFAULT_TARGET_LUFS)), -60.0, -1.0),
-        chat_mode_duck_db=clamp(
-            float(raw.get("chat_mode_duck_db", DEFAULT_CHAT_DUCK_DB)), -36.0, -1.0
-        ),
-        chat_mode_hotkey=normalize_hotkey(
-            str(raw.get("chat_mode_hotkey", DEFAULT_CHAT_HOTKEY))
-        ),
-        remeasure_hotkey=normalize_hotkey(
-            str(raw.get("remeasure_hotkey", DEFAULT_REMEASURE_HOTKEY))
-        ),
-        tutorial_completed=bool(raw.get("tutorial_completed", True)),
-        show_tooltips=bool(raw.get("show_tooltips", True)),
-        hide_ignored_sessions=bool(raw.get("hide_ignored_sessions", False)),
-        measure_samples=max(10, int(raw.get("measure_samples", DEFAULT_MEASURE_SAMPLES))),
-        min_volume=clamp(float(raw.get("min_volume", DEFAULT_MIN_VOLUME)), 0.005, 0.5),
-        auto_detect_dirs=bool(raw.get("auto_detect_dirs", True)),
-        game_dirs=[str(x) for x in game_dirs],
-        ignore_exes=[str(x) for x in ignore_exes],
+        target_lufs=_bounded_setting(raw.get("target_lufs"), DEFAULT_TARGET_LUFS, -60.0, -1.0),
+        chat_mode_duck_db=_bounded_setting(raw.get("chat_mode_duck_db"), DEFAULT_CHAT_DUCK_DB, -36.0, -1.0),
+        chat_mode_hotkey=_setting_hotkey(raw.get("chat_mode_hotkey"), DEFAULT_CHAT_HOTKEY),
+        remeasure_hotkey=_setting_hotkey(raw.get("remeasure_hotkey"), DEFAULT_REMEASURE_HOTKEY),
+        tutorial_completed=_setting_bool(raw.get("tutorial_completed"), True),
+        show_tooltips=_setting_bool(raw.get("show_tooltips"), True),
+        hide_ignored_sessions=_setting_bool(raw.get("hide_ignored_sessions"), False),
+        measure_samples=_setting_samples(raw.get("measure_samples")),
+        min_volume=_bounded_setting(raw.get("min_volume"), DEFAULT_MIN_VOLUME, 0.005, 0.5),
+        auto_detect_dirs=_setting_bool(raw.get("auto_detect_dirs"), True),
+        game_dirs=_setting_text_list(game_dirs) if isinstance(game_dirs, list) else default_game_dirs(),
+        ignore_exes=_setting_text_list(ignore_exes) if isinstance(ignore_exes, list) else list(DEFAULT_IGNORE_EXES),
         games=games,
     )
 

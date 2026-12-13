@@ -23,9 +23,9 @@ from gvk.updater import (
     UpdateInfo,
     can_self_update,
     check_for_update,
-    cleanup_old_binary,
     download_and_verify_update,
     launch_self_replace_helper,
+    mark_update_ready,
 )
 
 log = logging.getLogger(__name__)
@@ -84,11 +84,19 @@ def run_tray(project_dir: Path | None = None) -> int:
     tk_thread = TkThread()
     app_ref: dict[str, TrayApp] = {}
     update_lock = threading.Lock()
+    update_probe = threading.local()
     update_state: dict[str, object] = {"info": None, "busy": False}
 
     def on_state(state: str, detail: str) -> None:
         if "app" in app_ref:
             app_ref["app"].set_state(state, detail)
+            # The first worker state only confirms audio initialization.
+            # The second comes after a complete polling step.
+            states = getattr(update_probe, "states", None)
+            if states is not None:
+                update_probe.states = states + 1
+                if states >= 1:
+                    mark_update_ready()
 
     def on_hotkey_change(new_spec: str) -> None:
         hotkey_mgr.start(new_spec, engine.settings.remeasure_hotkey)
@@ -124,6 +132,7 @@ def run_tray(project_dir: Path | None = None) -> int:
                 f"v{info.latest_version} をダウンロード・検証しています...",
                 key=f"updating_{info.latest_version}",
             )
+        update_handed_off = False
         try:
             exe_path = Path(sys.executable).resolve()
             staged = exe_path.with_suffix(exe_path.suffix + ".new")
@@ -131,6 +140,7 @@ def run_tray(project_dir: Path | None = None) -> int:
             launch_self_replace_helper(staged, target_exe=exe_path)
             if "app" in app_ref:
                 app_ref["app"].stop()
+            update_handed_off = True
         except Exception as exc:
             log.exception("自動アップデートに失敗しました")
             tk_thread.call(
@@ -141,8 +151,9 @@ def run_tray(project_dir: Path | None = None) -> int:
                 )
             )
         finally:
-            with update_lock:
-                update_state["busy"] = False
+            if not update_handed_off:
+                with update_lock:
+                    update_state["busy"] = False
 
     def on_check_update_interactive() -> None:
         with update_lock:
@@ -239,7 +250,6 @@ def run_tray(project_dir: Path | None = None) -> int:
     )
 
     def on_start(_app: TrayApp) -> None:
-        cleanup_old_binary()
         on_hotkey_change(engine.settings.chat_mode_hotkey)
         if not engine.settings.tutorial_completed:
             gui.open(start_tutorial=True)
@@ -299,8 +309,15 @@ def run_tray(project_dir: Path | None = None) -> int:
     app.add_menu(update_menu_label, on_check_update_interactive)
     app.add_separator()
 
+    def run_worker(stop: threading.Event, ctx: object) -> None:
+        update_probe.states = 0
+        try:
+            engine.run_loop(stop, ctx)
+        finally:
+            del update_probe.states
+
     try:
-        return int(app.run(ThreadWorker(engine.run_loop)))
+        return int(app.run(ThreadWorker(run_worker)))
     finally:
         hotkey_mgr.stop()
         try:
