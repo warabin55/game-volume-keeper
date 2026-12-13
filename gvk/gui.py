@@ -147,6 +147,7 @@ class SettingsWindowController:
             if base and (base / "assets" / "icon.ico").exists():
                 try:
                     win.iconbitmap(str(base / "assets" / "icon.ico"))
+                    win.iconbitmap(default=str(base / "assets" / "icon.ico"))
                 except Exception:
                     pass
                 break

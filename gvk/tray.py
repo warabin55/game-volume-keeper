@@ -31,6 +31,23 @@ from gvk.updater import (
 log = logging.getLogger(__name__)
 
 
+def _bundled_icon() -> Path | None:
+    """トレイ・ウィンドウ共通のアプリアイコン（assets/icon.ico）のパス。"""
+    base = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False)         else Path(__file__).resolve().parent.parent
+    icon = base / "assets" / "icon.ico"
+    return icon if icon.exists() else None
+
+
+def _set_app_user_model_id() -> None:
+    """タスクバーを python(w).exe とは別アプリとして扱わせ、ウィンドウのアイコンを使わせる。"""
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("warabin55.GameVolumeKeeper")
+    except Exception:
+        log.debug("AppUserModelID を設定できませんでした", exc_info=True)
+
+
 def _resolve_root_and_config(project_dir: Path | None) -> tuple[Path, AppConfig]:
     """実行形態（ソース実行 / PyInstaller 単一 exe）に応じて基準ディレクトリと AppConfig を返す。"""
     if project_dir is not None:
@@ -52,6 +69,7 @@ def _resolve_root_and_config(project_dir: Path | None) -> tuple[Path, AppConfig]
             args=(),
             required_modules=(),
             task_name="GameVolumeKeeper",
+            icon=_bundled_icon(),
         )
     root_dir = Path(__file__).resolve().parent.parent
     return root_dir, load_tray_config(root_dir)
@@ -59,6 +77,7 @@ def _resolve_root_and_config(project_dir: Path | None) -> tuple[Path, AppConfig]
 
 def run_tray(project_dir: Path | None = None) -> int:
     """トレイ常駐アプリを起動する。"""
+    _set_app_user_model_id()
     root_dir, cfg = _resolve_root_and_config(project_dir)
     config_path = root_dir / "data" / "config.json"
 

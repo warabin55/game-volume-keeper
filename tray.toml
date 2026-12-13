@@ -2,6 +2,7 @@
 id = "game-volume-keeper"
 name = "GameVolumeKeeper"
 letter = "G"
+icon = "assets/icon.ico"
 
 [run]
 python = ".venv/Scripts/pythonw.exe"
