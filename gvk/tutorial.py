@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import tkinter as tk
+import tkinter.font as tkfont
 from ctypes import wintypes
 from tkinter import ttk
 from typing import Callable, NamedTuple
 
 from gvk import theme
+from gvk.textwrap_ja import wrap_ja
 
 
 class Step(NamedTuple):
@@ -116,7 +118,7 @@ class Tutorial:
                              highlightthickness=2, padx=18, pady=14)
         self.heading = ttk.Label(self.body, style="Heading.TLabel")
         self.heading.pack(anchor=tk.W)
-        self.description = ttk.Label(self.body, wraplength=340, justify=tk.LEFT)
+        self.description = ttk.Label(self.body, justify=tk.LEFT)
         self.description.pack(fill=tk.X, pady=(8, 14))
         bar = ttk.Frame(self.body)
         bar.pack(fill=tk.X)
@@ -138,7 +140,9 @@ class Tutorial:
             self.notebook.select(step.tab)
         self.counter.configure(text=f"{self.index + 1} / {len(TUTORIAL_STEPS)}")
         self.heading.configure(text=step.title)
-        self.description.configure(text=step.body.format(**self._keys))
+        font = tkfont.Font(root=self.description, font=ttk.Style(self.description).lookup("TLabel", "font")
+                           or "TkDefaultFont")
+        self.description.configure(text=wrap_ja(step.body.format(**self._keys), font, 340))
         self.next_button.configure(text="完了" if self.index + 1 == len(TUTORIAL_STEPS) else "次へ")
         self._schedule()
 

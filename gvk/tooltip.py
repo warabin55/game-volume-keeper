@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import tkinter as tk
+import tkinter.font as tkfont
 from typing import Callable
 
 from gvk import theme
+from gvk.textwrap_ja import wrap_ja
 
 _DELAY_MS = 450
 _WRAP_PX = 360
@@ -52,9 +54,10 @@ class Tooltip:
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-topmost", True)
+        font = tkfont.Font(root=popup, font=theme.FONT)
         tk.Label(
-            popup, text=self.text, justify=tk.LEFT, wraplength=_WRAP_PX,
-            bg=theme.BORDER, fg=theme.TEXT, font=theme.FONT, padx=8, pady=5,
+            popup, text=wrap_ja(self.text, font, _WRAP_PX), justify=tk.LEFT,
+            bg=theme.BORDER, fg=theme.TEXT, font=font, padx=8, pady=5,
         ).pack()
         popup.update_idletasks()
         x = self.widget.winfo_rootx() + 8
