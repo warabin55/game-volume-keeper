@@ -19,7 +19,7 @@ def _k_response() -> np.ndarray:
         1 - 1.69065929318241*z + 0.73248077421585*z*z
     )
     rlb = (1 - z)**2 / (1 - 1.99004745483398*z + 0.99007225036621*z*z)
-    return (shelf * rlb)[:, None]
+    return shelf * rlb
 
 
 _K_RESPONSE = _k_response()
@@ -32,27 +32,40 @@ class LoudnessMeter:
             0.0 if bit == 3 else 1.41 if bit in (4, 5, 9, 10) else 1.0
             for bit in range(speaker_mask.bit_length()) if speaker_mask & (1 << bit)
         ])
-        self._previous = np.zeros((HOP, len(self.weights)))
-        self._partial = self._previous[:0]
+        # Channels are contiguous along the FFT axis. The front half keeps the
+        # previous hop; the back half collects the next, even across packets.
+        self._window = np.zeros((len(self.weights), 2 * HOP))
+        self._pending_frames = 0
         self._energies: deque[float] = deque(maxlen=4)
 
     def feed(self, pcm: np.ndarray) -> list[float]:
         """任意のパケット境界をまたぎ、100 ms ごとに直近400 msの LUFS を返す。"""
-        samples = np.concatenate((self._partial, pcm))
-        levels = []
-        end = len(samples) // HOP * HOP
-        for offset in range(0, end, HOP):
-            hop = samples[offset:offset + HOP]
-            window = np.concatenate((self._previous, hop))
-            spectrum = np.fft.rfft(window, axis=0)
-            filtered = np.fft.irfft(spectrum * _K_RESPONSE, axis=0)[HOP:]
-            self._previous = hop
-            energy = float(np.mean(filtered**2, axis=0) @ self.weights)
-            self._energies.append(energy)
+        if pcm.ndim != 2 or pcm.shape[1] != len(self.weights):
+            raise ValueError("PCM channel count does not match the speaker mask")
+        levels: list[float] = []
+        window = self._window
+        offset = 0
+        frames = len(pcm)
+        while offset < frames:
+            pending = self._pending_frames
+            count = min(HOP - pending, frames - offset)
+            window[:, HOP + pending:HOP + pending + count] = pcm[offset:offset + count].T
+            self._pending_frames += count
+            offset += count
+            if self._pending_frames < HOP:
+                break
+
+            spectrum = np.fft.rfft(window, axis=-1)
+            spectrum *= _K_RESPONSE
+            filtered = np.fft.irfft(spectrum, axis=-1)[:, HOP:]
+            window[:, :HOP] = window[:, HOP:]
+            self._pending_frames = 0
+            # Sum per channel without allocating a second array of squared PCM.
+            channel_energy = np.einsum("cf,cf->c", filtered, filtered) / HOP
+            self._energies.append(float(channel_energy @ self.weights))
             if len(self._energies) == 4:
                 mean = sum(self._energies) / 4
                 levels.append(-0.691 + 10 * math.log10(mean) if mean > 0 else -math.inf)
-        self._partial = samples[end:]
         return levels
 
 

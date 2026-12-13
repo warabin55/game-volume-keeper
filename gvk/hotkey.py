@@ -102,6 +102,10 @@ class HotkeyManager:
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._spec: str = ""
+        self._remeasure_spec: str = ""
+        self._enabled = False
+        self._suspended = False
+        self._resume_priority: dict[int, tuple[int, int]] = {}
         self._registered: dict[int, tuple[int, int]] = {}
         self._ready = threading.Event()
 
@@ -120,38 +124,62 @@ class HotkeyManager:
     def start(self, spec: str, remeasure_spec: str = "") -> bool:
         """両方の設定を反映する。空欄は無効、戻り値は登録成功の有無。"""
         with self._lock:
-            previous = self._registered.copy()
-            if not self._stop_locked():
-                return False
             self._spec = (spec or "").strip()
-            bindings = []
-            for key_id, value in enumerate((self._spec, remeasure_spec), start=1):
-                if key_id not in self._callbacks or not value.strip():
-                    continue
-                parsed = parse_hotkey(value)
-                if parsed is None:
-                    log.warning("ホットキーの形式が不正です: %s", value)
-                else:
-                    bindings.append((key_id, value, parsed))
-            if not bindings:
-                return False
-            # 競合時は、それまで同じキーを使っていた操作を優先する。
-            bindings.sort(key=lambda item: previous.get(item[0]) != item[2])
-            self._ready.clear()
-            self._thread = threading.Thread(
-                target=self._loop,
-                args=(bindings,),
-                name="gvk-hotkey",
-                daemon=True,
-            )
-            self._thread.start()
-            if not self._ready.wait(timeout=2.0):
-                log.warning("ホットキーの登録がタイムアウトしました")
-                return False
-            return bool(self._registered)
+            self._remeasure_spec = (remeasure_spec or "").strip()
+            self._enabled = True
+            if self._suspended:
+                return False  # 保存はするが、キーの入力が終わるまでは登録しない。
+            return self._apply_locked(self._registered.copy())
+
+    def set_suspended(self, suspended: bool) -> None:
+        """キー入力欄にフォーカスがある間だけグローバル登録を解除する。"""
+        with self._lock:
+            if self._suspended == suspended:
+                return
+            self._suspended = suspended
+            if suspended:
+                self._resume_priority = self._registered.copy()
+                self._stop_locked()
+            else:
+                previous = self._resume_priority
+                self._resume_priority = {}
+                if self._enabled:
+                    self._apply_locked(previous)
+
+    def _apply_locked(self, previous: dict[int, tuple[int, int]]) -> bool:
+        if not self._stop_locked():
+            return False
+        bindings = []
+        for key_id, value in enumerate((self._spec, self._remeasure_spec), start=1):
+            if key_id not in self._callbacks or not value:
+                continue
+            parsed = parse_hotkey(value)
+            if parsed is None:
+                log.warning("ホットキーの形式が不正です: %s", value)
+            else:
+                bindings.append((key_id, value, parsed))
+        if not bindings:
+            return False
+        # 競合時は、それまで同じキーを使っていた操作を優先する。
+        bindings.sort(key=lambda item: previous.get(item[0]) != item[2])
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            args=(bindings,),
+            name="gvk-hotkey",
+            daemon=True,
+        )
+        self._thread.start()
+        if not self._ready.wait(timeout=2.0):
+            log.warning("ホットキーの登録がタイムアウトしました")
+            return False
+        return bool(self._registered)
 
     def stop(self) -> None:
         with self._lock:
+            # 設定ウィンドウの終了時に遅れてフォーカス解除が届いても復帰しない。
+            self._enabled = False
+            self._resume_priority.clear()
             self._stop_locked()
 
     def _stop_locked(self) -> bool:
@@ -196,7 +224,8 @@ class HotkeyManager:
                 res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if res <= 0:
                     break
-                if msg.message == WM_HOTKEY and msg.wParam in self._registered:
+                if (self._enabled and not self._suspended
+                        and msg.message == WM_HOTKEY and msg.wParam in self._registered):
                     try:
                         self._callbacks[msg.wParam]()
                     except Exception:

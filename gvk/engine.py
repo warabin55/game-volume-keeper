@@ -872,16 +872,17 @@ class VolumeKeeperEngine:
         """非アクティブ時自動ミュート対象セッションのフォーカス状態に応じてミュート/解除する。"""
         with self._lock:
             bypass = self._bypass
-            sessions = list(self._last_sessions)
-            present_keys = {s.session_key for s in sessions}
-            self._auto_muted_keys.intersection_update(present_keys)
+            sessions = self._last_sessions
+            if self._auto_muted_keys:
+                self._auto_muted_keys.intersection_update(s.session_key for s in sessions)
 
             watch_sessions: list[AudioSessionSnapshot] = []
-            for s in sessions:
-                entry = self._settings.get_game(s.exe_path)
-                if entry is not None and entry.enabled and entry.mute_when_inactive:
-                    watch_sessions.append(s)
-            watch_keys = {s.session_key for s in watch_sessions}
+            if not bypass:
+                for s in sessions:
+                    entry = self._settings.get_game(s.exe_path)
+                    if entry is not None and entry.enabled and entry.mute_when_inactive:
+                        watch_sessions.append(s)
+            watch_keys = {s.session_key for s in watch_sessions} if self._auto_muted_keys else ()
 
             # バイパス中・無効化・対象外になった自動ミュート済みセッションは即座に解除
             unmute_now: list[str] = []
@@ -1047,12 +1048,13 @@ class VolumeKeeperEngine:
     def _step_calibrators(self) -> bool:
         with self._lock:
             targets: dict[str, AudioSessionSnapshot] = {}
-            for session in self._last_sessions:
+            for session in (() if self._bypass else self._last_sessions):
+                if not session.active or session.muted or session.exe_path in targets:
+                    continue
                 entry = self._settings.get_game(session.exe_path)
-                if (not self._bypass and session.active and not session.muted and entry
-                        and entry.enabled and not entry.locked):
+                if entry and entry.enabled and not entry.locked:
                     # 記憶は exe 単位。同一ゲームの複数セッションを重複積算しない。
-                    targets.setdefault(session.exe_path, session)
+                    targets[session.exe_path] = session
             keys = {s.session_key for s in targets.values()}
             for key in self._monitors.keys() - keys:
                 del self._monitors[key]
@@ -1090,10 +1092,12 @@ class VolumeKeeperEngine:
                     self._monitors.pop(key, None)
                     continue
                 volume = entry.volume if monitoring else current
-                context = self._measurement_context.get(exe)
-                baseline = context.baseline if context and context.baseline else self._checkpoint(entry)
                 for level in levels:
                     guard, result = cal.feed(level, volume, monitoring=monitoring)
+                    if result is None and guard is None:
+                        continue
+                    context = self._measurement_context.get(exe)
+                    baseline = context.baseline if context and context.baseline else self._checkpoint(entry)
                     if result is not None:
                         reason = ("目標超過が続いたため再調整" if monitoring else
                                   "再計測の結果、目標音量に合わせて調整" if context and context.remeasuring else
@@ -1111,11 +1115,9 @@ class VolumeKeeperEngine:
                         effective = self._pending_volumes.pop(key)
                         log.info("音量確定: %s / %.1f LUFS / ミキサー %.1f%%",
                                  entry.display_name, entry.measured_lufs, entry.volume * 100)
-                    elif guard is not None:
+                    else:
                         # 先行減衰は現在の実効音量に対する一度限りの操作。
                         effective = guard
-                    else:
-                        continue
                     if self._backend.set_volume(key, effective):
                         self._applied_volumes[key] = effective
                         if guard is not None and result is None and current > 0:

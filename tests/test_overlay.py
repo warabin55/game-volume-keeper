@@ -1,3 +1,5 @@
+import ctypes
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -19,24 +21,19 @@ def fake_native():
     api = Mock()
     api.dpi_context.return_value = nullcontext()
     api.matching_foreground.return_value = 42
-    api.foreground.return_value = 42
+    api.still_foreground.return_value = True
     api.bounds.return_value = (100, 20, 520, 56)
     api.dpi.return_value = 96
     api.create_font.return_value = 125
-    api.create.return_value = 123
+    api.create_panel.return_value = 123
     return api, overlay._NativeOverlay(api=api)
 
 
 def test_window_styles_and_no_activation_reveal():
     api, window = fake_native()
     window.refresh(row())
-    styles = api.create.call_args.args[0]
-    style = api.create.call_args.args[3]
-    assert styles == overlay.OVERLAY_STYLES
-    assert styles & overlay.WS_EX_NOACTIVATE
-    assert styles & overlay.WS_EX_TRANSPARENT
-    assert styles & overlay.WS_EX_LAYERED
-    assert not style & 0x10000000  # no WS_VISIBLE at construction
+    api.create_panel.assert_called_once_with()
+    api.round_panel.assert_called_once_with(123, 520, 56, 24)
     api.alpha.assert_called_once_with(123, 0, 204, overlay.LWA_ALPHA)
     args = api.position.call_args.args
     assert args[1] == overlay.HWND_TOPMOST
@@ -54,10 +51,9 @@ def test_window_styles_and_no_activation_reveal():
 
 def test_focus_is_revalidated_immediately_before_revealing():
     api, window = fake_native()
-    api.foreground.return_value = 99
+    api.still_foreground.return_value = False
     window.refresh(row())
-    assert api.position.call_args.args[-1] & overlay.SWP_HIDEWINDOW
-    assert not api.position.call_args.args[-1] & overlay.SWP_SHOWWINDOW
+    api.position.assert_not_called()
     assert window.frame is None
 
 
@@ -66,7 +62,7 @@ def test_native_setup_failure_leaves_no_window():
     api.alpha.return_value = False
     with pytest.raises(OSError):
         window.refresh(row())
-    api.destroy.assert_called_once_with(123)
+    api.destroy_panel.assert_called_once_with(123)
     api.position.assert_not_called()
 
 
@@ -102,10 +98,122 @@ def test_custom_font_reused_and_released_on_dpi_change_and_close():
     api.bounds.return_value = (100, 20, 780, 84)
     window.refresh(row())
     assert api.create_font.call_args.args[0] == -26
+    api.round_panel.assert_called_with(123, 780, 84, 36)
     api.delete_object.assert_called_once_with(125)
     window.close()
     api.delete_object.assert_called_with(126)
-    api.destroy.assert_called_once_with(123)
+    api.destroy_panel.assert_called_once_with(123)
+
+
+def test_rounding_failure_hides_instead_of_showing_the_panel():
+    api, window = fake_native()
+    api.round_panel.return_value = False
+    window.refresh(row())
+    api.position.assert_not_called()
+
+
+def test_panel_paint_reuses_brush_and_label_and_releases_brush_on_close():
+    api = Mock()
+    api._fonts = {123: 125}
+    api._labels = {123: "Test"}
+    api._panel_brush = None
+    api._begin_paint.return_value = 124
+
+    def rect(_hwnd, pointer):
+        target = ctypes.cast(pointer, ctypes.POINTER(overlay.w.RECT)).contents
+        target.right, target.bottom = 520, 56
+        return True
+
+    api._get_rect.side_effect = rect
+    api._brush.return_value = 126
+    api._select.return_value = 127
+    for _ in range(20):
+        overlay._Win32._paint(api, 123)
+    api._brush.assert_called_once_with(overlay._colorref(overlay.theme.CARD))
+    api._set_fg.assert_called_with(124, overlay._colorref(overlay.theme.TEXT))
+    assert api._draw_text.call_count == 20
+    assert api._draw_text.call_args.args[1] == "Test"
+    api.delete_object.assert_not_called()
+    api._select.assert_called_with(124, 127)
+    assert api._end_paint.call_count == 20
+    api._panel_class = "test.unregistered.panel"
+    overlay._Win32._unregister_panel(api)
+    api.delete_object.assert_called_once_with(126)
+    assert api._panel_brush is None
+
+
+def _foreground_api():
+    api = overlay._Win32.__new__(overlay._Win32)
+    api._foreground_process = None
+    api.foreground = Mock(return_value=42)
+    api.iconic = Mock(return_value=False)
+    api._open_process = Mock(return_value=200)
+    api._close_handle = Mock()
+    api._wait = Mock(return_value=overlay.WAIT_TIMEOUT)
+    state = {"pid": 20, "path": r"C:\\Games\\Game.exe"}
+
+    def owner(_hwnd, pid_pointer):
+        ctypes.cast(pid_pointer, ctypes.POINTER(overlay.w.DWORD)).contents.value = state["pid"]
+        return 1
+
+    def path(_handle, _flags, buffer, _size):
+        buffer.value = state["path"]
+        return True
+
+    api.window_pid = Mock(side_effect=owner)
+    api._query_path = Mock(side_effect=path)
+    return api, state
+
+
+def test_stable_foreground_needs_one_image_lookup_for_sixty_updates():
+    api, state = _foreground_api()
+    for _ in range(60):
+        hwnd = api.matching_foreground(state["path"])
+        assert hwnd == 42
+        assert api.still_foreground(hwnd)
+    api._query_path.assert_called_once()
+    api._open_process.assert_called_once_with(
+        overlay.PROCESS_QUERY_LIMITED_INFORMATION | overlay.SYNCHRONIZE, False, 20,
+    )
+    assert api.window_pid.call_count == 120  # Revalidate HWND ownership on every poll.
+    assert api._wait.call_count == 60
+    api.release_foreground()
+    api._close_handle.assert_called_once_with(200)
+
+
+def test_foreground_revalidation_rejects_pid_change_and_exited_cached_process():
+    api, state = _foreground_api()
+    expected = state["path"]
+    hwnd = api.matching_foreground(expected)
+    assert hwnd == 42
+    state["pid"] = 21  # Same window number, different owner.
+    assert not api.still_foreground(hwnd)
+    state["pid"] = 20
+    state["path"] = r"C:\\Other.exe"
+    api._wait.side_effect = lambda handle, _duration: (0 if handle == 200 else overlay.WAIT_TIMEOUT)
+    api._open_process.return_value = 201
+    assert api.matching_foreground(expected) is None
+    api._close_handle.assert_called_once_with(200)
+    assert api._query_path.call_count == 2
+    api.release_foreground()
+    api._close_handle.assert_called_with(201)
+
+
+def test_steady_frame_only_positions_once_and_hide_is_idempotent():
+    api, window = fake_native()
+    for _ in range(20):
+        window.refresh(row())
+    api.position.assert_called_once()
+    api.invalidate.assert_called_once()
+    assert api.bounds.call_count == 20  # Monitor/DPI changes remain visible on each poll.
+    api.bounds.return_value = (400, 20, 520, 56)
+    window.refresh(row())
+    assert api.position.call_count == 2
+    api.round_panel.assert_called_once()
+    window.refresh(None)
+    window.refresh(None)
+    assert api.position.call_count == 3
+    assert api.position.call_args.args[-1] & overlay.SWP_HIDEWINDOW
 
 
 def test_controller_coalesces_updates_and_uses_latest_measurement(monkeypatch):
@@ -134,16 +242,12 @@ def test_controller_coalesces_updates_and_uses_latest_measurement(monkeypatch):
 
 
 @pytest.mark.skipif(overlay.sys.platform != "win32", reason="requires Win32")
-def test_native_hidden_popup_accepts_nonactivating_layered_styles():
-    import ctypes
+def test_native_popup_rounding_and_display_do_not_activate_it():
     from ctypes import wintypes as w
 
     api = overlay._Win32()
     before = api.foreground()
-    hwnd = api.create(
-        overlay.OVERLAY_STYLES, "STATIC", "", overlay.WS_POPUP,
-        0, 0, 1, 1, None, None, api.instance(None), None,
-    )
+    hwnd = api.create_panel()
     assert hwnd
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -151,6 +255,20 @@ def test_native_hidden_popup_accepts_nonactivating_layered_styles():
         is_visible = overlay._fn(user32, "IsWindowVisible", w.BOOL, w.HWND)
         assert get_style(hwnd, -20) & overlay.OVERLAY_STYLES == overlay.OVERLAY_STYLES
         assert api.alpha(hwnd, 0, overlay.OVERLAY_ALPHA, overlay.LWA_ALPHA)
+        api.set_text(hwnd, "GameVolumeKeeper")
+        assert api.round_panel(hwnd, 520, 56, 24)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        make_region = overlay._fn(gdi32, "CreateRectRgn", w.HANDLE, *([ctypes.c_int] * 4))
+        get_region = overlay._fn(user32, "GetWindowRgn", ctypes.c_int, w.HWND, w.HANDLE)
+        in_region = overlay._fn(gdi32, "PtInRegion", w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_int)
+        region = make_region(0, 0, 0, 0)
+        try:
+            assert get_region(hwnd, region) != 0
+            assert not in_region(region, 0, 0)
+            assert not in_region(region, 519, 55)
+            assert in_region(region, 260, 28)
+        finally:
+            assert api.delete_object(region)
         font = api.create_font(-17, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
         assert font
         try:
@@ -160,12 +278,16 @@ def test_native_hidden_popup_accepts_nonactivating_layered_styles():
             assert api.delete_object(font)
         assert not is_visible(hwnd)
         get_metric = overlay._fn(user32, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
-        x, y = get_metric(76) - 64, get_metric(77) - 64  # Off-screen on all monitors.
+        x, y = get_metric(76) - 600, get_metric(77) - 100  # Off-screen on all monitors.
         assert api.position(
-            hwnd, overlay.HWND_TOPMOST, x, y, 1, 1,
+            hwnd, overlay.HWND_TOPMOST, x, y, 520, 56,
             overlay.SWP_NOACTIVATE | overlay.SWP_SHOWWINDOW,
         )
         assert is_visible(hwnd)
+        assert api.send(hwnd, overlay.WM_NCHITTEST, 0, 0) == overlay.HTTRANSPARENT
+        update_window = overlay._fn(user32, "UpdateWindow", w.BOOL, w.HWND)
+        assert api.invalidate(hwnd, None, False)
+        assert update_window(hwnd)
         assert api.foreground() != hwnd
         hidden_flags = (overlay.SWP_NOACTIVATE | overlay.SWP_HIDEWINDOW
                         | overlay.SWP_NOMOVE | overlay.SWP_NOSIZE | overlay.SWP_NOZORDER)
@@ -174,4 +296,21 @@ def test_native_hidden_popup_accepts_nonactivating_layered_styles():
         if before and api.foreground():
             assert api.foreground() == before
     finally:
-        assert api.destroy(hwnd)
+        assert api.destroy_panel(hwnd)
+        assert api._panel_class not in overlay._registered_panels
+        assert api._panel_brush is None
+
+
+@pytest.mark.skipif(overlay.sys.platform != "win32", reason="requires Win32")
+def test_native_identity_keeps_and_releases_current_process_handle():
+    api = overlay._Win32()
+    try:
+        path = api._foreground_path(os.getpid())
+        assert path.endswith(".exe")
+        cached = api._foreground_process
+        assert cached[0] == os.getpid()
+        assert api._foreground_path(os.getpid()) == path
+        assert api._foreground_process is cached
+    finally:
+        api.release_foreground()
+        assert api._foreground_process is None

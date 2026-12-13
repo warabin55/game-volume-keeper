@@ -6,6 +6,8 @@ import logging
 import re
 import sys
 import tkinter as tk
+from difflib import SequenceMatcher
+from itertools import chain
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING, Callable, Literal
@@ -13,8 +15,12 @@ from typing import TYPE_CHECKING, Callable, Literal
 from trayhost.tk import TkThread
 
 from gvk import __version__, startup, theme
-from gvk.config import MIN_TARGET_LUFS, discover_steam_game_dirs, normalize_path
+from gvk.config import (
+    DEFAULT_CHAT_HOTKEY, DEFAULT_REMEASURE_HOTKEY, MIN_TARGET_LUFS,
+    discover_steam_game_dirs, normalize_path,
+)
 from gvk.engine import EngineSnapshot, VolumeKeeperEngine
+from gvk.hotkey_capture import HotkeyCapture
 from gvk.level_setup import LevelSetupDialog, PreviewPlayer
 from gvk.tooltip import Tooltip
 from gvk.tutorial import Tutorial, work_area
@@ -30,14 +36,18 @@ def _format_target_lufs_label(lufs: float) -> str:
     return f"{lufs:.1f} LUFS"
 
 
+def _whole_percent(pct: float) -> int:
+    return int(pct + 0.5)
+
+
 def _format_pct(vol: float) -> str:
-    pct = vol * 100.0
-    if pct < 10.0:
-        return f"{pct:.1f}%"
-    return f"{pct:.0f}%"
+    return f"{_whole_percent(vol * 100.0)}%"
 
 
 Column = tuple[str, str, int, Literal["w", "center", "e"]]
+_TclValue = str | tuple[str, ...]
+_WidgetCommand = tuple[_TclValue, ...]
+_RenderedRow = tuple[tuple[str, ...], tuple[str, ...]]
 
 _STATUS_LABEL = {
     "measuring": "計測中",
@@ -65,12 +75,19 @@ class SettingsWindowController:
         on_check_update: Callable[[], None] | None = None,
         get_remeasure_status: Callable[[], bool] | None = None,
         on_exit_app: Callable[[], None] | None = None,
+        on_hotkey_capture: Callable[[bool], None] | None = None,
     ) -> None:
         self._tk = tk_thread
         self._engine = engine
         self._get_hotkey_status = get_hotkey_status
         self._get_remeasure_status = get_remeasure_status
         self._on_exit_app = on_exit_app
+        self._on_hotkey_capture = on_hotkey_capture
+        self._capturing_hotkeys: set[str] = set()
+        self._capture_paused = False
+        self._capture_after_id: str | None = None
+        self._basics_after_id: str | None = None
+        self._pending_levels: dict[str, float] = {}
         self._dialog: tk.Toplevel | None = None
         self._startup_var: tk.BooleanVar | None = None
         self._level_setup: LevelSetupDialog | None = None
@@ -81,11 +98,17 @@ class SettingsWindowController:
         self._on_check_update = on_check_update
         self._win: tk.Toplevel | None = None
         self._after_id: str | None = None
+        self._selection_after_id: str | None = None
+        self._selection_button_states: tuple[tuple[bool, bool], ...] | None = None
         self._refreshing_ui: bool = False
         self._tooltips: list[Tooltip] = []
         self._live_actions: list[ttk.Widget] = []
         self._game_actions: list[ttk.Widget] = []
         self._undoable_exes: set[str] = set()
+        self._rendered_headers: set[_WidgetCommand] = set()
+        self._rendered_live: dict[str, _RenderedRow] = {}
+        self._rendered_games: dict[str, _RenderedRow] = {}
+        self._rendered_rules: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
 
     def open(self, start_tutorial: bool = False, *, calibrate: bool = False) -> None:
         def show(root: tk.Tk) -> None:
@@ -121,9 +144,23 @@ class SettingsWindowController:
             return
 
         # ルートの破棄から呼ばれた場合も、Tk スレッドで参照を解放する。
+        self._flush_basic_settings(repaint=False)
+        if self._capture_after_id is not None:
+            win.after_cancel(self._capture_after_id)
+            self._capture_after_id = None
+        self._capturing_hotkeys.clear()
+        self._set_capture_paused(False)
         if self._after_id is not None:
             win.after_cancel(self._after_id)
             self._after_id = None
+        if self._selection_after_id is not None:
+            win.after_cancel(self._selection_after_id)
+            self._selection_after_id = None
+        self._selection_button_states = None
+        self._rendered_headers.clear()
+        self._rendered_live.clear()
+        self._rendered_games.clear()
+        self._rendered_rules = ((), ())
         if self._tutorial is not None:
             self._tutorial.close()
             self._tutorial = None
@@ -174,11 +211,13 @@ class SettingsWindowController:
         win.protocol("WM_DELETE_WINDOW", lambda: self._confirm_close(root))
         theme.apply_theme(win)
         self._build_ui(win)
+        win.bind("<Button-1>", self._on_settings_click, add="+")
         self._tutorial = Tutorial(win, self._notebook, {
             "target": self._target_scale, "chat": self._chat_btn,
             "remeasure": self._remeasure_btn, "mute": self._mute_btn, "folders": self._steam_btn,
         }, self._engine.complete_tutorial)
         self._refresh_ui()
+        self._schedule_selection_controls()
         win.update_idletasks()
         width = max(880, win.winfo_reqwidth())
         height = max(550, win.winfo_reqheight())
@@ -212,6 +251,7 @@ class SettingsWindowController:
             if tutorial_after:
                 self._start_tutorial()
 
+        self._flush_basic_settings()
         self._level_setup = LevelSetupDialog(
             self._win, self._engine.get_snapshot().target_lufs, self._preview_player, finish,
         )
@@ -303,17 +343,17 @@ class SettingsWindowController:
         self._status_var = tk.StringVar(win)
         self._badge = ttk.Label(top, textvariable=self._status_var, padding=(10, 5))
         self._badge.pack(side=tk.LEFT, padx=14)
-        self._bypass_btn = ttk.Button(top, width=14, command=self._on_toggle_bypass)
+        self._bypass_btn = ttk.Button(top, style="Page.TButton", width=14, command=self._on_toggle_bypass)
         self._bypass_btn.pack(side=tk.RIGHT)
-        self._chat_btn = ttk.Button(top, width=16, command=self._on_toggle_chat)
+        self._chat_btn = ttk.Button(top, style="Page.TButton", width=16, command=self._on_toggle_chat)
         self._chat_btn.pack(side=tk.RIGHT)
-        tutorial_btn = ttk.Button(top, text="チュートリアル", command=self._start_tutorial)
+        tutorial_btn = ttk.Button(top, style="Page.TButton", text="チュートリアル", command=self._start_tutorial)
         tutorial_btn.pack(side=tk.RIGHT, padx=8)
         self._tips_var = tk.BooleanVar(win, value=snap.show_tooltips)
         tips_chk = ttk.Checkbutton(top, text="ヒント表示", variable=self._tips_var,
                                    command=self._on_toggle_tooltips)
         tips_chk.pack(side=tk.RIGHT, padx=(0, 6))
-        level_setup_btn = ttk.Button(top, text="初期音量設定", command=self._start_level_setup)
+        level_setup_btn = ttk.Button(top, style="Page.TButton", text="初期音量設定", command=self._start_level_setup)
         level_setup_btn.pack(side=tk.RIGHT, padx=(0, 6))
         self._tip(level_setup_btn, "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。")
         self._tip(tips_chk, "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。")
@@ -351,52 +391,59 @@ class SettingsWindowController:
         self._target_lufs_label.grid(row=0, column=1, sticky=tk.E)
         self._target_scale = ttk.Scale(
             levels, from_=MIN_TARGET_LUFS, to=-6.0, variable=self._target_lufs_var,
-            command=lambda v: self._target_lufs_label.config(text=_format_target_lufs_label(float(v))),
+            command=lambda v: self._on_level_changed("target_lufs", v),
         )
         ttk.Label(levels, text="雑談モード減衰量").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
         self._duck_db_label = ttk.Label(
             levels, text=f"{snap.chat_mode_duck_db:+.0f} dB", foreground="#88B3FF"
         )
         self._duck_db_label.grid(row=2, column=1, sticky=tk.E, pady=(6, 0))
-        duck_scale = ttk.Scale(
+        self._duck_scale = ttk.Scale(
             levels, from_=-30.0, to=-3.0, variable=self._duck_db_var,
-            command=lambda v: self._duck_db_label.config(text=f"{float(v):+.0f} dB"),
+            command=lambda v: self._on_level_changed("chat_mode_duck_db", v),
         )
-        for row, scale in ((1, self._target_scale), (3, duck_scale)):
+        for row, scale in ((1, self._target_scale), (3, self._duck_scale)):
             scale.grid(row=row, column=0, columnspan=2, sticky=tk.EW, pady=2)
-            scale.bind("<ButtonRelease-1>", lambda _e: self._on_apply_global())
-        self._tip(self._target_scale, "ゲーム音量をそろえる目標ラウドネスです。左ほど静かになります。"
-                                      "つまみを離すと適用されます。")
-        self._tip(duck_scale, "雑談モード中に、ゲーム音量をさらに下げる量です。")
+            scale.bind("<ButtonRelease-1>", lambda _e: self._flush_basic_settings())
+            scale.bind("<FocusOut>", lambda _e: self._flush_basic_settings())
+        self._tip(self._target_scale, "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。")
+        self._tip(self._duck_scale, "雑談モード中の追加の減衰量です。変更は自動保存されます。")
 
         keys = ttk.Frame(controls)
         keys.pack(side=tk.RIGHT, padx=(30, 0))
-        self._hotkey_var = tk.StringVar(win, value=snap.chat_mode_hotkey)
-        self._remeasure_var = tk.StringVar(win, value=snap.remeasure_hotkey)
-        for i, (title, var) in enumerate((
-            ("雑談ホットキー", self._hotkey_var), ("再計測ホットキー", self._remeasure_var)
+        for i, (title, field, value, default, attribute) in enumerate((
+            ("雑談ホットキー", "chat_mode_hotkey", snap.chat_mode_hotkey,
+             DEFAULT_CHAT_HOTKEY, "_chat_key_capture"),
+            ("再計測ホットキー", "remeasure_hotkey", snap.remeasure_hotkey,
+             DEFAULT_REMEASURE_HOTKEY, "_remeasure_key_capture"),
         )):
             ttk.Label(keys, text=title).grid(row=i, column=0, sticky=tk.W)
-            entry = ttk.Entry(keys, textvariable=var, width=19, font=("Segoe UI", 10))
-            entry.grid(row=i, column=1, padx=10, pady=5)
-            self._tip(entry, f"{title}を入力します（例: Ctrl+Alt+F10）。空欄で無効。"
-                             "「基本設定を適用」で反映されます。")
+            entry = HotkeyCapture(
+                keys, value=value, width=19, font=("Segoe UI", 10),
+                on_change=lambda spec, key=field: self._save_hotkey(key, spec),
+                on_capture=lambda active, key=field: self._on_capture_focus(key, active),
+            )
+            setattr(self, attribute, entry)
+            entry.grid(row=i, column=1, padx=(10, 4), pady=5)
+            self._tip(entry, f"{title}の枠を選び、設定するキーの組み合わせを押します。"
+                             "Backspace または Esc で解除できます。")
+            reset = ttk.Button(
+                keys, text="↺", style="HotkeyReset.TButton", width=2,
+                command=lambda widget=entry, key=field, spec=default: self._reset_hotkey(widget, key, spec),
+            )
+            reset.grid(row=i, column=2, padx=(0, 6))
+            self._tip(reset, f"{title}を初期設定（{default}）に戻します。")
             state = ttk.Label(keys, width=9, anchor=tk.E)
-            state.grid(row=i, column=2, sticky=tk.E)
+            state.grid(row=i, column=3, sticky=tk.E)
             self._key_states.append(state)
 
         actions = ttk.Frame(cfg)
         actions.pack(fill=tk.X, padx=16, pady=(8, 14))
-        ttk.Label(actions, text="ホットキーは空欄で無効にできます。", style="Muted.TLabel").pack(
+        ttk.Label(actions, text="変更は自動保存  ·  Backspace / Esc でホットキー解除", style="Muted.TLabel").pack(
             side=tk.LEFT)
-        apply_btn = ttk.Button(actions, text="基本設定を適用", style="Primary.TButton",
-                               command=self._on_apply_global)
-        apply_btn.pack(side=tk.RIGHT)
         unlock_all_btn = ttk.Button(actions, text="全ゲームへ適用（固定解除）",
-                                    command=lambda: self._on_apply_global(unlock_all=True))
+                                    command=lambda: self._flush_basic_settings(unlock_all=True))
         unlock_all_btn.pack(side=tk.RIGHT, padx=8)
-        self._tip(apply_btn, "目標音量・減衰量・ホットキーを保存して反映します。"
-                             "手動固定したゲームの音量はそのままです。")
         self._tip(unlock_all_btn, "全ゲームの手動固定を解除し、現在の目標音量で音量を再計算します。")
 
         nb = self._notebook = ttk.Notebook(win)
@@ -439,7 +486,9 @@ class SettingsWindowController:
             row = tree.identify_row(event.y)
             if row and row not in tree.selection():
                 tree.selection_set(row)
-            self._sync_selection_controls()
+            # A popup must reflect the new selection before it is posted.
+            self._apply_widget_commands(self._menu_state_commands(menu, bool(tree.selection())))
+            self._schedule_selection_controls()
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
@@ -447,6 +496,29 @@ class SettingsWindowController:
 
         tree.bind("<Button-3>", popup, add="+")
         return menu
+
+    def _on_settings_click(self, event: tk.Event) -> None:
+        """一覧の操作に関係しない場所をクリックしたら選択を解除する。"""
+        if self._refreshing_ui or self._win is None:
+            return
+        widget = event.widget
+        trees = (self._live_tree, self._games_tree)
+        if isinstance(widget, (ttk.Button, ttk.Checkbutton, ttk.Radiobutton,
+                               tk.Button, tk.Checkbutton, tk.Radiobutton, tk.Menu)):
+            return
+        if widget in trees and widget.identify_row(event.y):
+            if widget.identify_region(event.x, event.y) in {"tree", "cell"}:
+                return
+        if isinstance(widget, ttk.Scrollbar) and any(widget.master is tree.master for tree in trees):
+            return
+        if isinstance(widget, ttk.Scale) and (widget in self._live_actions or widget in self._game_actions):
+            return
+
+        for tree in trees:
+            selection = tree.selection()
+            if selection:
+                tree.selection_remove(*selection)
+        self._schedule_selection_controls()
 
     @staticmethod
     def _select_all(tree: ttk.Treeview) -> str:
@@ -588,14 +660,19 @@ class SettingsWindowController:
     def _volume_bar(
         self, tab: ttk.Frame, value: int, action: str, command: Callable[[], None],
         tip: str, undo_command: Callable[[], None], actions: list[ttk.Widget],
-    ) -> tuple[tk.DoubleVar, ttk.Label, ttk.Button]:
+    ) -> tuple[tk.IntVar, ttk.Label, ttk.Button]:
         bar = ttk.Frame(tab, padding=(0, 8, 0, 0))
         bar.pack(fill=tk.X)
         ttk.Label(bar, text="手動音量").pack(side=tk.LEFT)
-        var = tk.DoubleVar(tab, value=value)
+        var = tk.IntVar(tab, value=value)
         label = ttk.Label(bar, text=f"{value}%", width=6, anchor=tk.E)
-        scale = ttk.Scale(bar, from_=1.0, to=100.0, variable=var,
-                          command=lambda v: label.config(text=f"{float(v):.0f}%"))
+
+        def on_volume_change(value: str) -> None:
+            pct = _whole_percent(float(value))
+            var.set(pct)
+            label.configure(text=f"{pct}%")
+
+        scale = ttk.Scale(bar, from_=1.0, to=100.0, variable=var, command=on_volume_change)
         scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=12)
         label.pack(side=tk.LEFT, padx=(0, 10))
         button = ttk.Button(bar, text=action, command=command)
@@ -664,7 +741,7 @@ class SettingsWindowController:
         self._apply_snapshot(snap)
         self._after_id = self._win.after(1000, self._refresh_ui)
 
-    def _apply_snapshot(self, snap: EngineSnapshot) -> None:
+    def _header_commands(self, snap: EngineSnapshot) -> list[_WidgetCommand]:
         if snap.bypass:
             st, color = "バイパス中", theme.MUTED
         elif snap.chat_mode:
@@ -673,132 +750,183 @@ class SettingsWindowController:
             st, color = f"計測中  {snap.measuring_count} 件", theme.ACCENT
         else:
             st, color = f"稼働中  ·  対象 {snap.managed_active_count} 件", theme.SUCCESS
-        self._status_var.set(f"●  {st}")
-        self._badge.configure(foreground=color)
-        if getattr(self, "_update_status_var", None) is not None:
+        commands: list[_WidgetCommand] = [
+            ("set", f"::{self._status_var}", f"●  {st}"),
+            (str(self._badge), "configure", "-foreground", color),
+            (str(self._chat_btn), "configure", "-text", f"雑談モード  {'ON' if snap.chat_mode else 'OFF'}",
+             "-style", "Page.Chat.TButton" if snap.chat_mode else "Page.TButton"),
+            (str(self._bypass_btn), "configure", "-text", f"バイパス  {'ON' if snap.bypass else 'OFF'}"),
+        ]
+        if self._update_status_var is not None:
             info = self._get_update_info() if self._get_update_info else None
-            if info is not None and info.has_update:
-                self._update_status_var.set(f"v{__version__} → v{info.latest_version} あり")
-                if hasattr(self, "_update_btn"):
-                    self._update_btn.config(text=f"v{info.latest_version} へ更新")
-            else:
-                self._update_status_var.set(f"v{__version__}")
-                if hasattr(self, "_update_btn"):
-                    self._update_btn.config(text="アップデート確認")
+            latest = info.latest_version if info is not None and info.has_update else None
+            update_text = f"v{__version__} → v{latest} あり" if latest else f"v{__version__}"
+            commands.append(("set", f"::{self._update_status_var}", update_text))
+            if getattr(self, "_update_btn", None) is not None:
+                button_text = f"v{latest} へ更新" if latest else "アップデート確認"
+                commands.append((str(self._update_btn), "configure", "-text", button_text))
 
-        self._chat_btn.config(text=f"雑談モード  {'ON' if snap.chat_mode else 'OFF'}",
-                              style="Chat.TButton" if snap.chat_mode else "TButton")
-        self._bypass_btn.config(text=f"バイパス  {'ON' if snap.bypass else 'OFF'}")
-        for state, spec, registered in (
-            (self._key_states[0], snap.chat_mode_hotkey, self._get_hotkey_status),
-            (self._key_states[1], snap.remeasure_hotkey, self._get_remeasure_status),
+        for widget, field, spec, registered in (
+            (self._key_states[0], "chat_mode_hotkey", snap.chat_mode_hotkey, self._get_hotkey_status),
+            (self._key_states[1], "remeasure_hotkey", snap.remeasure_hotkey, self._get_remeasure_status),
         ):
-            if not spec.strip():
-                state.configure(text="無効", foreground=theme.MUTED)
+            if field in self._capturing_hotkeys:
+                label, color = "入力中", theme.ACCENT
+            elif not spec.strip():
+                label, color = "無効", theme.MUTED
+            elif self._capture_paused:
+                label, color = "入力待ち", theme.MUTED
             elif registered:
-                if registered():
-                    state.configure(text="登録済み", foreground=theme.SUCCESS)
-                else:
-                    state.configure(text="登録失敗", foreground=theme.DANGER)
+                label, color = ("登録済み", theme.SUCCESS) if registered() else ("登録失敗", theme.DANGER)
+            else:
+                # A missing status provider cannot distinguish an active key from a registration error.
+                label, color = "", theme.MUTED
+            commands.append((str(widget), "configure", "-text", label, "-foreground", color))
+        return commands
 
-        # 起動中セッション一覧の更新（スライダー巻き戻し防止のためインプレース更新＆ガード）
+    @staticmethod
+    def _tree_commands(
+        tree: ttk.Treeview, old: dict[str, _RenderedRow], new: dict[str, _RenderedRow],
+    ) -> tuple[list[_WidgetCommand], bool]:
+        """Use only necessary row mutations; leave the existing row identity and selection intact."""
+        commands: list[_WidgetCommand] = []
+        name = str(tree)
+        old_ids, new_ids = tuple(old), tuple(new)
+        removed = tuple(iid for iid in old if iid not in new)
+        if removed:
+            commands.append((name, "delete", removed))
+        appended: list[str] = []
+        for iid, (values, tags) in new.items():
+            previous = old.get(iid)
+            if previous is None:
+                commands.append((name, "insert", "", tk.END, "-id", iid, "-values", values, "-tags", tags))
+                appended.append(iid)
+            elif previous != (values, tags):
+                options: list[_TclValue] = [name, "item", iid]
+                if previous[0] != values:
+                    options.extend(("-values", values))
+                if previous[1] != tags:
+                    options.extend(("-tags", tags))
+                commands.append(tuple(options))
+
+        if old_ids != new_ids:
+            natural_new_order = tuple(iid for iid in old if iid in new) + tuple(appended)
+            if natural_new_order != new_ids:
+                commands.append((name, "children", "", new_ids))
+
+            # Keep the top visible surviving row stable when rows above it are added/reordered.
+            # If the user was already at the top, show the latest first row instead.
+            if old_ids and new_ids:
+                start, _ = tree.yview()
+                if start > 0:
+                    old_top = min(len(old_ids) - 1, round(start * len(old_ids)))
+                    candidates = chain(old_ids[old_top:], reversed(old_ids[:old_top]))
+                    anchor = next((iid for iid in candidates if iid in new), None)
+                    if anchor is not None:
+                        new_top = new_ids.index(anchor)
+                        if new_top != old_top:
+                            commands.append((name, "yview", "moveto", str(new_top / len(new_ids))))
+        return commands, bool(removed)
+
+    @staticmethod
+    def _rule_commands(
+        box: tk.Listbox, old: tuple[str, ...], new: tuple[str, ...],
+    ) -> list[_WidgetCommand]:
+        if old == new:
+            return []
+        # Apply splices from the end so earlier offsets remain valid and equal items keep selection.
+        commands: list[_WidgetCommand] = []
+        name = str(box)
+        for op, lo, hi, lo_new, hi_new in reversed(SequenceMatcher(None, old, new, autojunk=False).get_opcodes()):
+            if op in {"delete", "replace"}:
+                commands.append((name, "delete", str(lo), str(hi - 1)))
+            if op in {"insert", "replace"}:
+                commands.append((name, "insert", str(lo), *new[lo_new:hi_new]))
+        return commands
+
+    def _apply_snapshot(self, snap: EngineSnapshot) -> None:
+        headers = self._header_commands(snap)
+        commands = [cmd for cmd in headers if cmd not in self._rendered_headers]
+
+        # Derive presentation values independently of row identity: a sub-percent mixer change
+        # should not invalidate a row whose rounded percentage on screen is unchanged.
         feedbacks = snap.game_feedback
-        self._undoable_exes = {path for path, feedback in feedbacks.items() if feedback.can_undo}
-        self._refreshing_ui = True
-        try:
-            self._live_map.clear()
-            desired_live_ids: list[str] = []
-            sessions = snap.sessions
-            if snap.hide_ignored_sessions:
-                sessions = [s for s in sessions if s.status != "ignored"]
-            for i, s in enumerate(sessions):
-                feedback = feedbacks.get(normalize_path(s.exe_path))
-                st_text = _STATUS_LABEL.get(s.status, s.status)
-                if s.status == "measuring" and feedback and feedback.measuring:
-                    st_text = _measurement_status(feedback)
-                elif s.status == "locked" and s.measured_lufs is None and s.saved_volume is None:
-                    st_text = "計測待ち"
-                if s.auto_muted:
-                    st_text += " [消音]"
-                elif s.mute_when_inactive:
-                    st_text += " [BG消音ON]"
-                if not s.active:
-                    st_text += " (無音)"
-                iid = s.session_key
-                desired_live_ids.append(iid)
-                self._live_map[iid] = (s.exe_path, s.display_name)
-                vals: tuple[str, ...] = (
-                    s.display_name,
-                    st_text,
-                    _format_pct(s.current_volume),
-                    _format_pct(s.saved_volume) if s.saved_volume is not None else "-",
-                    f"{s.measured_lufs:.1f} LUFS" if s.measured_lufs is not None else "-",
-                    feedback.reason if feedback else "-",
-                    s.device_name,
-                )
-                tags = ("odd",) if i % 2 else ()
-                if self._live_tree.exists(iid):
-                    self._live_tree.item(iid, values=vals, tags=tags)
-                else:
-                    self._live_tree.insert("", tk.END, iid=iid, values=vals, tags=tags)
-            for existing in list(self._live_tree.get_children()):
-                if existing not in self._live_map:
-                    self._live_tree.delete(existing)
-            for idx, iid in enumerate(desired_live_ids):
-                if self._live_tree.exists(iid):
-                    self._live_tree.move(iid, "", idx)
+        live_rows: dict[str, _RenderedRow] = {}
+        live_map: dict[str, tuple[str, str]] = {}
+        for s in snap.sessions:
+            if snap.hide_ignored_sessions and s.status == "ignored":
+                continue
+            feedback = feedbacks.get(normalize_path(s.exe_path))
+            st_text = _STATUS_LABEL.get(s.status, s.status)
+            if s.status == "measuring" and feedback and feedback.measuring:
+                st_text = _measurement_status(feedback)
+            elif s.status == "locked" and s.measured_lufs is None and s.saved_volume is None:
+                st_text = "計測待ち"
+            if s.auto_muted:
+                st_text += " [消音]"
+            elif s.mute_when_inactive:
+                st_text += " [BG消音ON]"
+            if not s.active:
+                st_text += " (無音)"
+            vals = (
+                s.display_name, st_text, _format_pct(s.current_volume),
+                _format_pct(s.saved_volume) if s.saved_volume is not None else "-",
+                f"{s.measured_lufs:.1f} LUFS" if s.measured_lufs is not None else "-",
+                feedback.reason if feedback else "-", s.device_name,
+            )
+            live_rows[s.session_key] = (vals, ("odd",) if len(live_rows) % 2 else ())
+            live_map[s.session_key] = (s.exe_path, s.display_name)
 
-            # 記憶済みゲーム一覧の更新（インプレース更新）
-            self._games_map.clear()
-            desired_game_ids: list[str] = []
-            for i, g in enumerate(snap.games):
-                iid = g.exe_path
-                desired_game_ids.append(iid)
-                self._games_map[iid] = g.exe_path
-                feedback = feedbacks.get(normalize_path(g.exe_path))
-                status = "手動固定" if g.locked else "自動計測"
-                if not g.enabled:
-                    status = "無効"
-                elif feedback and feedback.measuring:
-                    status = _measurement_status(feedback)
-                vals = (
-                    g.display_name,
-                    "ON" if g.enabled else "OFF",
-                    _format_pct(g.volume),
-                    f"{g.measured_lufs:.1f} LUFS" if g.measured_lufs is not None else "-",
-                    status,
-                    feedback.reason if feedback else "-",
-                    "ON" if g.mute_when_inactive else "OFF",
-                    g.last_seen or "-",
-                )
-                tags = ("odd",) if i % 2 else ()
-                if self._games_tree.exists(iid):
-                    self._games_tree.item(iid, values=vals, tags=tags)
-                else:
-                    self._games_tree.insert("", tk.END, iid=iid, values=vals, tags=tags)
-            for existing in list(self._games_tree.get_children()):
-                if existing not in self._games_map:
-                    self._games_tree.delete(existing)
-            for idx, iid in enumerate(desired_game_ids):
-                if self._games_tree.exists(iid):
-                    self._games_tree.move(iid, "", idx)
-        finally:
-            self._refreshing_ui = False
-        self._sync_selection_controls()
+        game_rows: dict[str, _RenderedRow] = {}
+        for i, g in enumerate(snap.games):
+            feedback = feedbacks.get(normalize_path(g.exe_path))
+            status = "手動固定" if g.locked else "自動計測"
+            if not g.enabled:
+                status = "無効"
+            elif feedback and feedback.measuring:
+                status = _measurement_status(feedback)
+            vals = (
+                g.display_name, "ON" if g.enabled else "OFF", _format_pct(g.volume),
+                f"{g.measured_lufs:.1f} LUFS" if g.measured_lufs is not None else "-", status,
+                feedback.reason if feedback else "-", "ON" if g.mute_when_inactive else "OFF",
+                g.last_seen or "-",
+            )
+            game_rows[g.exe_path] = (vals, ("odd",) if i % 2 else ())
 
-        # フォルダ・除外リスト（要素が変わったときのみ再描画）
-        cur_dirs = list(self._dir_list.get(0, tk.END))
-        if cur_dirs != snap.game_dirs:
-            self._dir_list.delete(0, tk.END)
-            for d in snap.game_dirs:
-                self._dir_list.insert(tk.END, d)
+        live_changes, live_removed = self._tree_commands(self._live_tree, self._rendered_live, live_rows)
+        game_changes, game_removed = self._tree_commands(self._games_tree, self._rendered_games, game_rows)
+        commands.extend(live_changes)
+        commands.extend(game_changes)
+        rules = tuple(snap.game_dirs), tuple(snap.ignore_exes)
+        rules_changed = rules != self._rendered_rules
+        if rules_changed:
+            commands.extend(self._rule_commands(self._dir_list, self._rendered_rules[0], rules[0]))
+            commands.extend(self._rule_commands(self._ign_list, self._rendered_rules[1], rules[1]))
 
-        cur_igns = list(self._ign_list.get(0, tk.END))
-        if cur_igns != snap.ignore_exes:
-            self._ign_list.delete(0, tk.END)
-            for x in snap.ignore_exes:
-                self._ign_list.insert(tk.END, x)
-        self._on_rule_selection()
+        if commands:
+            # Tk sees row and header differences as one transaction with no nested event loop.
+            self._refreshing_ui = True
+            try:
+                self._apply_widget_commands(commands)
+            finally:
+                self._refreshing_ui = False
+        undoable = {path for path, feedback in feedbacks.items() if feedback.can_undo}
+        selection_may_change = live_removed or game_removed or undoable != self._undoable_exes
+        if self._live_map != live_map:
+            self._live_map = live_map
+            selection_may_change = True
+        if self._games_map.keys() != game_rows.keys():
+            self._games_map = {iid: iid for iid in game_rows}
+            selection_may_change = True
+        self._undoable_exes = undoable
+        self._rendered_headers = set(headers)
+        self._rendered_live = live_rows
+        self._rendered_games = game_rows
+        self._rendered_rules = rules
+        if selection_may_change:
+            self._schedule_selection_controls()
+        if rules_changed:
+            self._on_rule_selection()
 
     # --- UI イベントハンドラ ---
 
@@ -810,19 +938,74 @@ class SettingsWindowController:
         self._engine.toggle_bypass()
         self._apply_snapshot(self._engine.get_snapshot())
 
-    def _on_apply_global(self, unlock_all: bool = False) -> None:
-        self._engine.update_global_settings(
-            target_lufs=round(self._target_lufs_var.get(), 1),
-            chat_mode_duck_db=round(self._duck_db_var.get(), 1),
-            chat_mode_hotkey=self._hotkey_var.get().strip(),
-            remeasure_hotkey=self._remeasure_var.get().strip(),
-            unlock_all_games=unlock_all,
-        )
-        self._apply_snapshot(self._engine.get_snapshot())
+    def _on_level_changed(self, field: str, value: str | float) -> None:
+        win = self._win
+        if win is None:
+            return
+        amount = round(float(value), 1)
+        if field == "target_lufs":
+            self._target_lufs_label.configure(text=_format_target_lufs_label(amount))
+        else:
+            self._duck_db_label.configure(text=f"{amount:+.0f} dB")
+        self._pending_levels[field] = amount
+        if self._basics_after_id is not None:
+            win.after_cancel(self._basics_after_id)
+        self._basics_after_id = win.after(200, self._flush_basic_settings)
+
+    def _flush_basic_settings(self, *, unlock_all: bool = False, repaint: bool = True) -> None:
+        if self._basics_after_id is not None and self._win is not None:
+            self._win.after_cancel(self._basics_after_id)
+        self._basics_after_id = None
+        settings = self._engine.settings
+        changed = {key: value for key, value in self._pending_levels.items()
+                   if getattr(settings, key) != value}
+        self._pending_levels.clear()
+        if changed or unlock_all:
+            self._engine.update_global_settings(**changed, unlock_all_games=unlock_all)
+            if repaint and self._win is not None:
+                self._apply_snapshot(self._engine.get_snapshot())
+
+    def _save_hotkey(self, field: str, spec: str) -> None:
+        if getattr(self._engine.settings, field) != spec:
+            self._engine.update_global_settings(**{field: spec})
+        if self._win is not None:
+            self._apply_snapshot(self._engine.get_snapshot())
+
+    def _reset_hotkey(self, widget: HotkeyCapture, field: str, spec: str) -> None:
+        widget.set_value(spec)
+        self._save_hotkey(field, spec)
+
+    def _on_capture_focus(self, field: str, active: bool) -> None:
+        if self._win is None:
+            return
+        if active:
+            self._capturing_hotkeys.add(field)
+            if self._capture_after_id is not None:
+                self._win.after_cancel(self._capture_after_id)
+                self._capture_after_id = None
+            self._set_capture_paused(True)
+            self._apply_snapshot(self._engine.get_snapshot())
+        else:
+            self._capturing_hotkeys.discard(field)
+            if self._capture_after_id is None:
+                self._capture_after_id = self._win.after_idle(self._finish_capture_blur)
+
+    def _finish_capture_blur(self) -> None:
+        self._capture_after_id = None
+        if self._win is not None and not self._capturing_hotkeys:
+            self._set_capture_paused(False)
+            self._apply_snapshot(self._engine.get_snapshot())
+
+    def _set_capture_paused(self, paused: bool) -> None:
+        if self._capture_paused != paused:
+            self._capture_paused = paused
+            if self._on_hotkey_capture is not None:
+                self._on_hotkey_capture(paused)
 
     def _apply_target_from_exe(self, exe_path: str) -> None:
         if self._win is None:
             return
+        self._flush_basic_settings()
         new_target = self._engine.set_target_from_game(exe_path, unlock_all=True)
         if new_target is None:
             messagebox.showinfo(
@@ -856,20 +1039,49 @@ class SettingsWindowController:
     def _set_control_enabled(widget: ttk.Widget, enabled: bool) -> None:
         widget.state(("!disabled",) if enabled else ("disabled",))
 
-    def _sync_selection_controls(self) -> None:
-        live_paths = [path for path, _name in self._selected_lives()]
-        for paths, actions, menu, undo in (
-            (live_paths, self._live_actions, self._live_menu, self._live_undo_btn),
+    @staticmethod
+    def _menu_state_commands(menu: tk.Menu, selected: bool) -> list[_WidgetCommand]:
+        state = tk.NORMAL if selected else tk.DISABLED
+        last = menu.index(tk.END)
+        if last is None or menu.entrycget(0, "state") == state:
+            return []
+        return [(str(menu), "entryconfigure", str(index), "-state", state) for index in range(last + 1)]
+
+    def _apply_widget_commands(self, commands: list[_WidgetCommand]) -> None:
+        if commands and self._win is not None:
+            # One Tcl batch, with no event-loop dispatch between widget changes.
+            self._win.tk.call("apply", ("commands", "foreach command $commands {{*}$command}"),
+                              tuple(commands))
+
+    def _schedule_selection_controls(self) -> None:
+        if self._win is not None and self._selection_after_id is None:
+            self._selection_after_id = self._win.after_idle(self._paint_selection_controls)
+
+    def _paint_selection_controls(self) -> None:
+        self._selection_after_id = None
+        if self._win is None:
+            return
+        groups = (
+            ([path for path, _name in self._selected_lives()],
+             self._live_actions, self._live_menu, self._live_undo_btn),
             (self._selected_game_paths(), self._game_actions, self._game_menu, self._game_undo_btn),
-        ):
-            selected = bool(paths)
-            for action in actions:
-                self._set_control_enabled(action, selected)
-            menu_state = tk.NORMAL if selected else tk.DISABLED
-            for index in range(menu.index(tk.END) + 1):
-                menu.entryconfigure(index, state=menu_state)
-            can_undo = any(normalize_path(path) in self._undoable_exes for path in paths)
-            self._set_control_enabled(undo, can_undo)
+        )
+        states = tuple(
+            (bool(paths), any(normalize_path(path) in self._undoable_exes for path in paths))
+            for paths, _, _, _ in groups
+        )
+        previous = self._selection_button_states
+        commands: list[_WidgetCommand] = []
+        for index, ((_, actions, menu, undo), (selected, can_undo)) in enumerate(zip(groups, states)):
+            prior_selected, prior_undo = previous[index] if previous is not None else (None, None)
+            if selected != prior_selected:
+                state = "!disabled" if selected else "disabled"
+                commands.extend((str(action), "state", state) for action in actions)
+            if can_undo != prior_undo:
+                commands.append((str(undo), "state", "!disabled" if can_undo else "disabled"))
+            commands.extend(self._menu_state_commands(menu, selected))
+        self._apply_widget_commands(commands)
+        self._selection_button_states = states
 
     def _on_rule_selection(self, _event: object = None) -> None:
         self._set_control_enabled(self._remove_dir_btn, bool(self._dir_list.curselection()))
@@ -890,7 +1102,7 @@ class SettingsWindowController:
     def _on_live_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
-        self._sync_selection_controls()
+        self._schedule_selection_controls()
         sel = self._live_tree.selection()
         self._live_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
@@ -898,9 +1110,9 @@ class SettingsWindowController:
         vals = self._live_tree.item(sel[0], "values")
         if vals and len(vals) >= 3:
             try:
-                pct = float(str(vals[2]).rstrip("%"))
+                pct = max(1, int(str(vals[2]).removesuffix("%")))
                 self._live_vol_var.set(pct)
-                self._live_vol_lbl.config(text=f"{pct:.0f}%")
+                self._live_vol_lbl.configure(text=f"{pct}%")
             except ValueError:
                 pass
 
@@ -949,7 +1161,7 @@ class SettingsWindowController:
     def _on_game_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
-        self._sync_selection_controls()
+        self._schedule_selection_controls()
         sel = self._games_tree.selection()
         self._game_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
@@ -957,9 +1169,9 @@ class SettingsWindowController:
         vals = self._games_tree.item(sel[0], "values")
         if vals and len(vals) >= 3:
             try:
-                pct = float(str(vals[2]).rstrip("%"))
+                pct = max(1, int(str(vals[2]).removesuffix("%")))
                 self._game_vol_var.set(pct)
-                self._game_vol_lbl.config(text=f"{pct:.0f}%")
+                self._game_vol_lbl.configure(text=f"{pct}%")
             except ValueError:
                 pass
 

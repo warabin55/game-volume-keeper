@@ -35,6 +35,7 @@ A lightweight Windows system-tray application that automatically normalizes per-
 - **Multi-device WASAPI support**: Enumerates sessions across active playback devices, including VoiceMeeter and VB-Cable. Analyzes the target process in memory during measurement and polls for sessions every two seconds when idle.
 - **Auto-Mute When Inactive**: Optionally mute specific games whenever they lose focus or are minimized, and unmute within ~0.2 seconds upon returning to the game (automatically unmuted on bypass or exit).
 - **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target LUFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
+- **Hotkey setup**: Select a field and press the shortcut to save it immediately. Backspace or Esc clears it, and ↺ restores that field’s default. Target loudness and chat ducking changes are saved automatically.
 - **Re-measure Hotkey**: Press `Ctrl+Alt+F11` (default) to instantly re-measure the running game's volume (configurable or disable-able in settings).
 - **Measurement feedback and undo**: The game list shows measurement progress and why a volume changed. You can restore the volume before the last automatic adjustment in the current run or re-measure during gameplay.
 - **Measurement overlay**: Shows progress in a translucent panel near the upper center of the game’s monitor while the foreground game is being measured or re-measured, without taking focus or intercepting clicks. It may not appear in exclusive fullscreen.
@@ -60,7 +61,7 @@ The target is stored as `target_lufs`. Older dBFS targets migrate to the default
 
 1. Download `GameVolumeKeeper.exe` from [Releases](https://github.com/warabin55/game-volume-keeper/releases/latest) and place it in any folder.
 2. Open `GameVolumeKeeper.exe` manually to show Settings and start the tray app. Windows sign-in starts the app quietly in the tray.
-   - On your first launch, choose a target LUFS by playing a short preview and selecting a comfortable level. You can reopen this from **Initial volume setup** (`初期音量設定`) to the left of the hints toggle.
+   - On your first launch, choose a target LUFS by playing a short preview and selecting a comfortable level. You can reopen this from **Initial volume setup** (`初期音量設定`) to the left of the hints toggle. The preview loops, and the slider adjusts its level during playback.
    - Settings are stored in `data/config.json` and logs in `logs/game-volume-keeper.log` next to the executable.
    - To launch automatically at Windows sign-in, simply toggle **Start with Windows** (`Windows 起動時に自動起動`) in the tray menu or settings window (turn it off and delete the folder to uninstall cleanly).
    - **Auto-Update**: Automatically checks GitHub Releases on startup and supports one-click SHA256-verified self-update & restart from the tray menu or settings window.

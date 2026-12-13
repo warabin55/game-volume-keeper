@@ -10,7 +10,7 @@ import threading
 from contextlib import contextmanager
 from ctypes import wintypes as w
 
-import psutil
+from gvk import theme
 
 log = logging.getLogger(__name__)
 
@@ -23,11 +23,6 @@ OVERLAY_STYLES = (
     WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE
 )
 WS_POPUP = 0x80000000
-WS_BORDER = 0x00800000
-SS_CENTER = 0x1
-SS_NOPREFIX = 0x80
-SS_CENTERIMAGE = 0x200
-SS_ENDELLIPSIS = 0x4000
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
@@ -39,8 +34,48 @@ HWND_TOPMOST = -1
 LWA_ALPHA = 2
 OVERLAY_ALPHA = 204  # 80% opaque.
 MONITOR_DEFAULTTONEAREST = 2
+WM_PAINT = 0x000F
+WM_ERASEBKGND = 0x0014
 WM_SETFONT = 0x0030
+WM_NCHITTEST = 0x0084
+WM_NCDESTROY = 0x0082
+HTTRANSPARENT = -1
 DEFAULT_GUI_FONT = 17
+DT_CENTER_VCENTER_SINGLELINE = 0x0001 | 0x0004 | 0x0020
+DT_NOPREFIX = 0x0800
+DT_END_ELLIPSIS = 0x8000
+TRANSPARENT_BACKGROUND = 1
+CORNER_DIAMETER_DIP = 24
+SYNCHRONIZE = 0x00100000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WAIT_TIMEOUT = 258
+
+_WndProc = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM,
+)
+# Keep the native callback alive until Windows accepts class unregistration.
+_registered_panels = {}
+
+
+class _WindowClass(ctypes.Structure):
+    _fields_ = [
+        ("style", w.UINT), ("lpfnWndProc", _WndProc), ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE), ("hIcon", w.HANDLE),
+        ("hCursor", w.HANDLE), ("hbrBackground", w.HANDLE), ("lpszMenuName", w.LPCWSTR),
+        ("lpszClassName", w.LPCWSTR),
+    ]
+
+
+class _PaintStruct(ctypes.Structure):
+    _fields_ = [
+        ("hdc", w.HDC), ("fErase", w.BOOL), ("rcPaint", w.RECT), ("fRestore", w.BOOL),
+        ("fIncUpdate", w.BOOL), ("rgbReserved", w.BYTE * 32),
+    ]
+
+
+def _colorref(color):
+    r, g, b = bytes.fromhex(color.removeprefix("#"))
+    return r | (g << 8) | (b << 16)
 
 
 class _MonitorInfo(ctypes.Structure):
@@ -75,6 +110,13 @@ class _Win32:
             if hasattr(u, "SetThreadDpiAwarenessContext") else None
         )
         self.instance = _fn(k, "GetModuleHandleW", w.HMODULE, w.LPCWSTR)
+        self._open_process = _fn(k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        self._wait = _fn(k, "WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
+        self._close_handle = _fn(k, "CloseHandle", w.BOOL, w.HANDLE)
+        self._query_path = _fn(
+            k, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD,
+            w.LPWSTR, ctypes.POINTER(w.DWORD),
+        )
         self.create = _fn(
             u, "CreateWindowExW", w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -86,13 +128,130 @@ class _Win32:
             ctypes.c_int, ctypes.c_int, w.UINT,
         )
         self.destroy = _fn(u, "DestroyWindow", w.BOOL, w.HWND)
-        self.set_text = _fn(u, "SetWindowTextW", w.BOOL, w.HWND, w.LPCWSTR)
         self.stock = _fn(g, "GetStockObject", w.HANDLE, ctypes.c_int)
         self.create_font = _fn(
             g, "CreateFontW", w.HANDLE, *([ctypes.c_int] * 5), *([w.DWORD] * 8), w.LPCWSTR,
         )
         self.delete_object = _fn(g, "DeleteObject", w.BOOL, w.HANDLE)
         self.send = _fn(u, "SendMessageW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+        self._register = _fn(u, "RegisterClassW", ctypes.c_ushort, ctypes.POINTER(_WindowClass))
+        self._unregister = _fn(u, "UnregisterClassW", w.BOOL, w.LPCWSTR, w.HINSTANCE)
+        self._default_proc = _fn(u, "DefWindowProcW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+        self.invalidate = _fn(u, "InvalidateRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT), w.BOOL)
+        self._get_rect = _fn(u, "GetClientRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
+        self._begin_paint = _fn(u, "BeginPaint", w.HDC, w.HWND, ctypes.POINTER(_PaintStruct))
+        self._end_paint = _fn(u, "EndPaint", w.BOOL, w.HWND, ctypes.POINTER(_PaintStruct))
+        self._fill_rect = _fn(u, "FillRect", ctypes.c_int, w.HDC, ctypes.POINTER(w.RECT), w.HANDLE)
+        self._draw_text = _fn(u, "DrawTextW", ctypes.c_int, w.HDC, w.LPCWSTR, ctypes.c_int, ctypes.POINTER(w.RECT), w.UINT)
+        self._set_region = _fn(u, "SetWindowRgn", ctypes.c_int, w.HWND, w.HANDLE, w.BOOL)
+        self._make_region = _fn(g, "CreateRoundRectRgn", w.HANDLE, *([ctypes.c_int] * 6))
+        self._brush = _fn(g, "CreateSolidBrush", w.HANDLE, w.DWORD)
+        self._set_fg = _fn(g, "SetTextColor", w.DWORD, w.HDC, w.DWORD)
+        self._set_bg_mode = _fn(g, "SetBkMode", ctypes.c_int, w.HDC, ctypes.c_int)
+        self._select = _fn(g, "SelectObject", w.HANDLE, w.HDC, w.HANDLE)
+        self._fonts = {}
+        self._labels = {}
+        self._panel_brush = None
+        self._foreground_process = None
+        self._panel_class = f"GVK.MeasurementOverlay.{id(self):x}"
+        self._wndproc = _WndProc(self._window_proc)
+
+    def create_panel(self):
+        instance = self.instance(None)
+        window_class = _WindowClass(
+            lpfnWndProc=self._wndproc, hInstance=instance, lpszClassName=self._panel_class,
+        )
+        if not self._register(ctypes.byref(window_class)):
+            return None
+        _registered_panels[self._panel_class] = self
+        hwnd = self.create(
+            OVERLAY_STYLES, self._panel_class, "GameVolumeKeeper measurement", WS_POPUP,
+            0, 0, 0, 0, None, None, instance, None,
+        )
+        if not hwnd:
+            self._unregister_panel()
+        return hwnd
+
+    def _unregister_panel(self):
+        if self._unregister(self._panel_class, self.instance(None)):
+            _registered_panels.pop(self._panel_class, None)
+            if self._panel_brush:
+                self.delete_object(self._panel_brush)
+                self._panel_brush = None
+
+    def destroy_panel(self, hwnd):
+        destroyed = self.destroy(hwnd)
+        if destroyed:
+            self._unregister_panel()
+        return destroyed
+
+    def set_text(self, hwnd, label):
+        self._labels[hwnd] = label
+
+    def round_panel(self, hwnd, width, height, diameter):
+        region = self._make_region(0, 0, width, height, diameter, diameter)
+        if not region:
+            return False
+        if self._set_region(hwnd, region, False):
+            # The system owns the HRGN after SetWindowRgn succeeds.
+            return True
+        self.delete_object(region)
+        return False
+
+    def _window_proc(self, hwnd, message, wparam, lparam):
+        try:
+            if message == WM_PAINT:
+                self._paint(hwnd)
+                return 0
+            if message == WM_ERASEBKGND:
+                return 1  # _paint fills the background, avoiding a flash of white.
+            if message == WM_NCHITTEST:
+                return HTTRANSPARENT
+            if message == WM_SETFONT:
+                self._fonts[hwnd] = wparam
+                if lparam:
+                    self.invalidate(hwnd, None, False)
+                return 0
+            if message == WM_NCDESTROY:
+                self._fonts.pop(hwnd, None)
+                self._labels.pop(hwnd, None)
+        except Exception:
+            log.exception("Could not paint the measurement overlay")
+        return self._default_proc(hwnd, message, wparam, lparam)
+
+    def _paint(self, hwnd):
+        paint = _PaintStruct()
+        dc = self._begin_paint(hwnd, ctypes.byref(paint))
+        if not dc:
+            return
+        try:
+            rect = w.RECT()
+            if not self._get_rect(hwnd, ctypes.byref(rect)):
+                return
+            if not self._panel_brush:
+                self._panel_brush = self._brush(_colorref(theme.CARD))
+            if self._panel_brush:
+                self._fill_rect(dc, ctypes.byref(rect), self._panel_brush)
+            text = self._labels.get(hwnd)
+            if not text:
+                return
+            padding = min(max(0, (rect.right - rect.left - 1) // 2), max(6, (rect.bottom - rect.top) // 5))
+            rect.left += padding
+            rect.right -= padding
+            font = self._fonts.get(hwnd)
+            previous_font = self._select(dc, font) if font else None
+            try:
+                self._set_bg_mode(dc, TRANSPARENT_BACKGROUND)
+                self._set_fg(dc, _colorref(theme.TEXT))
+                self._draw_text(
+                    dc, text, -1, ctypes.byref(rect),
+                    DT_CENTER_VCENTER_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                )
+            finally:
+                if previous_font:
+                    self._select(dc, previous_font)
+        finally:
+            self._end_paint(hwnd, ctypes.byref(paint))
 
     @contextmanager
     def dpi_context(self):
@@ -105,20 +264,57 @@ class _Win32:
             if previous:
                 change(previous)
 
+    def _pid_for_window(self, hwnd):
+        pid = w.DWORD()
+        return pid.value if self.window_pid(hwnd, ctypes.byref(pid)) else 0
+
+    def release_foreground(self):
+        cached = self._foreground_process
+        self._foreground_process = None
+        if cached is not None:
+            self._close_handle(cached[1])
+
+    def _foreground_path(self, pid):
+        cached = self._foreground_process
+        if cached is not None and cached[0] == pid and self._wait(cached[1], 0) == WAIT_TIMEOUT:
+            return cached[2]
+
+        self.release_foreground()
+        access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+        handle = self._open_process(access, False, pid)
+        if not handle:
+            return None
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = w.DWORD(len(buffer))
+            if not self._query_path(handle, 0, buffer, ctypes.byref(size)):
+                return None
+            if self._wait(handle, 0) != WAIT_TIMEOUT:
+                return None
+            path = os.path.normcase(os.path.normpath(buffer.value)) if buffer.value else None
+            if path is not None:
+                # Retain the process object: a recycled PID must never validate
+                # a cached executable path from an exited process.
+                self._foreground_process = (pid, handle, path)
+            return path
+        finally:
+            if self._foreground_process is None:
+                self._close_handle(handle)
+
     def matching_foreground(self, exe_path):
         hwnd = self.foreground()
         if not hwnd or self.iconic(hwnd):
             return None
-        pid = w.DWORD()
-        if not self.window_pid(hwnd, ctypes.byref(pid)) or not pid.value:
-            return None
-        try:
-            actual = psutil.Process(pid.value).exe()
-        except (psutil.Error, OSError):
-            return None
-        if not actual or os.path.normcase(os.path.normpath(actual)) != os.path.normcase(os.path.normpath(exe_path)):
-            return None
-        return hwnd
+        pid = self._pid_for_window(hwnd)
+        actual = self._foreground_path(pid) if pid else None
+        expected = os.path.normcase(os.path.normpath(exe_path))
+        return hwnd if actual is not None and actual == expected else None
+
+    def still_foreground(self, hwnd):
+        cached = self._foreground_process
+        # Revalidate both the foreground HWND and its owner at reveal time.
+        return bool(cached is not None and self.foreground() == hwnd
+                    and self._pid_for_window(hwnd) == cached[0])
 
     def bounds(self, hwnd, dpi):
         info = _MonitorInfo()
@@ -160,6 +356,8 @@ class _NativeOverlay:
         self.frame = None
         self._font = None
         self._font_height = None
+        self._shape = None
+        self._visible = False
 
     def refresh(self, item):
         with self.api.dpi_context():
@@ -168,6 +366,7 @@ class _NativeOverlay:
     def _refresh(self, item):
         if item is None:
             self.hide()
+            self.api.release_foreground()
             return
         foreground = self.api.matching_foreground(item.exe_path)
         dpi = (self.api.dpi(foreground) or 96) if foreground else 96
@@ -176,26 +375,32 @@ class _NativeOverlay:
             self.hide()
             return
         if self.hwnd is None:
-            self.hwnd = self.api.create(
-                OVERLAY_STYLES, "STATIC", "",
-                WS_POPUP | WS_BORDER | SS_CENTER | SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS,
-                0, 0, 0, 0, None, None, self.api.instance(None), None,
-            )
+            self.hwnd = self.api.create_panel()
             if not self.hwnd or not self.api.alpha(self.hwnd, 0, OVERLAY_ALPHA, LWA_ALPHA):
                 self.close()
                 raise OSError("Could not create the non-activating measurement overlay")
-        font_height = min(max(1, bounds[3] - 4), max(1, round(17 * dpi / 96)))
+        width, height = bounds[2:]
+        diameter = min(width, height, max(1, round(CORNER_DIAMETER_DIP * dpi / 96)))
+        shape = (width, height, diameter)
+        if self._shape != shape:
+            if not self.api.round_panel(self.hwnd, *shape):
+                self.hide()
+                return
+            self._shape = shape
+        font_height = min(max(1, height - 4), max(1, round(17 * dpi / 96)))
         self._set_font(font_height)
         label = _overlay_text(item)
         if self.frame is None or self.frame[0] != label:
-            if not self.api.set_text(self.hwnd, label):
-                self.hide()
-                return
+            self.api.set_text(self.hwnd, label)
+            self.api.invalidate(self.hwnd, None, False)
         # The snapshot and monitor data can be stale after Alt+Tab or sleep.
-        if self.api.foreground() != foreground:
+        if not self.api.still_foreground(foreground):
             self.hide()
             return
         if self.frame is None or self.frame[1] != bounds:
+            # If positioning reports an error, hide defensively in case Win32
+            # applied any portion of the request.
+            self._visible = True
             if not self.api.position(
                 self.hwnd, HWND_TOPMOST, *bounds, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
             ):
@@ -216,20 +421,27 @@ class _NativeOverlay:
         self._font_height = font_height
 
     def hide(self):
-        if self.hwnd:
+        if self.hwnd and self._visible:
             flags = SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
             if not self.api.position(self.hwnd, None, 0, 0, 0, 0, flags):
                 self.close()
+                return
+        self._visible = False
         self.frame = None
 
     def close(self):
+        self.api.release_foreground()
         if self.hwnd:
-            self.api.destroy(self.hwnd)
+            if not self.api.destroy_panel(self.hwnd):
+                # Do not release a font or its callback while the HWND can still use them.
+                return
             self.hwnd = None
         if self._font:
             self.api.delete_object(self._font)
         self._font = None
         self._font_height = None
+        self._shape = None
+        self._visible = False
         self.frame = None
 
 

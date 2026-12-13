@@ -7,6 +7,8 @@ import tkinter as tk
 from ctypes import wintypes
 from tkinter import ttk
 
+from PIL import Image, ImageDraw, ImageTk
+
 BG = "#181A20"
 CARD = "#22252E"
 BORDER = "#323746"
@@ -20,21 +22,87 @@ FONT = ("Yu Gothic UI", 10)
 HEADING = ("Yu Gothic UI", 12, "bold")
 
 
+def _win_function(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.argtypes = args
+    fn.restype = result
+    return fn
+
+
 def dark_titlebar(win: tk.Toplevel) -> None:
-    """Tk の外枠にダークモードを適用。古い Windows では標準のままにする。"""
+    """Apply a dark Windows title bar and small top-level window corners."""
     try:
         win.update_idletasks()
-        get_parent = ctypes.windll.user32.GetParent
-        get_parent.restype = wintypes.HWND
-        hwnd = wintypes.HWND(get_parent(wintypes.HWND(win.winfo_id())))
+        user32 = ctypes.windll.user32
+        ancestor = _win_function(user32, "GetAncestor", wintypes.HWND, wintypes.HWND, wintypes.UINT)
+        hwnd = ancestor(win.winfo_id(), 2)  # GA_ROOT: the native Tk wrapper.
+        if not hwnd:
+            return
+        set_attribute = _win_function(
+            ctypes.windll.dwmapi, "DwmSetWindowAttribute", ctypes.c_long,
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        )
         enabled = wintypes.BOOL(1)
         for attr in (20, 19):
-            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attr, ctypes.byref(enabled), ctypes.sizeof(enabled)
-            ) == 0:
+            if set_attribute(hwnd, attr, ctypes.byref(enabled), ctypes.sizeof(enabled)) == 0:
                 break
+        corners = ctypes.c_int(3)  # DWMWCP_ROUNDSMALL
+        # Older Windows ignores this preference. Do not set a window region:
+        # doing so changes native caption controls and the normal resize frame.
+        set_attribute(hwnd, 33, ctypes.byref(corners), ctypes.sizeof(corners))
     except (OSError, AttributeError, tk.TclError):
         pass
+
+
+def _rounded_image(root: tk.Misc, radius: int, background: str, border: str | None = None):
+    size = 2 * radius + 6
+    # Oversample the corner for a clean alpha edge; ttk stretches only the center.
+    factor = 3
+    image = Image.new("RGBA", (size * factor, size * factor))
+    ImageDraw.Draw(image).rounded_rectangle(
+        (0, 0, size * factor - 1, size * factor - 1),
+        radius=radius * factor, fill=background, outline=border, width=factor if border else 1,
+    )
+    return ImageTk.PhotoImage(
+        image.resize((size, size), Image.Resampling.LANCZOS), master=root,
+    )
+
+
+def _round_button(style: ttk.Style, win: tk.Toplevel, name: str, base: str, hover: str) -> None:
+    root = win._root()
+    images = getattr(root, "_gvk_button_images", None)
+    if images is None:
+        images = root._gvk_button_images = {}
+
+        def release(event: tk.Event) -> None:
+            if event.widget is root:
+                images.clear()
+
+        root.bind("<Destroy>", release, add="+")
+    element = f"Gvk.{name}.rounded"
+    if element not in images:
+        radius = max(4, round(6 * win.winfo_fpixels("1i") / 96))
+        pressed = "#5976A7"
+        colors = (
+            (base, None), (CARD, BORDER), (pressed, ACCENT), (pressed, None),
+            (hover, ACCENT), (hover, None), (base, ACCENT),
+        )
+        variants = tuple(_rounded_image(root, radius, fill, outline) for fill, outline in colors)
+        style.element_create(
+            element, "image", variants[0],
+            ("disabled", variants[1]), ("pressed", "focus", variants[2]),
+            ("pressed", variants[3]), ("active", "focus", variants[4]),
+            ("active", variants[5]), ("focus", variants[6]),
+            border=radius + 1, padding=0, sticky="nsew",
+        )
+        images[element] = variants
+    style.layout(name, [
+        (element, {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [
+                ("Button.label", {"sticky": "nswe"}),
+            ]}),
+        ]}),
+    ])
 
 
 def apply_theme(win: tk.Toplevel) -> None:
@@ -50,6 +118,10 @@ def apply_theme(win: tk.Toplevel) -> None:
     style.configure("TLabelframe.Label", font=("Yu Gothic UI", 10, "bold"))
     style.configure("TEntry", fieldbackground=BG, insertcolor=TEXT, padding=6)
     style.map("TEntry", bordercolor=[("focus", ACCENT)])
+    style.configure("HotkeyCapture.TEntry", fieldbackground=CARD, foreground=TEXT)
+    style.map("HotkeyCapture.TEntry", fieldbackground=[("readonly", CARD)],
+              foreground=[("readonly", TEXT)], bordercolor=[("focus", ACCENT)])
+    style.configure("HotkeyReset.TButton", font=("Segoe UI Symbol", 11), padding=(5, 4))
     style.configure("TCheckbutton", indicatorbackground=BG, indicatorforeground=TEXT)
     style.map("TCheckbutton", background=[("active", CARD)],
               indicatorbackground=[("selected", ACCENT), ("!selected", BG)])
@@ -60,9 +132,15 @@ def apply_theme(win: tk.Toplevel) -> None:
         ("Danger.TButton", "#502B33", "#75313B", "#FFB2B2"),
         ("Chat.TButton", WARNING, "#FFBC48", BG),
     ):
-        style.configure(name, background=base, foreground=fg)
-        style.map(name, background=[("pressed", "#5976A7"), ("active", hover)],
+        # Tk also paints a rectangular widget background underneath its layout.
+        # Match it to the surface, not to the fill in the rounded image.
+        style.configure(name, background=CARD, foreground=fg)
+        style.map(name, background=[("disabled", CARD), ("!disabled", CARD)],
                   foreground=[("disabled", MUTED), ("pressed", TEXT)])
+        _round_button(style, win, name, base, hover)
+    for name in ("Page.TButton", "Page.Chat.TButton"):
+        style.configure(name, background=BG)
+        style.map(name, background=[("disabled", BG), ("!disabled", BG)])
     style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=0)
     style.configure("TNotebook.Tab", padding=(18, 8), background=BG, foreground=MUTED,
                     font=("Yu Gothic UI", 10, "bold"), borderwidth=0)

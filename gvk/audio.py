@@ -85,6 +85,7 @@ class WasapiBackend:
 
     def __init__(self, device_refresh_sec: float = 30.0) -> None:
         self._device_refresh_sec = device_refresh_sec
+        self._own_pid = os.getpid()
         self._devices: list[_CachedDevice] = []
         self._last_device_refresh: float = 0.0
         self._pid_cache: dict[int, tuple[float, str, str]] = {}
@@ -163,35 +164,27 @@ class WasapiBackend:
         if pid <= 0:
             return None
         cached = self._pid_cache.get(pid)
-        if cached is not None:
-            ctime, norm_path, exe_name = cached
-            try:
-                proc = psutil.Process(pid)
-                if abs(proc.create_time() - ctime) < 1.0:
-                    return norm_path, exe_name
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                self._pid_cache.pop(pid, None)
-                return None
-
         try:
             proc = psutil.Process(pid)
-            exe = proc.exe()
             ctime = proc.create_time()
-            norm = normalize_path(exe)
-            name = os.path.basename(norm) if norm else proc.name()
+            if cached is not None and ctime == cached[0]:
+                return cached[1], cached[2]
+            norm = normalize_path(proc.exe())
             if norm:
+                name = os.path.basename(norm)
                 self._pid_cache[pid] = (ctime, norm, name)
                 return norm, name
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            return None
+            pass
+        self._pid_cache.pop(pid, None)
         return None
 
     def scan_sessions(self) -> list[AudioSessionSnapshot]:
         """全アクティブ再生デバイス上の音声セッションを列挙しハンドルを更新する。"""
         self._refresh_devices_if_needed()
-        snapshots: list[AudioSessionSnapshot] = []
         new_handles: dict[str, _SessionHandle] = {}
-        seen_pids: set[int] = set()
+        resolved_pids: dict[int, tuple[str, str] | None] = {}
+        own_pid = self._own_pid
         com_error_count = 0
 
         for dev in self._devices:
@@ -207,14 +200,19 @@ class WasapiBackend:
                     ctl = enum.GetSession(i)
                     ctl2 = ctl.QueryInterface(IAudioSessionControl2)
                     pid = int(ctl2.GetProcessId())
-                    if pid <= 0 or pid == os.getpid():  # Never normalize our own level preview.
+                    if pid <= 0 or pid == own_pid:  # Never normalize our own level preview.
                         continue
-                    seen_pids.add(pid)
-                    resolved = self._resolve_pid(pid)
+                    if pid not in resolved_pids:
+                        # The same PID commonly has sessions on several devices.
+                        resolved_pids[pid] = self._resolve_pid(pid)
+                    resolved = resolved_pids[pid]
                     if resolved is None:
                         continue
                     exe_path, exe_name = resolved
-                    state = int(ctl2.GetState())
+                    active = int(ctl2.GetState()) == SESSION_STATE_ACTIVE
+                    key = f"{dev.device_id}|{pid}"
+                    if not active and key in new_handles:
+                        continue
                     vol_iface = ctl.QueryInterface(ISimpleAudioVolume)
                     vol = float(vol_iface.GetMasterVolume())
                     muted = bool(vol_iface.GetMute())
@@ -226,7 +224,6 @@ class WasapiBackend:
                     if not disp or disp.startswith("@"):
                         disp = os.path.splitext(exe_name)[0]
 
-                    key = f"{dev.device_id}|{pid}"
                     snap = AudioSessionSnapshot(
                         session_key=key,
                         pid=pid,
@@ -237,21 +234,16 @@ class WasapiBackend:
                         device_name=dev.friendly_name,
                         volume=vol,
                         muted=muted,
-                        active=(state == SESSION_STATE_ACTIVE),
+                        active=active,
                     )
-                    # 同一デバイス・同一 PID に複数セッションがある場合は Active を優先
-                    if key not in new_handles or snap.active:
-                        new_handles[key] = _SessionHandle(
-                            snapshot=snap,
-                            simple_volume=vol_iface,
-                        )
+                    new_handles[key] = _SessionHandle(snap, vol_iface)
                 except (COMError, OSError):
                     continue
 
         # 終了した PID のキャッシュを掃除
         if len(self._pid_cache) > 256:
             for stale_pid in list(self._pid_cache.keys()):
-                if stale_pid not in seen_pids:
+                if stale_pid not in resolved_pids:
                     self._pid_cache.pop(stale_pid, None)
 
         # デバイスエラーが多かった場合は次回強制リフレッシュ
@@ -259,8 +251,7 @@ class WasapiBackend:
             self.invalidate_devices()
 
         self._handles = new_handles
-        snapshots = [h.snapshot for h in new_handles.values()]
-        return snapshots
+        return [h.snapshot for h in new_handles.values()]
 
     def retain_captures(self, keys: set[str]) -> None:
         for key in self._captures.keys() - keys:
@@ -275,10 +266,10 @@ class WasapiBackend:
         if handle is None or now < self._retry_after.get(session_key, 0):
             return None
         capture = self._captures.get(session_key)
-        if capture is None:
-            capture = _Measurement(ProcessLoopback(handle.snapshot.pid))
-            self._captures[session_key] = capture
         try:
+            if capture is None:
+                capture = _Measurement(ProcessLoopback(handle.snapshot.pid))
+                self._captures[session_key] = capture
             if capture.stream.error is not None:
                 raise capture.stream.error
             vol = float(handle.simple_volume.GetMasterVolume())
@@ -300,11 +291,21 @@ class WasapiBackend:
                 levels = [-math.inf]
             else:
                 levels = []
-            levels.extend(capture.meter.feed(np.concatenate(packets) / vol))
+            if len(packets) == 1:
+                # The producer's packet can be read-only; never mutate it.
+                pcm = packets[0] if vol == 1.0 else np.divide(packets[0], vol)
+            else:
+                pcm = np.concatenate(packets)
+                if vol != 1.0:
+                    # Concatenation already owns its buffer. Do not allocate a second one.
+                    np.divide(pcm, vol, out=pcm)
+            levels.extend(capture.meter.feed(pcm))
             return levels, vol
         except (COMError, OSError, ValueError) as exc:
             log.warning("ラウドネス計測を30秒後に再試行します: %s", exc)
-            self._captures.pop(session_key).stream.close()
+            failed_capture = self._captures.pop(session_key, None)
+            if failed_capture is not None:
+                failed_capture.stream.close()
             self._retry_after[session_key] = now + 30
             return None
 

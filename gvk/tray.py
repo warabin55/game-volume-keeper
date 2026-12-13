@@ -261,6 +261,7 @@ def run_tray(project_dir: Path | None = None, *, background: bool = False) -> in
         get_update_info=get_update_info,
         on_check_update=on_check_update_interactive,
         on_exit_app=lambda: app.stop(),
+        on_hotkey_capture=hotkey_mgr.set_suspended,
     )
 
     def show_settings() -> None:

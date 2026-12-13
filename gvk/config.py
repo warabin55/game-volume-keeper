@@ -11,6 +11,7 @@ import string
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from .hotkey import parse_hotkey
@@ -116,6 +117,7 @@ DEFAULT_GAME_DIR_CANDIDATES: list[str] = [
 ]
 
 
+@lru_cache(maxsize=2048)
 def normalize_path(path: str) -> str:
     """実行ファイルパスを比較用に正規化する（小文字・バックスラッシュ統一）。"""
     if not path:
@@ -267,17 +269,10 @@ class AppSettings:
     hide_ignored_sessions: bool = False  # 起動中アプリ一覧で「除外」状態を隠す
 
     def normalized_ignore_set(self) -> set[str]:
-        return {x.strip().lower() for x in self.ignore_exes if x.strip()}
+        return set(_normalized_ignored(tuple(self.ignore_exes)))
 
     def normalized_game_dirs(self) -> list[str]:
-        dirs = []
-        for d in self.game_dirs:
-            nd = normalize_path(d)
-            if nd and not nd.endswith(os.sep):
-                nd += os.sep
-            if nd:
-                dirs.append(nd)
-        return dirs
+        return list(_normalized_dirs(tuple(self.game_dirs)))
 
     def get_game(self, exe_path: str) -> GameEntry | None:
         return self.games.get(normalize_path(exe_path))
@@ -294,45 +289,49 @@ class AppSettings:
 
 
 def is_game_exe(exe_path: str, settings: AppSettings) -> tuple[bool, str]:
-    """指定 exe が音量管理対象のゲームかどうか判定する。"""
+    """Classify the path without rebuilding the same exclusion/directory sets at each poll."""
     norm = normalize_path(exe_path)
     if not norm:
         return False, "empty"
-
-    exe_name = os.path.basename(norm).lower()
-
-    # 1. 明示登録済みなら最優先（enabled の有無は別判定）
+    # Registration changes reclassify immediately, without relying on cache invalidation.
     if norm in settings.games:
         return True, "registered"
+    return _classify_unregistered(
+        norm, tuple(settings.ignore_exes),
+        tuple(settings.game_dirs) if settings.auto_detect_dirs else (),
+    )
 
-    # 2. 除外リストに含まれていれば対象外
-    if exe_name in settings.normalized_ignore_set():
+
+@lru_cache(maxsize=32)
+def _normalized_ignored(exes: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(x.strip().lower() for x in exes if x.strip())
+
+
+@lru_cache(maxsize=32)
+def _normalized_dirs(directories: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        norm if norm.endswith(os.sep) else norm + os.sep
+        for path in directories if (norm := normalize_path(path))
+    )
+
+
+@lru_cache(maxsize=1024)
+def _classify_unregistered(
+    norm: str, ignored: tuple[str, ...], directories: tuple[str, ...],
+) -> tuple[bool, str]:
+    # The rule lists are immutable snapshots. Even direct list edits are picked up
+    # on the next check, and caches stay bounded as applications/folders change.
+    exe_name = os.path.basename(norm).lower()
+    if exe_name in _normalized_ignored(ignored):
         return False, "ignored"
-
-    # 3. 登録済みゲームフォルダ配下ならゲームとみなす
-    if settings.auto_detect_dirs:
-        for gdir in settings.normalized_game_dirs():
-            if norm.startswith(gdir):
-                # ランチャーやクラッシュレポーター・テスト実行ファイルを弾く
-                if any(
-                    tok in exe_name
-                    for tok in (
-                        "crash",
-                        "unins",
-                        "setup",
-                        "updater",
-                        "redist",
-                        "dxsetup",
-                        "vc_redist",
-                        "obs-nvenc-test",
-                        "obs-amf-test",
-                        "obs-qsv-test",
-                        "get-graphics-offsets",
-                    )
-                ):
-                    return False, "helper_exe"
-                return True, "game_dir"
-
+    if norm.startswith(_normalized_dirs(directories)):
+        if any(token in exe_name for token in (
+            "crash", "unins", "setup", "updater", "redist", "dxsetup",
+            "vc_redist", "obs-nvenc-test", "obs-amf-test", "obs-qsv-test",
+            "get-graphics-offsets",
+        )):
+            return False, "helper_exe"
+        return True, "game_dir"
     return False, "unmatched"
 
 

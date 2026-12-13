@@ -177,11 +177,14 @@ def test_tutorial_tracks_tabs_and_finishes(window):
     assert guide.popup is None
 
 
-def test_apply_keys_and_skip_tutorial(window):
+def test_capture_keys_live_and_skip_tutorial(window):
+    from types import SimpleNamespace
+
     root, controller, path = window
-    controller._hotkey_var.set("")
-    controller._remeasure_var.set("  Ctrl+F9 ")
-    click(controller._win, "基本設定を適用")
+    controller._chat_key_capture._key_press(SimpleNamespace(state=0, keysym="BackSpace", keycode=8))
+    controller._remeasure_key_capture._key_press(SimpleNamespace(state=4, keysym="F9", keycode=120))
+    assert not any(isinstance(w, ttk.Button) and w.cget("text") == "基本設定を適用"
+                   for w in widgets(controller._win))
     saved = load_settings(path)
     assert saved.chat_mode_hotkey == "" and saved.remeasure_hotkey == "Ctrl+F9"
     assert [w.cget("text") for w in controller._key_states] == ["無効", "登録失敗"]
@@ -348,6 +351,7 @@ def test_undo_volume_button_only_restores_selected_eligible_game(window, monkeyp
 
     root, controller, _ = window
     path, unrelated_path, snapshot = _game_feedback_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
     controller._apply_snapshot(snapshot)
     assert controller._games_tree.set(path, "reason") == "音量を −4.0 dB 調整"
     assert controller._game_undo_btn.instate(("disabled",))
@@ -373,6 +377,7 @@ def test_undo_volume_button_only_restores_selected_eligible_game(window, monkeyp
     monkeypatch.setattr(controller._engine, "undo_game_volume", undo)
     undo_button.invoke()
     undo.assert_called_once_with(path)
+    root.update_idletasks()
     assert undo_button.instate(("disabled",))
 
 
@@ -389,9 +394,11 @@ def test_game_waiting_for_first_audio_is_not_labeled_locked(window):
 
 
 def test_target_scale_selects_and_saves_minimum_loudness(window):
-    _, controller, config_path = window
+    root, controller, config_path = window
     controller._target_scale.set(-60)
-    controller._on_apply_global()
+    complete = tk.BooleanVar(root, value=False)
+    root.after(260, complete.set, True)
+    root.wait_variable(complete)
     assert controller._target_lufs_var.get() == -60
     assert load_settings(config_path).target_lufs == -60
 
@@ -486,3 +493,305 @@ def test_rule_removal_buttons_follow_each_lists_selection(window):
     assert not engine.settings.ignore_exes
     assert controller._remove_ignore_btn.instate(("disabled",))
     assert not controller._remove_dir_btn.instate(("disabled",))
+
+
+def _left_click(widget, x=2, y=2, *, state=0):
+    widget.event_generate("<ButtonPress-1>", x=x, y=y, state=state)
+    widget.event_generate("<ButtonRelease-1>", x=x, y=y, state=state)
+
+
+@pytest.mark.parametrize("tab", [0, 1])
+def test_outside_click_clears_selection_but_row_and_action_clicks_keep_it(window, monkeypatch, tab):
+    root, controller, _ = window
+    game_path, other_path, snapshot = _game_feedback_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._apply_snapshot(snapshot)
+    controller._notebook.select(tab)
+    root.update()
+
+    if tab == 0:
+        tree, actions, first, second = (
+            controller._live_tree, controller._live_actions, "a-headphones", "a-speaker",
+        )
+    else:
+        tree, actions, first, second = controller._games_tree, controller._game_actions, game_path, other_path
+    tree.selection_set(first)
+    root.update()
+    x, y, _, _ = tree.bbox(second)
+    _left_click(tree, x=x + 2, y=y + 2, state=0x4)  # Ctrl click
+    assert set(tree.selection()) == {first, second}
+
+    scale = next(control for control in actions if isinstance(control, ttk.Scale))
+    _left_click(scale, x=100)
+    assert set(tree.selection()) == {first, second}
+    scrollbar = next(control for control in tree.master.winfo_children()
+                     if isinstance(control, ttk.Scrollbar))
+    _left_click(scrollbar)
+    assert set(tree.selection()) == {first, second}
+    _left_click(controller._chat_btn)
+    assert set(tree.selection()) == {first, second}
+
+    blank_y = tree.winfo_height() - 3
+    assert not tree.identify_row(blank_y)
+    _left_click(tree, x=12, y=blank_y)
+    assert not tree.selection()
+    root.update_idletasks()
+    assert all(control.instate(("disabled",)) for control in actions)
+
+    controller._live_tree.selection_set("a-headphones")
+    controller._games_tree.selection_set(game_path)
+    _left_click(controller._badge)
+    assert not controller._live_tree.selection()
+    assert not controller._games_tree.selection()
+
+
+def test_volume_percentages_round_to_integers_without_changing_lufs(window, monkeypatch):
+    from dataclasses import replace
+
+    root, controller, _ = window
+    game_path, _, snap = _game_feedback_snapshot(controller)
+    sessions = [replace(s, current_volume=0.0524, saved_volume=0.005, measured_lufs=-30.3)
+                for s in snap.sessions]
+    games = [replace(g, volume=0.076, measured_lufs=-31.4) if g.exe_path == game_path else g
+             for g in snap.games]
+    snap = replace(snap, sessions=sessions, games=games)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snap)
+    controller._apply_snapshot(snap)
+
+    assert controller._live_tree.set("a-headphones", "cur_vol") == "5%"
+    assert controller._live_tree.set("a-headphones", "saved_vol") == "1%"
+    assert controller._live_tree.set("a-headphones", "raw_db") == "-30.3 LUFS"
+    assert controller._games_tree.set(game_path, "vol") == "8%"
+    assert controller._games_tree.set(game_path, "raw_db") == "-31.4 LUFS"
+
+    controller._games_tree.selection_set(game_path)
+    root.update()
+    manual_scale = next(control for control in controller._game_actions if isinstance(control, ttk.Scale))
+    manual_scale.set(8.6)
+    assert controller._game_vol_var.get() == 9
+    assert controller._game_vol_lbl.cget("text") == "9%"
+    set_volume = Mock()
+    monkeypatch.setattr(controller._engine, "set_game_volume", set_volume)
+    controller._on_game_set_volume()
+    set_volume.assert_called_once_with(game_path, 0.09, locked=True)
+
+
+def test_selection_actions_coalesce_pending_state_changes(window, monkeypatch):
+    root, controller, _ = window
+    path, _, snapshot = _game_feedback_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._apply_snapshot(snapshot)
+    root.update()
+    commands_written = []
+    original = controller._apply_widget_commands
+
+    def capture(commands):
+        if commands:
+            commands_written.append(commands)
+        original(commands)
+
+    monkeypatch.setattr(controller, "_apply_widget_commands", capture)
+    tree = controller._games_tree
+    tree.selection_set(path)
+    controller._on_game_select(None)
+    first_paint = controller._selection_after_id
+    tree.selection_remove(path)
+    controller._on_game_select(None)
+    tree.selection_set(path)
+    controller._on_game_select(None)
+    assert first_paint is not None and controller._selection_after_id == first_paint
+    assert all(control.instate(("disabled",)) for control in controller._game_actions)
+    assert not commands_written
+
+    root.update()
+    assert len(commands_written) == 1
+    assert all((str(control), "state", "!disabled") in commands_written[0]
+               for control in controller._game_actions)
+    assert (str(controller._game_undo_btn), "state", "!disabled") in commands_written[0]
+    assert all(not control.instate(("disabled",)) for control in controller._game_actions)
+
+    controller._apply_snapshot(snapshot)
+    root.update()
+    assert len(commands_written) == 1  # Periodic refresh with the same state never redraws controls.
+
+
+def test_closing_settings_cancels_pending_selection_paint(window, monkeypatch):
+    root, controller, _ = window
+    apply_states = Mock(wraps=controller._paint_selection_controls)
+    monkeypatch.setattr(controller, "_paint_selection_controls", apply_states)
+    apply_widgets = Mock(wraps=controller._apply_widget_commands)
+    monkeypatch.setattr(controller, "_apply_widget_commands", apply_widgets)
+    controller._schedule_selection_controls()
+    assert controller._selection_after_id is not None
+    controller._close_on_tk(root)
+    root.update()
+    assert controller._selection_after_id is None
+    apply_states.assert_not_called()
+
+    controller._open_on_tk(root)
+    root.update()
+    control_batches = [call for call in apply_widgets.call_args_list
+                       if any(command[1] == "state" for command in call.args[0])]
+    assert len(control_batches) == 1
+    assert all(control.instate(("disabled",)) for control in controller._game_actions)
+
+
+def _many_rows_snapshot(controller, count=100):
+    from dataclasses import replace
+
+    _, _, sample = _game_feedback_snapshot(controller)
+    return replace(
+        sample,
+        sessions=[replace(sample.sessions[0], session_key=f"session {i}",
+                          display_name=f"Game {i}", exe_path=rf"d:\games\game{i}.exe",
+                          current_volume=0.081, saved_volume=0.081) for i in range(count)],
+        games=[replace(sample.games[0], exe_path=rf"d:\games\game{i}.exe",
+                       display_name=f"Game {i}", volume=0.081) for i in range(count)],
+        game_feedback={},
+    )
+
+
+def test_snapshot_updates_only_actual_rendered_differences(window, monkeypatch):
+    from dataclasses import replace
+
+    root, controller, _ = window
+    snapshot = _many_rows_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._apply_snapshot(snapshot)
+    root.update_idletasks()
+    calls = Mock(wraps=controller._apply_widget_commands)
+    monkeypatch.setattr(controller, "_apply_widget_commands", calls)
+    for _ in range(5):
+        controller._apply_snapshot(snapshot)
+    calls.assert_not_called()
+
+    sessions = list(snapshot.sessions)
+    sessions[0] = replace(sessions[0], current_volume=0.082, pid=9999)
+    snapshot = replace(snapshot, sessions=sessions)
+    controller._apply_snapshot(snapshot)
+    calls.assert_not_called()  # Both raw mixer values render as 8%.
+
+    games = list(snapshot.games)
+    sessions[0] = replace(sessions[0], current_volume=0.44)
+    games[1] = replace(games[1], volume=0.12)
+    snapshot = replace(snapshot, sessions=sessions, games=games)
+    controller._apply_snapshot(snapshot)
+    calls.assert_called_once()
+    commands = calls.call_args.args[0]
+    assert [(command[0], command[1], command[2]) for command in commands] == [
+        (str(controller._live_tree), "item", sessions[0].session_key),
+        (str(controller._games_tree), "item", games[1].exe_path),
+    ]
+    assert controller._live_tree.set(sessions[0].session_key, "cur_vol") == "44%"
+    assert controller._games_tree.set(games[1].exe_path, "vol") == "12%"
+
+    calls.reset_mock()
+    snapshot = replace(snapshot, chat_mode=True)
+    controller._apply_snapshot(snapshot)
+    calls.assert_called_once()
+    commands = calls.call_args.args[0]
+    assert len(commands) == 3  # Text, color and chat toggle.
+    assert "雑談モード" in controller._status_var.get()
+    assert controller._chat_btn.cget("text").endswith("ON")
+
+
+@pytest.mark.parametrize("tab", [0, 1])
+def test_reordering_keeps_tree_selection_focus_and_top_visible_row(window, monkeypatch, tab):
+    from dataclasses import replace
+
+    root, controller, _ = window
+    snapshot = _many_rows_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._apply_snapshot(snapshot)
+    controller._notebook.select(tab)
+    root.update()
+    tree = controller._live_tree if tab == 0 else controller._games_tree
+    tree.yview_moveto(0.42)
+    root.update_idletasks()
+    before = tree.get_children()
+    top_before = before[round(tree.yview()[0] * len(before))]
+    tree.selection_set(top_before, before[5])
+    tree.focus(top_before)
+    root.update_idletasks()
+    original_commands = controller._apply_widget_commands
+    calls = Mock(wraps=original_commands)
+    monkeypatch.setattr(controller, "_apply_widget_commands", calls)
+
+    # Move eight rows above the viewport without changing the per-row zebra striping.
+    order = lambda items: items[-8:] + items[:-8]
+    snapshot = replace(snapshot, sessions=order(snapshot.sessions), games=order(snapshot.games))
+    controller._apply_snapshot(snapshot)
+    root.update_idletasks()
+    after = tree.get_children()
+    assert after == order(before)
+    assert set(tree.selection()) == {top_before, before[5]}
+    assert tree.focus() == top_before
+    assert after[round(tree.yview()[0] * len(after))] == top_before
+    assert sum(command[0] == str(tree) and command[1] == "children"
+               for call in calls.call_args_list for command in call.args[0]) == 1
+
+
+def test_rule_splice_preserves_unmodified_selection(window, monkeypatch):
+    from dataclasses import replace
+
+    root, controller, _ = window
+    snapshot = replace(controller._engine.get_snapshot(), ignore_exes=["first.exe", "second.exe"])
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._notebook.select(2)
+    controller._apply_snapshot(snapshot)
+    root.update_idletasks()
+    controller._ign_list.selection_set(1)
+    controller._on_rule_selection()
+    snapshot = replace(snapshot, ignore_exes=["new.exe", "first.exe", "second.exe"])
+    controller._apply_snapshot(snapshot)
+    assert controller._ign_list.get(0, tk.END) == ("new.exe", "first.exe", "second.exe")
+    assert controller._ign_list.curselection() == (2,)
+    assert not controller._remove_ignore_btn.instate(("disabled",))
+
+
+
+def test_hotkey_reset_icon_only_restores_its_field(window):
+    from types import SimpleNamespace
+
+    _, controller, path = window
+    controller._chat_key_capture._key_press(SimpleNamespace(state=4, keysym="F8", keycode=119))
+    controller._remeasure_key_capture._key_press(SimpleNamespace(state=4, keysym="F9", keycode=120))
+    reset = [w for w in widgets(controller._win)
+             if isinstance(w, ttk.Button) and w.cget("text") == "↺"]
+    assert len(reset) == 2
+    reset[0].invoke()
+    assert controller._chat_key_capture.value == "Ctrl+Alt+F10"
+    assert controller._remeasure_key_capture.value == "Ctrl+F9"
+    saved = load_settings(path)
+    assert (saved.chat_mode_hotkey, saved.remeasure_hotkey) == ("Ctrl+Alt+F10", "Ctrl+F9")
+    reset[1].invoke()
+    assert load_settings(path).remeasure_hotkey == "Ctrl+Alt+F11"
+
+
+def test_basic_levels_coalesce_and_save_on_close(window, monkeypatch):
+    root, controller, path = window
+    real_apply = controller._engine.update_global_settings
+    update = Mock(wraps=real_apply)
+    monkeypatch.setattr(controller._engine, "update_global_settings", update)
+    for target in (-37, -39, -42):
+        controller._target_scale.set(target)
+    controller._duck_scale.set(-18)
+    assert update.call_count == 0
+    controller._close_on_tk(root)
+    update.assert_called_once_with(target_lufs=-42.0, chat_mode_duck_db=-18.0, unlock_all_games=False)
+    saved = load_settings(path)
+    assert (saved.target_lufs, saved.chat_mode_duck_db) == (-42, -18)
+
+
+def test_capture_focus_transfer_keeps_shortcuts_suspended(window):
+    root, controller, _ = window
+    capture = Mock()
+    controller._on_hotkey_capture = capture
+    controller._on_capture_focus("chat_mode_hotkey", True)
+    controller._on_capture_focus("chat_mode_hotkey", False)
+    controller._on_capture_focus("remeasure_hotkey", True)
+    root.update_idletasks()
+    assert [call.args for call in capture.call_args_list] == [(True,)]
+    controller._on_capture_focus("remeasure_hotkey", False)
+    root.update_idletasks()
+    assert [call.args for call in capture.call_args_list] == [(True,), (False,)]

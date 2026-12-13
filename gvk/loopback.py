@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import threading
-from _winapi import CloseHandle, WaitForSingleObject
-from collections import deque
+from _winapi import CloseHandle, INFINITE, WAIT_OBJECT_0, WaitForMultipleObjects
 from ctypes import HRESULT, POINTER, byref
 from ctypes.wintypes import BOOL, DWORD, HANDLE, WORD
 from typing import Any
@@ -21,6 +20,16 @@ from gvk.loudness import SAMPLE_RATE
 _create_event = ct.WinDLL("kernel32", use_last_error=True).CreateEventW
 _create_event.argtypes = [ct.c_void_p, BOOL, BOOL, ct.c_wchar_p]
 _create_event.restype = HANDLE
+_set_event = ct.WinDLL("kernel32", use_last_error=True).SetEvent
+_set_event.argtypes = [HANDLE]
+_set_event.restype = BOOL
+
+
+def _new_event(*, manual_reset: bool = False) -> int:
+    handle = _create_event(None, manual_reset, False, None)
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    return handle
 
 STEREO = 0x3
 SURROUND_7_1 = 0x63F  # FL, FR, FC, LFE, BL, BR, SL, SR
@@ -144,60 +153,79 @@ class ProcessLoopback:
 
     def __init__(self, pid: int) -> None:
         self.mask = SURROUND_7_1
-        self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._packets: deque[np.ndarray] = deque()
+        self._packets: list[np.ndarray] = []
         self._frames = 0
         self._gap = True
         self.error: Exception | None = None
-        self._thread = threading.Thread(target=self._run, args=(pid,), daemon=True)
-        self._thread.start()
-
-    def _run(self, pid: int) -> None:
-        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
-        event = _create_event(None, False, False, None)
-        stream = None
+        self._stop_event: int | None = _new_event(manual_reset=True)
+        self._thread = threading.Thread(target=self._run, args=(pid, self._stop_event), daemon=True)
         try:
-            if not event:
-                raise ct.WinError(ct.get_last_error())
+            self._thread.start()
+        except BaseException:
+            CloseHandle(self._stop_event)
+            raise
+
+    def _run(self, pid: int, stop_event: int) -> None:
+        event = None
+        stream = None
+        initialized = False
+        try:
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            initialized = True
+            event = _new_event()
             try:
                 stream = _Stream(pid, self.mask, event)
             except (OSError, comtypes.COMError):
                 self.mask = STEREO
                 stream = _Stream(pid, self.mask, event)
-            while not self._stop.is_set():
-                if WaitForSingleObject(event, 100) != 0:
-                    continue
+            # Stop is first so it wins if both events are already signalled.
+            handles = (stop_event, event)
+            while True:
+                ready = WaitForMultipleObjects(handles, False, INFINITE)
+                if ready == WAIT_OBJECT_0:
+                    break
+                if ready != WAIT_OBJECT_0 + 1:
+                    raise OSError(f"Unexpected WASAPI wait result: {ready}")
                 pcm, gap = stream.read()
-                if len(pcm):
+                frames = len(pcm)
+                if frames:
                     with self._lock:
-                        if gap or self._frames + len(pcm) > 2 * SAMPLE_RATE:
+                        if gap or self._frames + frames > 2 * SAMPLE_RATE:
                             self._packets.clear()
                             self._frames = 0
                             self._gap = True
                         self._packets.append(pcm)
-                        self._frames += len(pcm)
+                        self._frames += frames
         except Exception as exc:
             self.error = exc.with_traceback(None)
         finally:
             try:
-                if stream is not None:
-                    stream.close()
+                try:
+                    if stream is not None:
+                        stream.close()
+                finally:
+                    del stream
+                    if event is not None:
+                        CloseHandle(event)
             finally:
-                del stream
-                if event:
-                    CloseHandle(event)
-                comtypes.CoUninitialize()
+                if initialized:
+                    comtypes.CoUninitialize()
 
     def read(self) -> tuple[list[np.ndarray], bool]:
         with self._lock:
-            packets = list(self._packets)
-            self._packets.clear()
+            packets = self._packets
+            self._packets = []
             gap = self._gap
             self._gap = False
             self._frames = 0
         return packets, gap
 
     def close(self) -> None:
-        self._stop.set()
-        self._thread.join()
+        stop_event = self._stop_event
+        if stop_event is not None:
+            if not _set_event(stop_event):
+                raise ct.WinError(ct.get_last_error())
+            self._thread.join()
+            CloseHandle(stop_event)
+            self._stop_event = None
