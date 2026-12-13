@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from pathlib import Path
+from typing import Callable
 
 try:
     import winreg
@@ -17,14 +19,43 @@ RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "GameVolumeKeeper"
 
 
-def build_startup_command() -> str:
-    """現在の実行形態に応じたスタートアップ起動コマンドを返す。"""
+def _legacy_startup_command() -> str:
     exe = Path(sys.executable).resolve()
     if getattr(sys, "frozen", False):
         return f'"{exe}"'
     pyw = exe.with_name("pythonw.exe")
     runner = pyw if pyw.exists() else exe
     return f'"{runner}" -m gvk tray'
+
+
+def build_startup_command() -> str:
+    """Build a quiet login startup command for the current installation."""
+    return f"{_legacy_startup_command()} --background"
+
+
+def migrate_legacy_startup_command() -> None:
+    """Add the background flag only to this installation's old Run entry."""
+    if winreg is None:
+        return
+    legacy = _legacy_startup_command()
+
+    def is_legacy(key) -> bool:
+        value, kind = winreg.QueryValueEx(key, VALUE_NAME)
+        return kind == winreg.REG_SZ and isinstance(value, str) and value.casefold() == legacy.casefold()
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            if not is_legacy(key):
+                return
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            if is_legacy(key):
+                winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, f"{legacy} --background")
+    except FileNotFoundError:
+        return
+    except OSError:
+        log.warning("Could not migrate the legacy startup command", exc_info=True)
 
 
 def is_startup_enabled(
@@ -76,3 +107,53 @@ def set_startup_enabled(
 def toggle_startup() -> bool:
     """Windows 起動時の自動起動設定をトグルし、変更後の状態を返す。"""
     return set_startup_enabled(not is_startup_enabled())
+
+
+def signal_existing_settings(app_id: str) -> bool:
+    """Ask the existing tray instance in this Windows session to show settings."""
+    from trayhost.win32 import kernel32, name
+
+    handle = kernel32.OpenEventW(2, False, name(app_id, "open-settings"))  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.SetEvent(handle))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class SettingsOpenListener:
+    """Listen for an auto-reset event without polling while the app is idle."""
+
+    def __init__(self, app_id: str, callback: Callable[[], None]) -> None:
+        from trayhost.win32 import checked, kernel32, name
+
+        self._kernel = kernel32
+        self._handle = checked(kernel32.CreateEventW(None, False, False, name(app_id, "open-settings")))
+        self._stopping = threading.Event()
+        self._callback = callback
+        self._thread = threading.Thread(target=self._listen, name="gvk-open-settings", daemon=True)
+        try:
+            self._thread.start()
+        except BaseException:
+            kernel32.CloseHandle(self._handle)
+            raise
+
+    def _listen(self) -> None:
+        while not self._stopping.is_set():
+            if self._kernel.WaitForSingleObject(self._handle, 0xFFFFFFFF) != 0:  # INFINITE
+                log.warning("Could not wait for the settings request event")
+                return
+            if not self._stopping.is_set():
+                try:
+                    self._callback()
+                except Exception:
+                    log.exception("Could not open the settings window")
+
+    def close(self) -> None:
+        self._stopping.set()
+        self._kernel.SetEvent(self._handle)
+        self._thread.join(timeout=1.0)
+        # Windows forbids closing a handle still being waited on.
+        if not self._thread.is_alive():
+            self._kernel.CloseHandle(self._handle)

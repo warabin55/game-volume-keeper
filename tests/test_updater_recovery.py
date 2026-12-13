@@ -67,7 +67,9 @@ function Get-Process {
 }
 function Start-Sleep { param($Milliseconds) }
 function Start-Process {
-    param($FilePath, $WindowStyle, [switch]$PassThru)
+    param($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru)
+    $expectedArgs = if ($PassThru) { '--background' } else { 'tray' }
+    if ($ArgumentList -ne $expectedArgs) { throw 'Update restart must stay in the tray' }
     $content = [IO.File]::ReadAllText($FilePath)
     $inherited = [Environment]::GetEnvironmentVariable('GVK_UPDATE_TOKEN')
     $record = ('{0}:{1}:{2}' -f $content, [IO.File]::Exists($oldFile), $inherited)

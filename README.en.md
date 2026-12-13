@@ -29,7 +29,7 @@ A lightweight Windows system-tray application that automatically normalizes per-
 
 ## Key Features
 
-- **Automatic loudness measurement**: Measures each game's loudness using ITU-R BS.1770 and lowers the Windows session mixer when the game exceeds the target (default `−34.5 LUFS`). Automatic correction ranges from 0 to −36 dB, with no amplification, playback DSP, or game hooks.
+- **Automatic loudness measurement**: Measures each game's loudness using ITU-R BS.1770 and lowers the Windows session mixer when the game exceeds the target (default `−34.5 LUFS`). The target can be set as low as −60 LUFS. Automatic correction reaches −40 dB (1% on the Windows mixer), with no amplification, playback DSP, or game hooks.
 - **Per-Game Volume Memory**: Saves calibrated and manually adjusted volumes in `data/config.json` and restores them immediately on subsequent launches.
 - **Chat Mode (Ducking)**: Temporarily lowers active game volume (default: `-12 dB`) via tray menu, settings GUI, or global hotkey (default: `Ctrl+Alt+F10`), and restores it when toggled off.
 - **Multi-device WASAPI support**: Enumerates sessions across active playback devices, including VoiceMeeter and VB-Cable. Analyzes the target process in memory during measurement and polls for sessions every two seconds when idle.
@@ -37,7 +37,7 @@ A lightweight Windows system-tray application that automatically normalizes per-
 - **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target LUFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
 - **Re-measure Hotkey**: Press `Ctrl+Alt+F11` (default) to instantly re-measure the running game's volume (configurable or disable-able in settings).
 - **Measurement feedback and undo**: The game list shows measurement progress and why a volume changed. You can restore the volume before the last automatic adjustment in the current run or re-measure during gameplay.
-- **Measurement overlay**: Shows progress while the foreground game is being measured or re-measured without taking focus or intercepting clicks. It may not appear in exclusive fullscreen.
+- **Measurement overlay**: Shows progress in a translucent panel near the upper center of the game’s monitor while the foreground game is being measured or re-measured, without taking focus or intercepting clicks. It may not appear in exclusive fullscreen.
 - **Steam Folder Auto-Detection**: Automatically detects Steam libraries; game folders and excluded executable names can be edited from the Folders / Exclusions tab.
 - **First-Run Tutorial**: Guides you through the app on first launch (re-open any time via the Tutorial button in settings).
 
@@ -59,7 +59,8 @@ The target is stored as `target_lufs`. Older dBFS targets migrate to the default
 ### 1. Prebuilt Single `.exe` (Recommended)
 
 1. Download `GameVolumeKeeper.exe` from [Releases](https://github.com/warabin55/game-volume-keeper/releases/latest) and place it in any folder.
-2. Run `GameVolumeKeeper.exe` to start it in the system tray.
+2. Open `GameVolumeKeeper.exe` manually to show Settings and start the tray app. Windows sign-in starts the app quietly in the tray.
+   - On your first launch, choose a target LUFS by playing a short preview and selecting a comfortable level. You can reopen this from **Initial volume setup** (`初期音量設定`) to the left of the hints toggle.
    - Settings are stored in `data/config.json` and logs in `logs/game-volume-keeper.log` next to the executable.
    - To launch automatically at Windows sign-in, simply toggle **Start with Windows** (`Windows 起動時に自動起動`) in the tray menu or settings window (turn it off and delete the folder to uninstall cleanly).
    - **Auto-Update**: Automatically checks GitHub Releases on startup and supports one-click SHA256-verified self-update & restart from the tray menu or settings window.
@@ -80,7 +81,7 @@ py -3.12 -m venv .venv
 Run once:
 
 ```console
-.venv\Scripts\pythonw.exe -m gvk tray
+.venv\Scripts\pythonw.exe -m gvk
 ```
 
 Register and manage via Windows Task Scheduler (`trayhost` CLI):

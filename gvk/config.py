@@ -21,6 +21,9 @@ else:
     winreg = None
 
 DEFAULT_TARGET_LUFS = -34.5
+MIN_TARGET_LUFS = -60.0
+MIN_AUTO_VOLUME = 0.01
+VOLUME_WRITE_EPSILON = 0.0001
 DEFAULT_CHAT_DUCK_DB = -12.0
 DEFAULT_MEASURE_SAMPLES = 60  # 10Hz で有音フレーム 60 サンプル（約 6 秒）
 DEFAULT_MIN_VOLUME = 0.005
@@ -259,6 +262,7 @@ class AppSettings:
     games: dict[str, GameEntry] = field(default_factory=dict)
     remeasure_hotkey: str = DEFAULT_REMEASURE_HOTKEY
     tutorial_completed: bool = False
+    level_setup_completed: bool = False
     show_tooltips: bool = True  # 設定画面のマウスホバー説明を表示する
     hide_ignored_sessions: bool = False  # 起動中アプリ一覧で「除外」状態を隠す
 
@@ -384,9 +388,9 @@ def load_settings(config_path: Path) -> AppSettings:
     except FileNotFoundError:
         return AppSettings()
     except (OSError, UnicodeError, json.JSONDecodeError):
-        return AppSettings(tutorial_completed=True)
+        return AppSettings(tutorial_completed=True, level_setup_completed=True)
     if not isinstance(raw, dict):
-        return AppSettings(tutorial_completed=True)
+        return AppSettings(tutorial_completed=True, level_setup_completed=True)
 
     games: dict[str, GameEntry] = {}
     raw_games = raw.get("games")
@@ -413,11 +417,14 @@ def load_settings(config_path: Path) -> AppSettings:
     game_dirs = raw.get("game_dirs")
     ignore_exes = raw.get("ignore_exes")
     return AppSettings(
-        target_lufs=_bounded_setting(raw.get("target_lufs"), DEFAULT_TARGET_LUFS, -60.0, -1.0),
+        target_lufs=_bounded_setting(raw.get("target_lufs"), DEFAULT_TARGET_LUFS, MIN_TARGET_LUFS, -1.0),
         chat_mode_duck_db=_bounded_setting(raw.get("chat_mode_duck_db"), DEFAULT_CHAT_DUCK_DB, -36.0, -1.0),
         chat_mode_hotkey=_setting_hotkey(raw.get("chat_mode_hotkey"), DEFAULT_CHAT_HOTKEY),
         remeasure_hotkey=_setting_hotkey(raw.get("remeasure_hotkey"), DEFAULT_REMEASURE_HOTKEY),
         tutorial_completed=_setting_bool(raw.get("tutorial_completed"), True),
+        level_setup_completed=_setting_bool(
+            raw.get("level_setup_completed"), _setting_bool(raw.get("tutorial_completed"), True),
+        ),
         show_tooltips=_setting_bool(raw.get("show_tooltips"), True),
         hide_ignored_sessions=_setting_bool(raw.get("hide_ignored_sessions"), False),
         measure_samples=_setting_samples(raw.get("measure_samples")),
@@ -438,6 +445,7 @@ def save_settings(config_path: Path, settings: AppSettings) -> None:
         "chat_mode_hotkey": settings.chat_mode_hotkey,
         "remeasure_hotkey": settings.remeasure_hotkey,
         "tutorial_completed": settings.tutorial_completed,
+        "level_setup_completed": settings.level_setup_completed,
         "show_tooltips": settings.show_tooltips,
         "hide_ignored_sessions": settings.hide_ignored_sessions,
         "measure_samples": settings.measure_samples,

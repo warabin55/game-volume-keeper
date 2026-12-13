@@ -7,7 +7,7 @@ icon = "assets/icon.ico"
 [run]
 python = ".venv/Scripts/pythonw.exe"
 module = "gvk"
-args = ["tray"]
+args = ["tray", "--background"]
 required_modules = ["trayhost", "pystray", "PIL", "psutil", "pycaw", "comtypes"]
 
 [task]

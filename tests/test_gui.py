@@ -386,3 +386,103 @@ def test_game_waiting_for_first_audio_is_not_labeled_locked(window):
     )
     controller._apply_snapshot(replace(snapshot, sessions=[waiting], games=[], game_feedback={}))
     assert controller._live_tree.set(waiting.session_key, "status") == "計測待ち (無音)"
+
+
+def test_target_scale_selects_and_saves_minimum_loudness(window):
+    _, controller, config_path = window
+    controller._target_scale.set(-60)
+    controller._on_apply_global()
+    assert controller._target_lufs_var.get() == -60
+    assert load_settings(config_path).target_lufs == -60
+
+
+def test_header_toggle_width_does_not_change_with_state(window):
+    root, controller, _ = window
+    toggles = (controller._chat_btn, controller._bypass_btn)
+    root.update_idletasks()
+    initial = [(button.winfo_reqwidth(), button.winfo_width()) for button in toggles]
+    assert all(button.cget("text").endswith("OFF") for button in toggles)
+    for button in toggles:
+        button.invoke()
+        root.update_idletasks()
+        assert button.cget("text").endswith("ON")
+        assert [(control.winfo_reqwidth(), control.winfo_width()) for control in toggles] == initial
+
+
+def _menu_states(menu):
+    return [menu.entrycget(index, "state") for index in range(menu.index(tk.END) + 1)]
+
+
+def test_selection_needed_for_toolbar_menu_and_keyboard_actions(window, monkeypatch):
+    root, controller, _ = window
+    game_path, _, snapshot = _game_feedback_snapshot(controller)
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: snapshot)
+    controller._apply_snapshot(snapshot)
+    ctl_groups = (controller._live_actions, controller._game_actions)
+    menus = (controller._live_menu, controller._game_menu)
+    assert all(control.instate(("disabled",)) for group in ctl_groups for control in group)
+    assert all(set(_menu_states(menu)) == {"disabled"} for menu in menus)
+    assert not controller._bypass_btn.instate(("disabled",))
+    assert not controller._steam_btn.instate(("disabled",))
+
+    # A context menu on the empty part of the list cannot execute a command.
+    controller._notebook.select(1)
+    root.update()
+    game_tree = controller._games_tree
+    popup = Mock()
+    monkeypatch.setattr(controller._game_menu, "tk_popup", popup)
+    monkeypatch.setattr(controller._game_menu, "grab_release", Mock())
+    game_tree.event_generate("<Button-3>", x=10, y=2)
+    popup.assert_called_once()
+    removed = Mock()
+    monkeypatch.setattr(controller._engine, "remove_game", removed)
+    controller._game_menu.invoke("削除")
+    game_tree.focus_force()
+    game_tree.event_generate("<Delete>")
+    root.update()
+    removed.assert_not_called()
+
+    # Right-clicking an actual row selects it and enables the commands.
+    x, y, _, _ = game_tree.bbox(game_path)
+    game_tree.event_generate("<Button-3>", x=x + 2, y=y + 2)
+    root.update()
+    assert game_tree.selection() == (game_path,)
+    assert all(not control.instate(("disabled",)) for control in controller._game_actions)
+    assert set(_menu_states(controller._game_menu)) == {"normal"}
+    assert not controller._game_undo_btn.instate(("disabled",))
+
+    game_tree.event_generate("<Escape>")
+    root.update()
+    assert not game_tree.selection()
+    assert all(control.instate(("disabled",)) for control in controller._game_actions)
+    assert set(_menu_states(controller._game_menu)) == {"disabled"}
+
+    controller._notebook.select(0)
+    controller._live_tree.selection_set("a-headphones")
+    root.update()
+    assert all(not control.instate(("disabled",)) for control in controller._live_actions)
+    assert set(_menu_states(controller._live_menu)) == {"normal"}
+
+
+def test_rule_removal_buttons_follow_each_lists_selection(window):
+    root, controller, _ = window
+    engine = controller._engine
+    engine.update_global_settings(ignore_exes=["speaker.exe"])
+    controller._apply_snapshot(engine.get_snapshot())
+    assert controller._remove_dir_btn.instate(("disabled",))
+    assert controller._remove_ignore_btn.instate(("disabled",))
+    controller._notebook.select(2)
+    root.update()
+    controller._dir_list.selection_set(0)
+    controller._dir_list.event_generate("<<ListboxSelect>>")
+    root.update()
+    assert not controller._remove_dir_btn.instate(("disabled",))
+    assert controller._remove_ignore_btn.instate(("disabled",))
+    controller._ign_list.selection_set(0)
+    controller._ign_list.event_generate("<<ListboxSelect>>")
+    root.update()
+    assert not controller._remove_ignore_btn.instate(("disabled",))
+    controller._remove_ignore_btn.invoke()
+    assert not engine.settings.ignore_exes
+    assert controller._remove_ignore_btn.instate(("disabled",))
+    assert not controller._remove_dir_btn.instate(("disabled",))

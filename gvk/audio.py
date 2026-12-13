@@ -31,7 +31,7 @@ from pycaw.pycaw import (
     ISimpleAudioVolume,
 )
 
-from gvk.config import clamp, normalize_path
+from gvk.config import VOLUME_WRITE_EPSILON, clamp, normalize_path
 
 from gvk.loopback import ProcessLoopback
 from gvk.loudness import LoudnessMeter
@@ -207,7 +207,7 @@ class WasapiBackend:
                     ctl = enum.GetSession(i)
                     ctl2 = ctl.QueryInterface(IAudioSessionControl2)
                     pid = int(ctl2.GetProcessId())
-                    if pid <= 0:
+                    if pid <= 0 or pid == os.getpid():  # Never normalize our own level preview.
                         continue
                     seen_pids.add(pid)
                     resolved = self._resolve_pid(pid)
@@ -316,7 +316,7 @@ class WasapiBackend:
         clamped = clamp(float(volume), 0.005, 1.0)
         try:
             current = float(handle.simple_volume.GetMasterVolume())
-            if abs(current - clamped) < 0.002:
+            if abs(current - clamped) < VOLUME_WRITE_EPSILON:
                 handle.snapshot.volume = current
                 return True
             handle.simple_volume.SetMasterVolume(clamped, None)

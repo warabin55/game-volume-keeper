@@ -45,7 +45,9 @@ def test_gates_and_momentary_window():
 
 
 def test_guard_limits_and_downward_reestimation():
-    assert compute_volume_for_lufs(5, -60) == pytest.approx(db_to_linear(-36))
+    assert compute_volume_for_lufs(5, -60) == pytest.approx(0.01)
+    assert compute_volume_for_lufs(-21, -60) == pytest.approx(db_to_linear(-39))
+    assert compute_volume_for_lufs(5, -60, min_volume=0.03) == pytest.approx(0.03)
     assert compute_volume_for_lufs(-50, -34.5) == 1
     cal = SessionCalibrator(-30, 10)
     for _ in range(2):
@@ -97,3 +99,23 @@ def test_legacy_peaks_are_remeasured_and_manual_volume_is_kept(tmp_path):
     save_settings(path, settings)
     assert load_settings(path) == settings
     assert "target_db" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_automatic_guard_and_calibration_can_reach_one_percent():
+    cal = SessionCalibrator(-60, 10)
+    for _ in range(2):
+        assert cal.feed(0, 0.012) == (None, None)
+    assert cal.feed(0, 0.012) == (pytest.approx(0.01), None)
+    for _ in range(6):
+        assert cal.feed(0, 0.01) == (None, None)
+    _, result = cal.feed(0, 0.01)
+    assert result.volume == pytest.approx(0.01)
+
+
+def test_wasapi_writes_one_percent_even_when_volume_is_already_close():
+    backend = WasapiBackend()
+    handle = Mock()
+    backend._handles["s"] = handle
+    handle.simple_volume.GetMasterVolume.return_value = 0.0115
+    assert backend.set_volume("s", 0.01)
+    handle.simple_volume.SetMasterVolume.assert_called_once_with(0.01, None)

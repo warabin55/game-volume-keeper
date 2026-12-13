@@ -357,7 +357,7 @@ def test_startup_registry_helpers(tmp_path: Path, monkeypatch) -> None:
     fake_exe.write_bytes(b"")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(fake_exe))
-    assert startup.build_startup_command() == f'"{fake_exe.resolve()}"'
+    assert startup.build_startup_command() == f'"{fake_exe.resolve()}" --background'
 
     # Mock winreg so unit tests never touch the real Windows registry
     store: dict[str, str] = {}
@@ -398,7 +398,7 @@ def test_startup_registry_helpers(tmp_path: Path, monkeypatch) -> None:
     assert startup.is_startup_enabled() is False
     assert startup.set_startup_enabled(True) is True
     assert startup.is_startup_enabled() is True
-    assert store[startup.VALUE_NAME] == f'"{fake_exe.resolve()}"'
+    assert store[startup.VALUE_NAME] == f'"{fake_exe.resolve()}" --background'
     assert startup.toggle_startup() is False
     assert startup.is_startup_enabled() is False
     # Disabling again is idempotent

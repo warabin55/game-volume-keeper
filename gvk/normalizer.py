@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from gvk.config import clamp, db_to_linear, linear_to_db
+from gvk.config import MIN_AUTO_VOLUME, clamp, db_to_linear, linear_to_db
 from gvk.loudness import ABSOLUTE_GATE, integrated_lufs
 
 
@@ -15,8 +15,8 @@ class CalibrationResult:
 
 
 def compute_volume_for_lufs(lufs: float, target_lufs: float, min_volume: float = 0.005) -> float:
-    gain = clamp(target_lufs - lufs, -36.0, 0.0)
-    return max(min_volume, db_to_linear(gain))
+    gain = min(target_lufs - lufs, 0.0)
+    return max(MIN_AUTO_VOLUME, min_volume, db_to_linear(gain))
 
 
 def compute_effective_volume(
@@ -78,7 +78,7 @@ class SessionCalibrator:
                 )
             if len(self._loud_run) >= 3 and not self._guard_used:
                 self._guard_used = True
-                guarded = max(volume * db_to_linear(-3), db_to_linear(-36), self.min_volume)
+                guarded = max(volume * db_to_linear(-3), MIN_AUTO_VOLUME, self.min_volume)
                 if guarded < volume:
                     return guarded, None
         return None, None

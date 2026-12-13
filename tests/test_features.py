@@ -205,8 +205,10 @@ def test_tray_start_hotkeys_and_exit(tmp_path, monkeypatch, existing):
     monkeypatch.setattr(config, "discover_steam_game_dirs", lambda: [])
     monkeypatch.setattr(tray, "_resolve_root_and_config", lambda _: (tmp_path, Mock()))
     for name in ("TkThread", "TrayApp", "HotkeyManager", "SettingsWindowController",
-                 "mark_update_ready", "ThreadWorker"):
+                 "mark_update_ready", "ThreadWorker", "SettingsOpenListener",
+                 "migrate_legacy_startup_command"):
         monkeypatch.setattr(tray, name, Mock())
+    monkeypatch.setattr(tray, "signal_existing_settings", Mock(return_value=False))
     monkeypatch.setattr(tray, "threading", SimpleNamespace(
         Lock=threading.Lock, Thread=Mock(), local=threading.local,
     ))
@@ -216,10 +218,7 @@ def test_tray_start_hotkeys_and_exit(tmp_path, monkeypatch, existing):
 
     def run(worker):
         tray.TrayApp.call_args.kwargs["on_start"](app)
-        if existing:
-            gui.open.assert_not_called()
-        else:
-            gui.open.assert_called_once_with(start_tutorial=True)
+        gui.open.assert_called_once_with(calibrate=not existing, start_tutorial=not existing)
         manager.start.assert_called_once_with("Ctrl+Alt+F10", "Ctrl+Alt+F11")
         args = tray.SettingsWindowController.call_args.kwargs
         engine = args["engine"]

@@ -161,10 +161,22 @@ def can_self_update() -> bool:
 _UPDATE_TOKEN_ENV = "GVK_UPDATE_TOKEN"
 
 
+def _pending_update_token() -> str | None:
+    token = os.environ.get(_UPDATE_TOKEN_ENV)
+    if can_self_update() and token is not None and re.fullmatch(r"[0-9a-f]{32}", token):
+        return token
+    return None
+
+
+def is_update_restart() -> bool:
+    """Detect restarts from an older updater that does not pass a CLI flag."""
+    return _pending_update_token() is not None
+
+
 def mark_update_ready() -> None:
     """音声ワーカー起動後、更新ヘルパーへ今回の起動成功を通知する。"""
-    token = os.environ.get(_UPDATE_TOKEN_ENV)
-    if not can_self_update() or token is None or not re.fullmatch(r"[0-9a-f]{32}", token):
+    token = _pending_update_token()
+    if token is None:
         return
     target = Path(sys.executable).resolve()
     ready = target.with_name(f"{target.name}.ready-{token}")
@@ -232,7 +244,7 @@ try {
     $env:GVK_UPDATE_TOKEN = $token
     $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
     try {
-        $started = Start-Process -FilePath $target -WindowStyle Hidden -PassThru
+        $started = Start-Process -FilePath $target -ArgumentList '--background' -WindowStyle Hidden -PassThru
         $startedAt = $started.StartTime
     } finally {
         Remove-Item Env:GVK_UPDATE_TOKEN -ErrorAction SilentlyContinue
@@ -275,14 +287,14 @@ try {
             }
             Restore-Previous
             Write-UpdateLog 'Previous executable restored.'
-            Start-Process -FilePath $target -WindowStyle Hidden
+            Start-Process -FilePath $target -ArgumentList 'tray' -WindowStyle Hidden
         } catch {
             Write-UpdateLog ("Automatic recovery failed. Check for the backup at " + $oldFile + ": " +
                 $_.Exception.Message)
         }
     } elseif ([IO.File]::Exists($target)) {
         # Swap never took place; reopen the unchanged original.
-        try { Start-Process -FilePath $target -WindowStyle Hidden } catch {
+        try { Start-Process -FilePath $target -ArgumentList 'tray' -WindowStyle Hidden } catch {
             Write-UpdateLog ("Could not reopen the original executable: " + $_.Exception.Message)
         }
     }

@@ -19,7 +19,13 @@ from gvk.engine import VolumeKeeperEngine
 from gvk.gui import SettingsWindowController
 from gvk.hotkey import HotkeyManager
 from gvk.overlay import MeasurementOverlay
-from gvk.startup import is_startup_enabled, toggle_startup
+from gvk.startup import (
+    SettingsOpenListener,
+    is_startup_enabled,
+    migrate_legacy_startup_command,
+    signal_existing_settings,
+    toggle_startup,
+)
 from gvk.updater import (
     UpdateInfo,
     can_self_update,
@@ -67,7 +73,7 @@ def _resolve_root_and_config(project_dir: Path | None) -> tuple[Path, AppConfig]
             python=exe_path,
             module=None,
             script=exe_path,
-            args=(),
+            args=("--background",),
             required_modules=(),
             task_name="GameVolumeKeeper",
             icon=_bundled_icon(),
@@ -76,11 +82,15 @@ def _resolve_root_and_config(project_dir: Path | None) -> tuple[Path, AppConfig]
     return root_dir, load_tray_config(root_dir)
 
 
-def run_tray(project_dir: Path | None = None) -> int:
+def run_tray(project_dir: Path | None = None, *, background: bool = False) -> int:
     """トレイ常駐アプリを起動する。"""
     _set_app_user_model_id()
     root_dir, cfg = _resolve_root_and_config(project_dir)
+    if not background and signal_existing_settings(cfg.id):
+        return 0
     config_path = root_dir / "data" / "config.json"
+    settings_listener: SettingsOpenListener | None = None
+    became_primary = False
 
     tk_thread = TkThread()
     app_ref: dict[str, TrayApp] = {}
@@ -253,10 +263,25 @@ def run_tray(project_dir: Path | None = None) -> int:
         on_exit_app=lambda: app.stop(),
     )
 
+    def show_settings() -> None:
+        settings = engine.settings
+        calibrate = not settings.level_setup_completed
+        gui.open(
+            calibrate=calibrate,
+            start_tutorial=calibrate and not settings.tutorial_completed,
+        )
+
     def on_start(_app: TrayApp) -> None:
+        nonlocal settings_listener, became_primary
+        became_primary = True
         on_hotkey_change(engine.settings.chat_mode_hotkey)
-        if not engine.settings.tutorial_completed:
-            gui.open(start_tutorial=True)
+        migrate_legacy_startup_command()
+        try:
+            settings_listener = SettingsOpenListener(cfg.id, show_settings)
+        except OSError:
+            log.warning("Could not listen for settings requests", exc_info=True)
+        if not background:
+            show_settings()
         threading.Thread(
             target=_startup_update_check, daemon=True, name="gvk-updater-startup"
         ).start()
@@ -321,8 +346,21 @@ def run_tray(project_dir: Path | None = None) -> int:
             del update_probe.states
 
     try:
-        return int(app.run(ThreadWorker(run_worker)))
+        result = int(app.run(ThreadWorker(run_worker)))
+        if result == 0 and not became_primary and not background:
+            # A simultaneous launch may win the singleton just before its
+            # on_start callback creates the event.
+            for _ in range(5):
+                if signal_existing_settings(cfg.id):
+                    break
+                time.sleep(0.05)
+        return result
     finally:
+        if settings_listener is not None:
+            try:
+                settings_listener.close()
+            except Exception:
+                log.exception("Could not close the settings request listener")
         hotkey_mgr.stop()
         try:
             gui.close()

@@ -37,6 +37,7 @@ SWP_HIDEWINDOW = 0x0080
 SWP_NOOWNERZORDER = 0x0200
 HWND_TOPMOST = -1
 LWA_ALPHA = 2
+OVERLAY_ALPHA = 204  # 80% opaque.
 MONITOR_DEFAULTTONEAREST = 2
 WM_SETFONT = 0x0030
 DEFAULT_GUI_FONT = 17
@@ -87,6 +88,10 @@ class _Win32:
         self.destroy = _fn(u, "DestroyWindow", w.BOOL, w.HWND)
         self.set_text = _fn(u, "SetWindowTextW", w.BOOL, w.HWND, w.LPCWSTR)
         self.stock = _fn(g, "GetStockObject", w.HANDLE, ctypes.c_int)
+        self.create_font = _fn(
+            g, "CreateFontW", w.HANDLE, *([ctypes.c_int] * 5), *([w.DWORD] * 8), w.LPCWSTR,
+        )
+        self.delete_object = _fn(g, "DeleteObject", w.BOOL, w.HANDLE)
         self.send = _fn(u, "SendMessageW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 
     @contextmanager
@@ -115,24 +120,28 @@ class _Win32:
             return None
         return hwnd
 
-    def bounds(self, hwnd):
+    def bounds(self, hwnd, dpi):
         info = _MonitorInfo()
         info.cbSize = ctypes.sizeof(info)
         monitor = self.monitor(hwnd, MONITOR_DEFAULTTONEAREST)
         if not monitor or not self.monitor_info(monitor, ctypes.byref(info)):
             return None
         rect = info.rcWork
-        return _placement(rect.left, rect.top, rect.right, rect.bottom, self.dpi(hwnd) or 96)
+        return _placement(rect.left, rect.top, rect.right, rect.bottom, dpi)
 
 
 def _placement(left, top, right, bottom, dpi):
     scale = dpi / 96
     margin = max(8, round(16 * scale))
-    width = min(right - left - 2 * margin, round(420 * scale))
-    height = min(bottom - top - 2 * margin, round(44 * scale))
+    work_width, work_height = right - left, bottom - top
+    width = min(work_width - 2 * margin, round(520 * scale))
+    height = min(work_height - 2 * margin, round(56 * scale))
     if width < 1 or height < 1:
         return None
-    return right - width - margin, top + margin, width, height
+    x = left + (work_width - width) // 2
+    y = top + work_height // 4 - height // 2
+    y = min(max(y, top + margin), bottom - margin - height)
+    return x, y, width, height
 
 
 def _overlay_text(item):
@@ -149,6 +158,8 @@ class _NativeOverlay:
         self.api = _Win32() if api is None else api
         self.hwnd = None
         self.frame = None
+        self._font = None
+        self._font_height = None
 
     def refresh(self, item):
         with self.api.dpi_context():
@@ -159,7 +170,8 @@ class _NativeOverlay:
             self.hide()
             return
         foreground = self.api.matching_foreground(item.exe_path)
-        bounds = self.api.bounds(foreground) if foreground else None
+        dpi = (self.api.dpi(foreground) or 96) if foreground else 96
+        bounds = self.api.bounds(foreground, dpi) if foreground else None
         if not bounds:
             self.hide()
             return
@@ -169,12 +181,11 @@ class _NativeOverlay:
                 WS_POPUP | WS_BORDER | SS_CENTER | SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS,
                 0, 0, 0, 0, None, None, self.api.instance(None), None,
             )
-            if not self.hwnd or not self.api.alpha(self.hwnd, 0, 238, LWA_ALPHA):
+            if not self.hwnd or not self.api.alpha(self.hwnd, 0, OVERLAY_ALPHA, LWA_ALPHA):
                 self.close()
                 raise OSError("Could not create the non-activating measurement overlay")
-            font = self.api.stock(DEFAULT_GUI_FONT)
-            if font:
-                self.api.send(self.hwnd, WM_SETFONT, font, 0)
+        font_height = min(max(1, bounds[3] - 4), max(1, round(17 * dpi / 96)))
+        self._set_font(font_height)
         label = _overlay_text(item)
         if self.frame is None or self.frame[0] != label:
             if not self.api.set_text(self.hwnd, label):
@@ -192,6 +203,18 @@ class _NativeOverlay:
                 return
         self.frame = (label, bounds)
 
+    def _set_font(self, font_height):
+        if self._font_height == font_height:
+            return
+        font = self.api.create_font(-font_height, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
+        selected_font = font or self.api.stock(DEFAULT_GUI_FONT)
+        if selected_font:
+            self.api.send(self.hwnd, WM_SETFONT, selected_font, 1)
+            if self._font:
+                self.api.delete_object(self._font)
+            self._font = font
+        self._font_height = font_height
+
     def hide(self):
         if self.hwnd:
             flags = SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
@@ -203,6 +226,10 @@ class _NativeOverlay:
         if self.hwnd:
             self.api.destroy(self.hwnd)
             self.hwnd = None
+        if self._font:
+            self.api.delete_object(self._font)
+        self._font = None
+        self._font_height = None
         self.frame = None
 
 

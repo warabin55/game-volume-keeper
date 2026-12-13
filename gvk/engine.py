@@ -12,6 +12,8 @@ from typing import Callable, Protocol
 
 from gvk.audio import AudioSessionSnapshot, WasapiBackend
 from gvk.config import (
+    MIN_TARGET_LUFS,
+    VOLUME_WRITE_EPSILON,
     AppSettings,
     GameEntry,
     clamp,
@@ -203,12 +205,12 @@ class VolumeKeeperEngine:
         *,
         unchanged_reason: str | None = None,
     ) -> None:
-        if abs(previous.volume - volume) < 0.005:
+        delta = linear_to_db(volume) - linear_to_db(previous.volume)
+        if abs(delta) < 0.1:
             if unchanged_reason:
                 self._volume_reasons[path] = unchanged_reason
             return
         self._volume_undo[path] = previous
-        delta = linear_to_db(volume) - linear_to_db(previous.volume)
         self._volume_reasons[path] = f"{reason}（{delta:+.1f} dB）"
 
     def _save_locked(self) -> None:
@@ -509,12 +511,13 @@ class VolumeKeeperEngine:
         game_dirs: list[str] | None = None,
         ignore_exes: list[str] | None = None,
         unlock_all_games: bool = False,
+        level_setup_completed: bool | None = None,
     ) -> None:
         recalc_count = 0
         locked_skipped = 0
         with self._lock:
             if target_lufs is not None:
-                self._settings.target_lufs = clamp(float(target_lufs), -60.0, -1.0)
+                self._settings.target_lufs = clamp(float(target_lufs), MIN_TARGET_LUFS, -1.0)
                 for cal in self._calibrators.values():
                     cal.target_lufs = self._settings.target_lufs
             if target_lufs is not None or unlock_all_games:
@@ -545,6 +548,8 @@ class VolumeKeeperEngine:
                 self._settings.remeasure_hotkey = remeasure_hotkey.strip()
             if auto_detect_dirs is not None:
                 self._settings.auto_detect_dirs = bool(auto_detect_dirs)
+            if level_setup_completed is not None:
+                self._settings.level_setup_completed = level_setup_completed
             if game_dirs is not None:
                 self._settings.game_dirs = [d.strip() for d in game_dirs if d.strip()]
             if ignore_exes is not None:
@@ -569,6 +574,12 @@ class VolumeKeeperEngine:
                 log.exception("ホットキー更新コールバックで例外が発生しました")
         self._wake.set()
         self._emit_state()
+
+    def skip_level_setup(self) -> None:
+        """Dismiss first-run setup without applying any mixer changes."""
+        with self._lock:
+            self._settings.level_setup_completed = True
+            self._save_locked()
 
     def set_ui_preferences(
         self,
@@ -631,7 +642,7 @@ class VolumeKeeperEngine:
                     break
             new_target = clamp(
                 round(entry.measured_lufs + linear_to_db(base_vol), 1),
-                -60.0,
+                MIN_TARGET_LUFS,
                 -1.0,
             )
         self.update_global_settings(target_lufs=new_target, unlock_all_games=unlock_all)
@@ -967,11 +978,11 @@ class VolumeKeeperEngine:
                             prev_applied = self._applied_volumes.get(s.session_key)
                             if prev_applied is None:
                                 # 新規セッション登場時のみ記憶音量を復元適用
-                                if abs(s.volume - eff) >= 0.005:
+                                if abs(s.volume - eff) >= VOLUME_WRITE_EPSILON:
                                     apply_list.append((s.session_key, eff))
                                 else:
                                     self._applied_volumes[s.session_key] = s.volume
-                            elif abs(prev_applied - eff) >= 0.005:
+                            elif abs(prev_applied - eff) >= VOLUME_WRITE_EPSILON:
                                 # 雑談モード切替や設定変更で目標自体が変わった場合は反映
                                 apply_list.append((s.session_key, eff))
                             elif abs(s.volume - prev_applied) >= 0.008:
