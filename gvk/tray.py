@@ -18,6 +18,7 @@ from trayhost.tk import TkThread
 from gvk.engine import VolumeKeeperEngine
 from gvk.gui import SettingsWindowController
 from gvk.hotkey import HotkeyManager
+from gvk.overlay import MeasurementOverlay
 from gvk.startup import is_startup_enabled, toggle_startup
 from gvk.updater import (
     UpdateInfo,
@@ -97,6 +98,7 @@ def run_tray(project_dir: Path | None = None) -> int:
                 update_probe.states = states + 1
                 if states >= 1:
                     mark_update_ready()
+        overlay.request_refresh()
 
     def on_hotkey_change(new_spec: str) -> None:
         hotkey_mgr.start(new_spec, engine.settings.remeasure_hotkey)
@@ -106,6 +108,8 @@ def run_tray(project_dir: Path | None = None) -> int:
         on_state_change=on_state,
         on_hotkey_change=on_hotkey_change,
     )
+
+    overlay = MeasurementOverlay(tk_thread, engine.get_measurements)
 
     def on_hotkey_pressed() -> None:
         enabled = engine.toggle_chat_mode()
@@ -324,5 +328,9 @@ def run_tray(project_dir: Path | None = None) -> int:
             gui.close()
         except Exception:
             log.exception("設定画面の終了処理に失敗しました")
+        try:
+            overlay.close()
+        except Exception:
+            log.exception("Could not close the measurement overlay")
         tk_thread.stop()
         tk_thread.join(timeout=3.0)

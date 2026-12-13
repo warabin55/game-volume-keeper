@@ -8,7 +8,7 @@ import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 from trayhost.tk import TkThread
 
@@ -18,6 +18,9 @@ from gvk.engine import EngineSnapshot, VolumeKeeperEngine
 from gvk.tooltip import Tooltip
 from gvk.tutorial import Tutorial, work_area
 from gvk.updater import UpdateInfo
+
+if TYPE_CHECKING:
+    from gvk.engine import GameFeedback
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +45,11 @@ _STATUS_LABEL = {
     "ignored": "除外",
     "unmanaged": "未対象",
 }
+
+
+def _measurement_status(feedback: GameFeedback) -> str:
+    label = "再計測中" if feedback.remeasuring else "計測中"
+    return f"{label} {feedback.samples}/{feedback.total_samples}"
 
 
 class SettingsWindowController:
@@ -73,6 +81,7 @@ class SettingsWindowController:
         self._refreshing_ui: bool = False
         self._tooltips: list[Tooltip] = []
         self._menus: list[tk.Menu] = []
+        self._undoable_exes: set[str] = set()
 
     def open(self, start_tutorial: bool = False) -> None:
         def show(root: tk.Tk) -> None:
@@ -391,7 +400,9 @@ class SettingsWindowController:
         return "break"
 
     @staticmethod
-    def _table(tab: ttk.Frame, columns: tuple[Column, ...]) -> ttk.Treeview:
+    def _table(
+        tab: ttk.Frame, columns: tuple[Column, ...], *, horizontal: bool = False,
+    ) -> ttk.Treeview:
         area = ttk.Frame(tab)
         area.pack(fill=tk.BOTH, expand=True)
         cols = tuple(col[0] for col in columns)
@@ -399,11 +410,16 @@ class SettingsWindowController:
         tree = ttk.Treeview(area, columns=cols, show="headings", selectmode="extended", height=4)
         for col, label, width, anchor in columns:
             tree.heading(col, text=label)
-            tree.column(col, width=width, anchor=anchor)
+            tree.column(col, width=width, anchor=anchor,
+                        minwidth=width if horizontal else 20)
         tree.tag_configure("odd", background="#1D2028")
         scroll = ttk.Scrollbar(area, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        if horizontal:
+            hscroll = ttk.Scrollbar(area, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(xscrollcommand=hscroll.set)
+            hscroll.pack(side=tk.BOTTOM, fill=tk.X)
         tree.pack(fill=tk.BOTH, expand=True)
         tree.bind("<Control-a>", lambda _e: SettingsWindowController._select_all(tree))
         tree.bind("<Escape>", lambda _e: tree.selection_set(()))
@@ -413,10 +429,11 @@ class SettingsWindowController:
         tab = ttk.Frame(nb, padding=12)
         nb.add(tab, text="起動中の音声アプリ")
         tree = self._live_tree = self._table(tab, (
-            ("name", "アプリ名", 164, tk.W), ("status", "状態", 180, tk.CENTER),
-            ("cur_vol", "現在音量", 78, tk.E), ("saved_vol", "記憶音量", 78, tk.E),
-            ("raw_db", "計測 LUFS", 92, tk.E), ("device", "出力デバイス", 180, tk.W),
-        ))
+            ("name", "アプリ名", 150, tk.W), ("status", "状態", 145, tk.CENTER),
+            ("cur_vol", "現在音量", 70, tk.E), ("saved_vol", "記憶音量", 70, tk.E),
+            ("raw_db", "計測 LUFS", 82, tk.E), ("reason", "調整理由", 185, tk.W),
+            ("device", "出力デバイス", 152, tk.W),
+        ), horizontal=True)
         self._live_map: dict[str, tuple[str, str]] = {}
         tree.bind("<<TreeviewSelect>>", self._on_live_select)
         self._tip(tree, "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。"
@@ -456,19 +473,21 @@ class SettingsWindowController:
                                   "切り替えます。複数選択時は先頭の状態の反対にそろえます。")
         self._tip(target_btn, "選択したアプリ（先頭の 1 件）の計測音量を新しい目標音量にします。")
         self._tip(hide_chk, "状態が「除外」のアプリを一覧に表示しません。")
-        self._live_vol_var, self._live_vol_lbl = self._volume_bar(
+        self._live_vol_var, self._live_vol_lbl, self._live_undo_btn = self._volume_bar(
             tab, 100, "固定", self._on_live_set_volume,
-            "スライダーの音量で、選択したアプリを手動固定します。")
+            "スライダーの音量で、選択したアプリを手動固定します。",
+            self._on_live_undo_volume)
 
     def _build_games_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=12)
         nb.add(tab, text="記憶済みゲーム一覧")
         tree = self._games_tree = self._table(tab, (
-            ("name", "ゲーム名", 178, tk.W), ("enabled", "有効", 52, tk.CENTER),
-            ("vol", "記憶音量", 78, tk.E), ("raw_db", "計測 LUFS", 90, tk.E),
-            ("mode", "方式", 78, tk.CENTER), ("bg_mute", "非アクティブ消音", 118, tk.CENTER),
-            ("last_seen", "最終検出", 150, tk.CENTER),
-        ))
+            ("name", "ゲーム名", 145, tk.W), ("enabled", "有効", 45, tk.CENTER),
+            ("vol", "記憶音量", 70, tk.E), ("raw_db", "計測 LUFS", 82, tk.E),
+            ("mode", "状態", 105, tk.CENTER), ("reason", "調整理由", 185, tk.W),
+            ("bg_mute", "非アクティブ消音", 111, tk.CENTER),
+            ("last_seen", "最終検出", 128, tk.CENTER),
+        ), horizontal=True)
         self._games_map: dict[str, str] = {}
         tree.bind("<<TreeviewSelect>>", self._on_game_select)
         tree.bind("<Delete>", lambda _e: self._on_game_remove())
@@ -503,13 +522,15 @@ class SettingsWindowController:
         ])
         self._tip(remove_btn, "選択したゲームの記憶を削除します（Delete キーでも可）。"
                               "除外はされず、対象フォルダ内なら再検出されます。")
-        self._game_vol_var, self._game_vol_lbl = self._volume_bar(
+        self._game_vol_var, self._game_vol_lbl, self._game_undo_btn = self._volume_bar(
             tab, 5, "保存", self._on_game_set_volume,
-            "スライダーの音量を、選択したゲームの記憶音量として手動固定します。")
+            "スライダーの音量を、選択したゲームの記憶音量として手動固定します。",
+            self._on_game_undo_volume)
 
     def _volume_bar(
-        self, tab: ttk.Frame, value: int, action: str, command: Callable[[], None], tip: str
-    ) -> tuple[tk.DoubleVar, ttk.Label]:
+        self, tab: ttk.Frame, value: int, action: str, command: Callable[[], None],
+        tip: str, undo_command: Callable[[], None],
+    ) -> tuple[tk.DoubleVar, ttk.Label, ttk.Button]:
         bar = ttk.Frame(tab, padding=(0, 8, 0, 0))
         bar.pack(fill=tk.X)
         ttk.Label(bar, text="手動音量").pack(side=tk.LEFT)
@@ -522,7 +543,11 @@ class SettingsWindowController:
         button = ttk.Button(bar, text=action, command=command)
         button.pack(side=tk.LEFT)
         self._tip(button, tip)
-        return var, label
+        undo_btn = ttk.Button(bar, text="音量を戻す", command=undo_command, state=tk.DISABLED)
+        undo_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self._tip(undo_btn, "今回の起動後に行われた最後の自動調整前の音量に戻して固定します。"
+                            "自動調整に戻したい場合は「再計測」を選んでください。")
+        return var, label, undo_btn
 
     def _build_rules_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=8)
@@ -612,6 +637,8 @@ class SettingsWindowController:
                     state.configure(text="登録失敗", foreground=theme.DANGER)
 
         # 起動中セッション一覧の更新（スライダー巻き戻し防止のためインプレース更新＆ガード）
+        feedbacks = snap.game_feedback
+        self._undoable_exes = {path for path, feedback in feedbacks.items() if feedback.can_undo}
         self._refreshing_ui = True
         try:
             self._live_map.clear()
@@ -620,9 +647,12 @@ class SettingsWindowController:
             if snap.hide_ignored_sessions:
                 sessions = [s for s in sessions if s.status != "ignored"]
             for i, s in enumerate(sessions):
+                feedback = feedbacks.get(normalize_path(s.exe_path))
                 st_text = _STATUS_LABEL.get(s.status, s.status)
-                if s.status == "measuring":
-                    st_text = f"計測中 {int(s.measure_progress * 100)}%"
+                if s.status == "measuring" and feedback and feedback.measuring:
+                    st_text = _measurement_status(feedback)
+                elif s.status == "locked" and s.measured_lufs is None and s.saved_volume is None:
+                    st_text = "計測待ち"
                 if s.auto_muted:
                     st_text += " [消音]"
                 elif s.mute_when_inactive:
@@ -638,6 +668,7 @@ class SettingsWindowController:
                     _format_pct(s.current_volume),
                     _format_pct(s.saved_volume) if s.saved_volume is not None else "-",
                     f"{s.measured_lufs:.1f} LUFS" if s.measured_lufs is not None else "-",
+                    feedback.reason if feedback else "-",
                     s.device_name,
                 )
                 tags = ("odd",) if i % 2 else ()
@@ -659,12 +690,19 @@ class SettingsWindowController:
                 iid = g.exe_path
                 desired_game_ids.append(iid)
                 self._games_map[iid] = g.exe_path
+                feedback = feedbacks.get(normalize_path(g.exe_path))
+                status = "手動固定" if g.locked else "自動計測"
+                if not g.enabled:
+                    status = "無効"
+                elif feedback and feedback.measuring:
+                    status = _measurement_status(feedback)
                 vals = (
                     g.display_name,
                     "ON" if g.enabled else "OFF",
                     _format_pct(g.volume),
                     f"{g.measured_lufs:.1f} LUFS" if g.measured_lufs is not None else "-",
-                    "手動固定" if g.locked else "自動計測",
+                    status,
+                    feedback.reason if feedback else "-",
                     "ON" if g.mute_when_inactive else "OFF",
                     g.last_seen or "-",
                 )
@@ -681,6 +719,7 @@ class SettingsWindowController:
                     self._games_tree.move(iid, "", idx)
         finally:
             self._refreshing_ui = False
+        self._sync_undo_buttons()
 
         # フォルダ・除外リスト（要素が変わったときのみ再描画）
         cur_dirs = list(self._dir_list.get(0, tk.END))
@@ -747,9 +786,29 @@ class SettingsWindowController:
         items = self._selected_lives()
         return items[0] if items else None
 
+    def _sync_undo_buttons(self) -> None:
+        live_paths = [path for path, _name in self._selected_lives()]
+        for button, paths in ((self._live_undo_btn, live_paths),
+                              (self._game_undo_btn, self._selected_game_paths())):
+            enabled = any(normalize_path(path) in self._undoable_exes for path in paths)
+            button.state(("!disabled",) if enabled else ("disabled",))
+
+    def _restore_pre_adjustment_volume(self, paths: list[str]) -> None:
+        for path in paths:
+            if normalize_path(path) in self._undoable_exes:
+                self._engine.undo_game_volume(path)
+        self._apply_snapshot(self._engine.get_snapshot())
+
+    def _on_live_undo_volume(self) -> None:
+        self._restore_pre_adjustment_volume([path for path, _name in self._selected_lives()])
+
+    def _on_game_undo_volume(self) -> None:
+        self._restore_pre_adjustment_volume(self._selected_game_paths())
+
     def _on_live_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
+        self._sync_undo_buttons()
         sel = self._live_tree.selection()
         self._live_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
@@ -766,6 +825,7 @@ class SettingsWindowController:
     def _on_live_remeasure(self) -> None:
         for exe_path, _name in self._selected_lives():
             self._engine.remeasure_game(exe_path)
+        self._apply_snapshot(self._engine.get_snapshot())
 
     def _on_live_add_game(self) -> None:
         for exe_path, name in self._selected_lives():
@@ -807,6 +867,7 @@ class SettingsWindowController:
     def _on_game_select(self, _event: object) -> None:
         if self._refreshing_ui:
             return
+        self._sync_undo_buttons()
         sel = self._games_tree.selection()
         self._game_count_var.set(f"{len(sel)} 件選択中" if len(sel) > 1 else "")
         if not sel:
@@ -833,6 +894,7 @@ class SettingsWindowController:
     def _on_game_remeasure(self) -> None:
         for path in self._selected_game_paths():
             self._engine.remeasure_game(path)
+        self._apply_snapshot(self._engine.get_snapshot())
 
     def _on_game_unlock(self) -> None:
         for path in self._selected_game_paths():

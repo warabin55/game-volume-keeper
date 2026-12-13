@@ -36,6 +36,8 @@ A lightweight Windows system-tray application that automatically normalizes per-
 - **Auto-Mute When Inactive**: Optionally mute specific games whenever they lose focus or are minimized, and unmute within ~0.2 seconds upon returning to the game (automatically unmuted on bypass or exit).
 - **Settings GUI**: Double-click the tray icon or open from the tray menu to configure target LUFS, ducking level, global hotkeys, active app inclusion/exclusion, re-measurement, inactive auto-mute, and per-game volume overrides in a modern dark UI.
 - **Re-measure Hotkey**: Press `Ctrl+Alt+F11` (default) to instantly re-measure the running game's volume (configurable or disable-able in settings).
+- **Measurement feedback and undo**: The game list shows measurement progress and why a volume changed. You can restore the volume before the last automatic adjustment in the current run or re-measure during gameplay.
+- **Measurement overlay**: Shows progress while the foreground game is being measured or re-measured without taking focus or intercepting clicks. It may not appear in exclusive fullscreen.
 - **Steam Folder Auto-Detection**: Automatically detects Steam libraries; game folders and excluded executable names can be edited from the Folders / Exclusions tab.
 - **First-Run Tutorial**: Guides you through the app on first launch (re-open any time via the Tutorial button in settings).
 

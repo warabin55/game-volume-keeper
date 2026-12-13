@@ -303,3 +303,86 @@ def test_hide_ignored_and_tooltip_preferences(window):
     assert controller._tooltips_enabled() is False
     controller._tips_var.set(True)
     assert controller._tooltips_enabled() is True
+
+
+def _game_feedback_snapshot(controller, *, remeasuring=False, can_undo=True):
+    from dataclasses import replace
+
+    from gvk.engine import GameFeedback, LiveSessionView
+
+    engine = controller._engine
+    _add_games(engine, ["a", "b"])
+    snap = engine.get_snapshot()
+    a = next(game for game in snap.games if game.display_name == "a")
+    b = next(game for game in snap.games if game.display_name == "b")
+    status = "measuring" if remeasuring else "locked"
+    common = dict(pid=123, exe_path=a.exe_path, exe_name="a.exe",
+                  display_name="a", current_volume=0.5, saved_volume=0.5,
+                  measured_lufs=-30.0, active=True, muted=False, auto_muted=False,
+                  mute_when_inactive=False, status=status, measure_progress=0.7)
+    sessions = [LiveSessionView(session_key=f"a-{suffix}", device_name=suffix, **common)
+                for suffix in ("headphones", "speaker")]
+    feedback = GameFeedback(
+        exe_path=a.exe_path, display_name="a",
+        reason="音量を −4.0 dB 調整" if not remeasuring else "有音を収集中",
+        measuring=remeasuring, remeasuring=remeasuring, samples=42, total_samples=60,
+        target_lufs=-34.5, can_undo=can_undo, foreground=True,
+    )
+    return a.exe_path, b.exe_path, replace(snap, sessions=sessions,
+                                          game_feedback={a.exe_path: feedback})
+
+
+def test_game_feedback_remeasurement_progress_and_reason_in_both_tables(window):
+    _, controller, _ = window
+    path, _, snapshot = _game_feedback_snapshot(controller, remeasuring=True)
+    controller._apply_snapshot(snapshot)
+    assert controller._live_tree.set("a-headphones", "status") == "再計測中 42/60"
+    assert controller._games_tree.set(path, "mode") == "再計測中 42/60"
+    assert controller._live_tree.set("a-headphones", "reason") == "有音を収集中"
+    assert controller._games_tree.set(path, "reason") == "有音を収集中"
+
+
+@pytest.mark.parametrize("source", ["games", "live"])
+def test_undo_volume_button_only_restores_selected_eligible_game(window, monkeypatch, source):
+    from dataclasses import replace
+
+    root, controller, _ = window
+    path, unrelated_path, snapshot = _game_feedback_snapshot(controller)
+    controller._apply_snapshot(snapshot)
+    assert controller._games_tree.set(path, "reason") == "音量を −4.0 dB 調整"
+    assert controller._game_undo_btn.instate(("disabled",))
+    assert controller._live_undo_btn.instate(("disabled",))
+    if source == "live":
+        controller._notebook.select(0)
+        controller._live_tree.selection_set("a-headphones", "a-speaker")
+        undo_button = controller._live_undo_btn
+    else:
+        controller._notebook.select(1)
+        controller._games_tree.selection_set(unrelated_path)
+        root.update()
+        assert controller._game_undo_btn.instate(("disabled",))
+        controller._games_tree.selection_set(path, unrelated_path)
+        undo_button = controller._game_undo_btn
+    root.update()
+    assert not undo_button.instate(("disabled",))
+
+    restored_feedback = replace(snapshot.game_feedback[path], can_undo=False)
+    restored_snapshot = replace(snapshot, game_feedback={path: restored_feedback})
+    monkeypatch.setattr(controller._engine, "get_snapshot", lambda: restored_snapshot)
+    undo = Mock(return_value=True)
+    monkeypatch.setattr(controller._engine, "undo_game_volume", undo)
+    undo_button.invoke()
+    undo.assert_called_once_with(path)
+    assert undo_button.instate(("disabled",))
+
+
+def test_game_waiting_for_first_audio_is_not_labeled_locked(window):
+    from dataclasses import replace
+
+    _, controller, _ = window
+    _, _, snapshot = _game_feedback_snapshot(controller)
+    waiting = replace(
+        snapshot.sessions[0], active=False, saved_volume=None, measured_lufs=None,
+    )
+    controller._apply_snapshot(replace(snapshot, sessions=[waiting], games=[], game_feedback={}))
+    assert controller._live_tree.set(waiting.session_key, "status") == "計測待ち (無音)"
