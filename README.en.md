@@ -107,7 +107,7 @@ Pushing a `v*` tag automatically triggers `.github/workflows/release.yml` to tes
 
 ## Code signing policy
 
-Official GameVolumeKeeper release binaries are code-signed under the free OSS code signing program.
+Official GameVolumeKeeper release binaries will be code-signed under the free OSS code signing program (application in progress; see the status note below).
 
 **Free code signing provided by SignPath.io, certificate by SignPath Foundation**
 
