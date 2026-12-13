@@ -105,6 +105,18 @@ Pushing a `v*` tag automatically triggers `.github/workflows/release.yml` to tes
 .venv\Scripts\python.exe -m pytest -q
 ```
 
+## Code signing policy
+
+Official GameVolumeKeeper release binaries are code-signed under the free OSS code signing program.
+
+**Free code signing provided by SignPath.io, certificate by SignPath Foundation**
+
+- **What is signed**: only `GameVolumeKeeper.exe`, built by the GitHub Actions release workflow ([`.github/workflows/release.yml`](https://github.com/warabin55/game-volume-keeper/blob/main/.github/workflows/release.yml)) of the official repository [warabin55/game-volume-keeper](https://github.com/warabin55/game-volume-keeper). No other builds, forks, or externally produced binaries are signed.
+- **Team**: Authors (committers), Reviewers and Approvers are all [@warabin55](https://github.com/warabin55).
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it, except for checking GitHub Releases (github.com / api.github.com) for application updates at startup or when manually triggered by the user. Settings and logs are stored locally only; no telemetry, analytics, or personal data is collected or transmitted. See [CODE_SIGNING.md](CODE_SIGNING.md#privacy-policy) for details.
+
+> **Status: application in progress.** Released `.exe` files are unsigned until the SignPath Foundation application is approved (they are built in a clean GitHub Actions environment with build provenance attestation). Once approved, release binaries will carry the signature.
+
 ## License
 
 [MIT License](LICENSE)

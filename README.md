@@ -110,6 +110,18 @@ Windows タスクスケジューラへの常駐登録・運用（`trayhost` CLI�
 .venv\Scripts\python.exe -m pytest -q
 ```
 
+## Code signing policy
+
+GameVolumeKeeper の公式リリースバイナリは、無料の OSS コードサイニング提供を受けて署名されます。
+
+**Free code signing provided by SignPath.io, certificate by SignPath Foundation**
+
+- **署名対象**: 公式リポジトリ [warabin55/game-volume-keeper](https://github.com/warabin55/game-volume-keeper) の GitHub Actions リリースワークフロー（[`.github/workflows/release.yml`](https://github.com/warabin55/game-volume-keeper/blob/main/.github/workflows/release.yml)）でビルドされた `GameVolumeKeeper.exe` のみ。他のビルド・フォーク・外部で作成されたバイナリは署名対象外です。
+- **チーム**: Authors（コミッター）/ Reviewers / Approvers はいずれも [@warabin55](https://github.com/warabin55)。
+- **プライバシーポリシー**: 本プログラムは、ユーザーまたはインストール・操作する人が明示的に要求した場合を除き、他のネットワーク上のシステムへ情報を送信しません（起動時または手動操作時に GitHub Releases（github.com / api.github.com）へアプリのアップデートを確認する場合を除く）。設定とログはローカルにのみ保存され、テレメトリ・解析・個人情報の収集や送信は行いません。詳細は [CODE_SIGNING.md](CODE_SIGNING.md#privacy-policy) を参照してください。
+
+> **現在は SignPath Foundation へ申請中です。** 承認されるまでのリリース版 `.exe` は未署名です（GitHub Actions のクリーン環境でビルドし、ビルド来歴署名付き）。承認され次第、リリース版に署名が付与されます。
+
 ## ライセンス
 
 [MIT License](LICENSE)
