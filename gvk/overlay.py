@@ -243,10 +243,16 @@ class _Win32:
             try:
                 self._set_bg_mode(dc, TRANSPARENT_BACKGROUND)
                 self._set_fg(dc, _colorref(theme.TEXT))
-                self._draw_text(
-                    dc, text, -1, ctypes.byref(rect),
-                    DT_CENTER_VCENTER_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                )
+                flags = DT_CENTER_VCENTER_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+                # Ellipsize each row separately, so a long game name cannot hide the heading.
+                heading, separator, details = text.partition("\n")
+                if separator:
+                    middle = (rect.top + rect.bottom) // 2
+                    upper = w.RECT(rect.left, rect.top, rect.right, middle)
+                    self._draw_text(dc, heading, -1, ctypes.byref(upper), flags)
+                    rect.top = middle
+                    text = details
+                self._draw_text(dc, text, -1, ctypes.byref(rect), flags)
             finally:
                 if previous_font:
                     self._select(dc, previous_font)
@@ -344,7 +350,10 @@ def _overlay_text(item):
     phase = "再計測中" if item.remeasuring else "計測中"
     target = f"{item.target_lufs:g} LUFS"
     # Keep counters visible even if a very long game name is ellipsized.
-    return f"{phase}  {item.samples}/{item.total_samples}  /  目標 {target}    {item.display_name}"
+    return (
+        f"GameVolumeKeeper  |  ゲーム音量を{phase}\n"
+        f"{item.samples}/{item.total_samples}  /  目標 {target}    {item.display_name}"
+    )
 
 
 class _NativeOverlay:

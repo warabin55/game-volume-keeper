@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
@@ -148,6 +149,7 @@ class VolumeKeeperEngine:
         self._foreground_info = (0, "", False)
         self._monitors: dict[str, SessionCalibrator] = {}
         self._last_sessions: list[AudioSessionSnapshot] = []
+        self._missing_auto_mutes: set[tuple[str, str, str]] = set()
         self._applied_volumes: dict[str, float] = {}  # session_key -> 最後にアプリが適用した音量
         self._pending_volumes: dict[str, float] = {}  # session_key -> target vol (ワーカースレッドで適用)
         self._auto_muted_keys: set[str] = set()  # このアプリが非アクティブ消音でミュート中の session_key
@@ -873,8 +875,6 @@ class VolumeKeeperEngine:
         with self._lock:
             bypass = self._bypass
             sessions = self._last_sessions
-            if self._auto_muted_keys:
-                self._auto_muted_keys.intersection_update(s.session_key for s in sessions)
 
             watch_sessions: list[AudioSessionSnapshot] = []
             if not bypass:
@@ -909,7 +909,8 @@ class VolumeKeeperEngine:
                 already_auto_muted = s.session_key in self._auto_muted_keys
 
             if not is_foreground:
-                if not already_auto_muted:
+                # Do not create a mute we cannot safely restore after a rescan.
+                if not already_auto_muted and s.instance_id and s.mute_identity:
                     if self._backend.set_mute(s.session_key, True):
                         with self._lock:
                             self._auto_muted_keys.add(s.session_key)
@@ -928,17 +929,55 @@ class VolumeKeeperEngine:
         with self._lock:
             keys = list(self._auto_muted_keys)
             self._auto_muted_keys.clear()
+            self._missing_auto_mutes.clear()
         for skey in keys:
             try:
                 self._backend.set_mute(skey, False)
             except Exception:
                 pass
 
+    def _reconcile_auto_mutes_locked(self, sessions: list[AudioSessionSnapshot]) -> None:
+        """Windows can retain mute after exit. Remember only in this engine run.
+
+        An intervening manual change while the session is absent is unobservable.
+        Never infer ownership from the executable or PID alone.
+        """
+        if not self._auto_muted_keys and not self._missing_auto_mutes:
+            return
+        previous = Counter(s.mute_identity for s in self._last_sessions)
+        current = Counter(s.mute_identity for s in sessions)
+        by_key = {s.session_key: s for s in sessions}
+        owned: set[str] = set()
+        for old in self._last_sessions:
+            if old.session_key not in self._auto_muted_keys:
+                continue
+            identity = old.mute_identity
+            new = by_key.get(old.session_key)
+            # Concurrent instances may share a stable ID. Never transfer ownership
+            # between them, even if all but one sibling subsequently disappear.
+            if (new and new.instance_id and new.instance_id == old.instance_id
+                    and identity and new.mute_identity == identity):
+                if new.muted:
+                    owned.add(new.session_key)
+            elif identity and previous[identity] == 1:
+                self._missing_auto_mutes.add(identity)
+
+        for s in sessions:
+            identity = s.mute_identity
+            if identity and identity in self._missing_auto_mutes:
+                # Consume the claim even on ambiguity or an already unmuted
+                # session, so it cannot clear a later manual mute.
+                self._missing_auto_mutes.remove(identity)
+                if current[identity] == 1 and s.instance_id and s.muted:
+                    owned.add(s.session_key)
+        self._auto_muted_keys = owned
+
     def _process_scanned_sessions(self, sessions: list[AudioSessionSnapshot]) -> None:
         settings_dirty = False
         apply_list: list[tuple[str, float]] = []
 
         with self._lock:
+            self._reconcile_auto_mutes_locked(sessions)
             self._last_sessions = sessions
             active_exes = {s.exe_path for s in sessions if s.active}
             present_exes = {s.exe_path for s in sessions}

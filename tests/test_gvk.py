@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -282,6 +283,7 @@ def test_engine_mute_when_inactive(tmp_path: Path) -> None:
     backend = FakeAudioBackend()
     sess = AudioSessionSnapshot(
         session_key="dev1|200",
+        session_id="azur", instance_id="azur-200",
         pid=200,
         exe_path=exe,
         exe_name="azurpromiliajp.exe",
@@ -478,13 +480,107 @@ def _make_audio_control_case(monkeypatch, *, application_already_muted=False):
     ))
     session = AudioSessionSnapshot(
         session_key="game", device_id="device", device_name="Device",
+        session_id="stable", instance_id="first",
         pid=56, exe_path=exe, exe_name="game.exe", display_name="Test",
         volume=0.65, muted=application_already_muted, active=True,
     )
     backend = FakeAudioBackend()
     backend.sessions = [session]
     monkeypatch.setattr("gvk.engine.load_settings", lambda _: settings)
+    monkeypatch.setattr("gvk.engine.save_settings", lambda *_: None)
     return VolumeKeeperEngine(Path("unused.json"), backend), backend, session
+
+
+@pytest.mark.parametrize("scenario", ["gap", "foreground", "background", "bypass", "disabled"])
+def test_auto_mute_restores_after_session_disappears(monkeypatch, scenario):
+    engine, backend, old = _make_audio_control_case(monkeypatch)
+    engine.step(now=10)
+    assert old.muted
+    backend.sessions = []
+    engine.step(now=13)
+    new = replace(old) if scenario == "gap" else replace(
+        old, session_key="new", pid=57, instance_id="second",
+    )
+    backend.sessions = [new]
+    if scenario == "bypass":
+        engine.set_bypass(True)
+    elif scenario == "disabled":
+        engine.set_game_mute_when_inactive(old.exe_path, False)
+    elif scenario != "background":
+        backend.foreground = (new.pid, new.exe_path, False)
+    engine.step(now=16)
+    if scenario == "background":
+        assert new.muted
+        backend.foreground = (new.pid, new.exe_path, False)
+        engine.step(now=16.2)
+    assert not new.muted
+    assert backend.mute_calls == [(old.session_key, True), (new.session_key, False)]
+
+
+@pytest.mark.parametrize("changes", [
+    {"session_id": "another"}, {"session_id": ""}, {"device_id": "other"},
+    {"exe_path": r"c:\other\game.exe"},
+])
+def test_auto_mute_does_not_follow_reused_key(monkeypatch, changes):
+    engine, backend, old = _make_audio_control_case(monkeypatch)
+    engine.step(now=10)
+    new = replace(old, instance_id="second", **changes)
+    backend.sessions = [new]
+    backend.foreground = (new.pid, new.exe_path, False)
+    engine.step(now=13)
+    engine.unmute_all_auto_muted()
+    assert new.muted
+    assert backend.mute_calls == [(old.session_key, True)]
+
+
+def test_auto_mute_never_claims_manual_sibling(monkeypatch):
+    engine, backend, old = _make_audio_control_case(monkeypatch)
+    sibling = replace(old, pid=57, session_key="sibling", instance_id="second", muted=True)
+    backend.sessions = [old, sibling]
+    engine.step(now=10)
+    assert old.muted
+    backend.sessions = [sibling]
+    backend.foreground = (sibling.pid, sibling.exe_path, False)
+    engine.step(now=13)
+    engine.unmute_all_auto_muted()
+    assert sibling.muted
+
+
+def test_auto_mute_drops_ambiguous_claim(monkeypatch):
+    engine, backend, old = _make_audio_control_case(monkeypatch)
+    engine.step(now=10)
+    backend.sessions = []
+    engine.step(now=13)
+    first = replace(old, pid=57, session_key="first", instance_id="new")
+    second = replace(old, pid=58, session_key="second", instance_id="another")
+    backend.sessions = [first, second]
+    backend.foreground = (first.pid, first.exe_path, False)
+    engine.step(now=16)
+    assert first.muted and second.muted
+    backend.sessions = [first]
+    engine.step(now=19)
+    assert first.muted
+
+
+def test_unmuted_relaunch_consumes_claim_before_later_manual_mute(monkeypatch):
+    engine, backend, old = _make_audio_control_case(monkeypatch)
+    engine.step(now=10)
+    new = replace(old, pid=57, session_key="new", instance_id="new", muted=False)
+    backend.sessions = [new]
+    backend.foreground = (new.pid, new.exe_path, False)
+    engine.step(now=13)
+    new.muted = True
+    engine.step(now=16)
+    engine.unmute_all_auto_muted()
+    assert new.muted
+    assert backend.mute_calls == [(old.session_key, True)]
+
+
+def test_auto_mute_skips_missing_identity(monkeypatch):
+    engine, backend, session = _make_audio_control_case(monkeypatch)
+    session.session_id = ""
+    engine.step(now=10)
+    assert not backend.mute_calls
 
 
 def test_auto_mute_preserves_preexisting_manual_mute(monkeypatch):

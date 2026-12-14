@@ -29,6 +29,16 @@ def fake_native():
     return api, overlay._NativeOverlay(api=api)
 
 
+@pytest.mark.parametrize("remeasuring,phase", [(False, "計測中"), (True, "再計測中")])
+def test_overlay_identifies_game_volume_measurement_before_long_game_name(remeasuring, phase):
+    api, window = fake_native()
+    name = "Very Long Game Name & More " * 20
+    window.refresh(row(remeasuring=remeasuring, display_name=name))
+    heading, details = api.set_text.call_args.args[1].split("\n")
+    assert heading == f"GameVolumeKeeper  |  ゲーム音量を{phase}"
+    assert details == f"18/60  /  目標 -34.5 LUFS    {name}"
+
+
 def test_window_styles_and_no_activation_reveal():
     api, window = fake_native()
     window.refresh(row())
@@ -115,7 +125,7 @@ def test_rounding_failure_hides_instead_of_showing_the_panel():
 def test_panel_paint_reuses_brush_and_label_and_releases_brush_on_close():
     api = Mock()
     api._fonts = {123: 125}
-    api._labels = {123: "Test"}
+    api._labels = {123: "Heading\nTest"}
     api._panel_brush = None
     api._begin_paint.return_value = 124
 
@@ -131,7 +141,12 @@ def test_panel_paint_reuses_brush_and_label_and_releases_brush_on_close():
         overlay._Win32._paint(api, 123)
     api._brush.assert_called_once_with(overlay._colorref(overlay.theme.CARD))
     api._set_fg.assert_called_with(124, overlay._colorref(overlay.theme.TEXT))
-    assert api._draw_text.call_count == 20
+    assert api._draw_text.call_count == 40
+    first, second = api._draw_text.call_args_list[:2]
+    assert first.args[1] == "Heading"
+    upper, lower = (ctypes.cast(call.args[3], ctypes.POINTER(overlay.w.RECT)).contents
+                    for call in (first, second))
+    assert (upper.top, upper.bottom, lower.top, lower.bottom) == (0, 28, 28, 56)
     assert api._draw_text.call_args.args[1] == "Test"
     api.delete_object.assert_not_called()
     api._select.assert_called_with(124, 127)
@@ -255,7 +270,7 @@ def test_native_popup_rounding_and_display_do_not_activate_it():
         is_visible = overlay._fn(user32, "IsWindowVisible", w.BOOL, w.HWND)
         assert get_style(hwnd, -20) & overlay.OVERLAY_STYLES == overlay.OVERLAY_STYLES
         assert api.alpha(hwnd, 0, overlay.OVERLAY_ALPHA, overlay.LWA_ALPHA)
-        api.set_text(hwnd, "GameVolumeKeeper")
+        api.set_text(hwnd, overlay._overlay_text(row(remeasuring=True)))
         assert api.round_panel(hwnd, 520, 56, 24)
         gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         make_region = overlay._fn(gdi32, "CreateRectRgn", w.HANDLE, *([ctypes.c_int] * 4))

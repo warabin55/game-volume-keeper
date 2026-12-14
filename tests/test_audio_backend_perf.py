@@ -78,6 +78,35 @@ def test_scan_checks_each_pid_once_and_keeps_last_active_session(monkeypatch):
     assert own_preview.volume_queries == unavailable_a.volume_queries == unavailable_b.volume_queries == 0
 
 
+def test_scan_reads_stable_and_instance_ids_without_requiring_them(monkeypatch):
+    backend = audio.WasapiBackend()
+    session = _Session(987, active=True, volume=0.4)
+    session.GetSessionIdentifier = Mock(side_effect=["stable", OSError("gone")])
+    session.GetSessionInstanceIdentifier = Mock(return_value="instance")
+    backend._devices = [_device("a", session)]
+    monkeypatch.setattr(backend, "_refresh_devices_if_needed", lambda: None)
+    monkeypatch.setattr(backend, "_resolve_pid", lambda _: (r"C:\Games\Game.exe", "Game.exe"))
+    snap, = backend.scan_sessions()
+    assert snap.mute_identity == ("a", audio.normalize_path(r"C:\Games\Game.exe"), "stable")
+    assert snap.instance_id == "instance"
+    snap, = backend.scan_sessions()
+    assert snap.mute_identity is None and snap.volume == 0.4
+
+
+def test_scan_falls_back_to_process_creation_time_for_missing_instance_id(monkeypatch):
+    backend = audio.WasapiBackend()
+    session = _Session(987, active=True, volume=0.4)
+    session.GetSessionIdentifier = Mock(return_value="stable")
+    session.GetSessionInstanceIdentifier = Mock(side_effect=OSError("unavailable"))
+    backend._devices = [_device("a", session)]
+    monkeypatch.setattr(backend, "_refresh_devices_if_needed", lambda: None)
+    process = SimpleNamespace(create_time=Mock(side_effect=[10.0, 10.0, 10.5]), exe=lambda: "game.exe")
+    monkeypatch.setattr(audio.psutil, "Process", lambda _: process)
+    first, same, reused = [backend.scan_sessions()[0] for _ in range(3)]
+    assert first.instance_id and first.instance_id == same.instance_id
+    assert first.instance_id != reused.instance_id
+
+
 def test_reused_pid_gets_a_new_path_even_within_one_second(monkeypatch):
     backend = audio.WasapiBackend()
     process = SimpleNamespace(create_time=Mock(return_value=10.125), exe=Mock(return_value=r"C:\old.exe"))

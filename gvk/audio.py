@@ -57,6 +57,14 @@ class AudioSessionSnapshot:
     volume: float
     muted: bool
     active: bool
+    session_id: str = ""  # Stable across launches, unlike the PID.
+    instance_id: str = ""  # Distinguishes concurrent instances of the same session.
+
+    @property
+    def mute_identity(self) -> tuple[str, str, str] | None:
+        if not self.session_id or not self.device_id or not self.exe_path:
+            return None
+        return self.device_id, normalize_path(self.exe_path), self.session_id
 
 
 @dataclass
@@ -224,6 +232,16 @@ class WasapiBackend:
                     if not disp or disp.startswith("@"):
                         disp = os.path.splitext(exe_name)[0]
 
+                    session_id = instance_id = ""
+                    try:
+                        session_id = ctl2.GetSessionIdentifier() or ""
+                        instance_id = ctl2.GetSessionInstanceIdentifier() or ""
+                    except (AttributeError, COMError, OSError):
+                        pass  # A missing ID must not prevent volume measurement.
+                    if session_id and not instance_id and pid in self._pid_cache:
+                        # _resolve_pid verified the process creation time this scan.
+                        instance_id = f"process:{pid}:{self._pid_cache[pid][0]}"
+
                     snap = AudioSessionSnapshot(
                         session_key=key,
                         pid=pid,
@@ -235,6 +253,8 @@ class WasapiBackend:
                         volume=vol,
                         muted=muted,
                         active=active,
+                        session_id=session_id,
+                        instance_id=instance_id,
                     )
                     new_handles[key] = _SessionHandle(snap, vol_iface)
                 except (COMError, OSError):
