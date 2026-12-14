@@ -1,0 +1,440 @@
+//! Rust releases only. No caller-supplied URLs, files, credentials or execution.
+use semver::Version;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::c_void,
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Networking::WinHttp::*;
+
+const REPO: &str = "warabin55/game-volume-keeper";
+const PREFIX: &str = "rust-v";
+const EXE: &str = "GameVolumeKeeper-Rust.exe";
+const SUM: &str = "GameVolumeKeeper-Rust.exe.sha256";
+const MAX_EXE: usize = 64 * 1024 * 1024;
+const MAX_SUM: usize = 512;
+const MAX_JSON: usize = 4 * 1024 * 1024;
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone)]
+pub struct Release {
+    tag: String,
+    exe_size: usize,
+    sum_size: usize,
+    digest: Option<String>,
+}
+impl Release {
+    pub fn version(&self) -> &str {
+        &self.tag[PREFIX.len()..]
+    }
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+    pub fn url(&self) -> String {
+        format!("https://github.com/{REPO}/releases/tag/{}", self.tag)
+    }
+    pub fn size(&self) -> usize {
+        self.exe_size
+    }
+}
+fn path(tag: &str, name: &str) -> String {
+    format!("/{REPO}/releases/download/{tag}/{name}")
+}
+fn asset<'a>(assets: &'a [Value], tag: &str, name: &str, max: usize) -> Option<(&'a Value, usize)> {
+    let mut matching = assets.iter().filter(|a| a["name"] == name);
+    let a = matching.next()?;
+    let size = usize::try_from(a["size"].as_u64()?).ok()?;
+    if matching.next().is_some()
+        || a["state"] != "uploaded"
+        || !(1..=max).contains(&size)
+        || a["browser_download_url"] != format!("https://github.com{}", path(tag, name))
+    {
+        return None;
+    }
+    Some((a, size))
+}
+fn parse(entry: &Value) -> Option<(Version, Release)> {
+    let tag = entry["tag_name"].as_str()?;
+    if tag.len() > 96 {
+        return None;
+    }
+    let version = Version::parse(tag.strip_prefix(PREFIX)?).ok()?;
+    if !version.build.is_empty()
+        || entry["draft"] != false
+        || entry["prerelease"].as_bool()? == version.pre.is_empty()
+        || entry["published_at"].as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    let assets = entry["assets"].as_array()?;
+    let (exe, exe_size) = asset(assets, tag, EXE, MAX_EXE)?;
+    let (_, sum_size) = asset(assets, tag, SUM, MAX_SUM)?;
+    let digest = if exe["digest"].is_null() {
+        None
+    } else {
+        let hex = exe["digest"].as_str()?.strip_prefix("sha256:")?;
+        if !valid_hex(hex) {
+            return None;
+        }
+        Some(hex.to_ascii_lowercase())
+    };
+    let release = Release {
+        tag: tag.to_owned(),
+        exe_size,
+        sum_size,
+        digest,
+    };
+    (entry["html_url"] == release.url()).then_some((version, release))
+}
+fn best(entries: &[Value], current: &Version) -> Option<Release> {
+    entries
+        .iter()
+        .filter_map(parse)
+        .filter(|(v, _)| {
+            v.cmp_precedence(current).is_gt() && (!current.pre.is_empty() || v.pre.is_empty())
+        })
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, release)| release)
+}
+
+pub fn check() -> Result<Option<Release>> {
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+    // /latest is the Python channel and excludes prereleases.
+    let data = get(
+        "api.github.com",
+        &format!("/repos/{REPO}/releases?per_page=100"),
+        MAX_JSON,
+        false,
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    let entries: Vec<Value> =
+        serde_json::from_slice(&data).map_err(|e| format!("GitHub metadata: {e}"))?;
+    Ok(best(&entries, &current))
+}
+fn valid_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn checksum(bytes: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid checksum encoding")?;
+    let line = text.trim_end_matches(['\r', '\n']);
+    let (hash, rest) = line.split_at_checked(64).ok_or("Short SHA-256")?;
+    if !valid_hex(hash)
+        || !(rest.is_empty() || rest == format!("  {EXE}") || rest == format!(" *{EXE}"))
+    {
+        return Err("Invalid SHA-256 or wrong filename".into());
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+fn verify(bytes: &[u8], size: usize, expected: &str) -> Result<()> {
+    if bytes.len() != size || !(1024..=MAX_EXE).contains(&size) || !bytes.starts_with(b"MZ") {
+        return Err("Invalid executable size or signature".into());
+    }
+    if format!("{:x}", Sha256::digest(bytes)) != expected {
+        return Err("SHA-256 mismatch".into());
+    }
+    let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+    let pe = bytes
+        .get(offset..)
+        .filter(|p| offset >= 64 && p.len() >= 264 && p.starts_with(b"PE\0\0\x64\x86"))
+        .ok_or("Invalid x64 executable")?;
+    if pe[24..26] != [0x0b, 0x02] || u16::from_le_bytes([pe[22], pe[23]]) & 0x2002 != 2 {
+        return Err("Expected a PE32+ executable, not a DLL".into());
+    }
+    Ok(())
+}
+
+/// Called only after the user requests installation. The installer rechecks the staged copy.
+pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let fetch = |name: &str, size: usize| -> Result<Vec<u8>> {
+        let data = get(
+            "github.com",
+            &path(release.tag(), name),
+            size,
+            true,
+            deadline,
+        )?;
+        if data.len() != size {
+            return Err("Incomplete GitHub asset".into());
+        }
+        Ok(data)
+    };
+    let hash = checksum(&fetch(SUM, release.sum_size)?)?;
+    if release.digest.as_ref().is_some_and(|d| d != &hash) {
+        return Err("GitHub digest mismatch".into());
+    }
+    let bytes = fetch(EXE, release.size())?;
+    verify(&bytes, release.size(), &hash)?;
+    Ok((bytes, hash))
+}
+
+fn redirect(url: &str) -> Result<(&str, &str)> {
+    let rest = url.strip_prefix("https://").ok_or("Expected HTTPS")?;
+    let (host, path) = rest.split_at(rest.find('/').ok_or("Missing path")?);
+    if !matches!(
+        host,
+        "release-assets.githubusercontent.com" | "objects.githubusercontent.com"
+    ) || !(path.starts_with("/github-production-release-asset/")
+        || path.starts_with("/github-production-release-asset-"))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#'))
+    {
+        return Err("Unexpected release redirect".into());
+    }
+    Ok((host, path))
+}
+
+struct Handle(*mut c_void);
+impl Handle {
+    fn new(ptr: *mut c_void) -> Result<Self> {
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(Self(ptr))
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            WinHttpCloseHandle(self.0);
+        }
+    }
+}
+fn ok(value: i32) -> Result<()> {
+    if value == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+// Synchronous WinHTTP, used on an updater worker only. TLS validation stays at system
+// defaults. Disable implicit redirects so every request uses a pinned HTTPS origin.
+fn get(
+    host: &str,
+    path: &str,
+    limit: usize,
+    allow_redirect: bool,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err("GitHub timeout".into());
+    }
+    unsafe {
+        let session = Handle::new(WinHttpOpen(
+            wide("GameVolumeKeeper-Rust").as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        ok(WinHttpSetTimeouts(session.0, 5000, 7000, 10000, 15000))?;
+        let connection = Handle::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
+        let request = Handle::new(WinHttpOpenRequest(
+            connection.0,
+            wide("GET").as_ptr(),
+            wide(path).as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        let flags =
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+        ok(WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            std::ptr::from_ref(&flags).cast(),
+            4,
+        ))?;
+        ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+        ok(WinHttpReceiveResponse(request.0, null_mut()))?;
+        let mut status = 0u32;
+        let mut len = 4;
+        ok(WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            std::ptr::from_mut(&mut status).cast(),
+            &mut len,
+            null_mut(),
+        ))?;
+        if allow_redirect && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut location = [0u16; 8192];
+            len = std::mem::size_of_val(&location) as u32;
+            ok(WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_LOCATION,
+                null(),
+                location.as_mut_ptr().cast(),
+                &mut len,
+                null_mut(),
+            ))?;
+            let url = String::from_utf16(&location[..len as usize / 2])
+                .map_err(|_| "Invalid GitHub redirect")?;
+            let (host, path) = redirect(&url)?;
+            return get(host, path, limit, false, deadline);
+        }
+        if status != 200 {
+            return Err(format!("GitHub HTTP {status}"));
+        }
+        let mut body = Vec::with_capacity(limit.min(65536));
+        let mut chunk = [0u8; 16384];
+        loop {
+            if Instant::now() >= deadline {
+                return Err("GitHub timeout".into());
+            }
+            let mut count = 0;
+            ok(WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut count,
+            ))?;
+            if count == 0 {
+                break;
+            }
+            if body.len() + count as usize > limit {
+                return Err("GitHub response too large".into());
+            }
+            body.extend_from_slice(&chunk[..count as usize]);
+        }
+        if body.is_empty() {
+            return Err("Empty GitHub response".into());
+        }
+        Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn entry(tag: &str) -> Value {
+        let make = |name: &str, size: usize| json!({"name":name,"state":"uploaded","size":size,"browser_download_url":format!("https://github.com{}",path(tag,name))});
+        json!({"tag_name":tag,"draft":false,"prerelease":tag.contains("-alpha."),"published_at":"2026-12-15T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/{tag}"),"assets":[make(EXE,123456),make(SUM,64)]})
+    }
+    #[test]
+    fn newer_rust_channel_only() {
+        let now = Version::parse("0.3.0-alpha.1").unwrap();
+        let releases = [
+            entry("v99.0.0"),
+            entry("rust-v0.3.0-alpha.10"),
+            entry("rust-v0.3.0-alpha.2"),
+        ];
+        assert_eq!(best(&releases, &now).unwrap().version(), "0.3.0-alpha.10");
+        assert!(best(&releases, &Version::parse("0.2.0").unwrap()).is_none());
+        assert!(best(&[entry("rust-v0.3.0-alpha.1")], &now).is_none());
+        for tag in [
+            "v1.0.0",
+            "rust-v1.2",
+            "rust-v1.0.0/../",
+            "rust-v1.0.0+build",
+            "rust-v01.0.0",
+        ] {
+            assert!(parse(&entry(tag)).is_none());
+        }
+    }
+    #[test]
+    fn channel_flag_must_match_semver() {
+        let stable = Version::parse("0.2.0").unwrap();
+        let alpha = Version::parse("0.3.0-alpha.1").unwrap();
+        let mut preview = entry("rust-v0.3.0-alpha.2");
+        let mut release = entry("rust-v0.3.0");
+        assert!(best(std::slice::from_ref(&preview), &alpha).is_some());
+        assert!(best(std::slice::from_ref(&preview), &stable).is_none());
+        assert!(best(std::slice::from_ref(&release), &stable).is_some());
+        assert!(best(std::slice::from_ref(&release), &alpha).is_some());
+        preview["prerelease"] = json!(false);
+        release["prerelease"] = json!(true);
+        let inconsistent = [preview, release];
+        assert!(best(&inconsistent, &stable).is_none());
+        assert!(best(&inconsistent, &alpha).is_none());
+        for flag in [Value::Null, json!("false"), json!(0)] {
+            let mut item = entry("rust-v0.3.0");
+            item["prerelease"] = flag;
+            assert!(parse(&item).is_none());
+        }
+    }
+    #[test]
+    fn malformed_releases() {
+        let base = entry("rust-v1.0.0");
+        for (key, value) in [
+            ("draft", json!(true)),
+            ("published_at", Value::Null),
+            ("assets", json!([])),
+            ("html_url", json!("https://github.com/example")),
+        ] {
+            let mut v = base.clone();
+            v[key] = value;
+            assert!(parse(&v).is_none());
+        }
+        for (key, value) in [
+            ("size", json!(0)),
+            ("size", json!(MAX_EXE + 1)),
+            ("state", json!("new")),
+            ("name", json!("GameVolumeKeeper.exe")),
+            ("browser_download_url", json!("https://evil.invalid/a")),
+            ("digest", json!("oops")),
+        ] {
+            let mut v = base.clone();
+            v["assets"][0][key] = value;
+            assert!(parse(&v).is_none());
+        }
+        let mut v = base.clone();
+        v["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(base["assets"][1].clone());
+        assert!(parse(&v).is_none());
+    }
+    #[test]
+    fn checksum_and_executable() {
+        let mut body = vec![0; 1024];
+        body[..2].copy_from_slice(b"MZ");
+        body[60] = 128;
+        body[128..134].copy_from_slice(b"PE\0\0\x64\x86");
+        body[150] = 2;
+        body[152..154].copy_from_slice(&[11, 2]);
+        let hash = format!("{:x}", Sha256::digest(&body));
+        assert_eq!(
+            checksum(format!("{}  {EXE}\r\n", hash.to_ascii_uppercase()).as_bytes()).unwrap(),
+            hash
+        );
+        assert!(checksum(format!("{hash}  GameVolumeKeeper.exe").as_bytes()).is_err());
+        assert!(checksum(format!("{hash}\n{hash}").as_bytes()).is_err());
+        assert!(checksum(b"").is_err());
+        verify(&body, body.len(), &hash).unwrap();
+        body[999] = 1;
+        assert!(verify(&body, body.len(), &hash).is_err());
+        body[151] = 0x20;
+        assert!(verify(&body, body.len(), &format!("{:x}", Sha256::digest(&body))).is_err());
+    }
+    #[test]
+    fn redirect_allowlist() {
+        let good = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sig=x";
+        assert!(redirect(good).is_ok());
+        for bad in [
+            "http://release-assets.githubusercontent.com/github-production-release-asset/1",
+            "https://release-assets.githubusercontent.com@evil.invalid/github-production-release-asset/1",
+            "https://github.com/foo",
+            "https://objects.githubusercontent.com/foo",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1\r\nX:y",
+        ] {
+            assert!(redirect(bad).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only live GitHub API probe, requires internet"]
+    fn check_live() {
+        eprintln!("Rust candidate: {:?}", check().unwrap().map(|r| r.tag));
+    }
+}

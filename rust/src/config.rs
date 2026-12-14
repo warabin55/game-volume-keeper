@@ -1,6 +1,7 @@
 //! Rust settings have their own file. Python files are read only on explicit import.
 #[path = "discovery.rs"]
 mod discovery;
+pub use discovery::discover_steam_game_dirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -11,7 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub target_lufs: f64,
@@ -22,6 +23,9 @@ pub struct Settings {
     pub exclude_exes: Vec<String>,
     pub game_dirs: Vec<String>,
     pub auto_detect_dirs: bool,
+    pub show_tooltips: bool,
+    #[serde(rename = "hide_ignored_sessions", alias = "hide_ignored")]
+    pub hide_ignored: bool,
     pub chat_mode_hotkey: String,
     pub remeasure_hotkey: String,
     pub tutorial_completed: bool,
@@ -99,6 +103,8 @@ impl Default for Settings {
             .collect(),
             game_dirs: Vec::new(),
             auto_detect_dirs: true,
+            show_tooltips: true,
+            hide_ignored: false,
             chat_mode_hotkey: "Ctrl+Alt+F10".into(),
             remeasure_hotkey: "Ctrl+Alt+F11".into(),
             tutorial_completed: false,
@@ -108,7 +114,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
     pub enabled: bool,
@@ -399,6 +405,17 @@ mod tests {
             ["C:/Games"]
         );
     }
+    #[test]
+    fn migrate_display_options() {
+        let s = migrate(
+            r#"{"games":{},"game_dirs":[],"show_tooltips":false,"hide_ignored_sessions":true}"#,
+        )
+        .unwrap();
+        assert!(!s.show_tooltips);
+        assert!(s.hide_ignored);
+        assert_eq!(parse(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+    }
+
     #[test]
     fn windows_paths() {
         assert_eq!(

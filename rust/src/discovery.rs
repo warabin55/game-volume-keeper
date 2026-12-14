@@ -185,11 +185,19 @@ fn scan(drives: &[u8], mut roots: Vec<PathBuf>) -> Vec<String> {
     found.into_values().collect()
 }
 
-pub(super) fn default_dirs() -> Vec<String> {
+pub fn discover_steam_game_dirs() -> Vec<String> {
     #[cfg(windows)]
-    let mut dirs = scan(&win::fixed_drives(), win::steam_roots());
+    {
+        scan(&win::fixed_drives(), win::steam_roots())
+    }
     #[cfg(not(windows))]
-    let mut dirs = Vec::new();
+    {
+        Vec::new()
+    }
+}
+
+pub(super) fn default_dirs() -> Vec<String> {
+    let mut dirs = discover_steam_game_dirs();
     dirs.extend(
         [
             r"C:\SquareEnix",

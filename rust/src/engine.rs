@@ -6,7 +6,7 @@ use crate::{
     dsp::{LoudnessMeter, SessionCalibrator},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     time::{Duration, Instant},
@@ -14,6 +14,11 @@ use std::{
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct View {
+    pub healthy: bool,
+    pub settings: Settings,
+    pub can_undo: Vec<String>,
+    pub reasons: BTreeMap<String, String>,
+    pub progress: BTreeMap<String, usize>,
     pub sessions: Vec<SessionView>,
     pub armed: bool,
     pub bypass: bool,
@@ -46,15 +51,31 @@ pub struct OverlayView {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    SetGlobalTarget(f64),
+    SetChatDb(f64),
+    SetHotkeys(String, String),
+    SetTooltips(bool),
+    SetHideIgnored(bool),
+    CompleteTutorial,
+    CompleteLevelSetup,
+    ApplyAll,
+    Unlock(String),
+    RemoveGame(String),
+    TargetFromGame(String),
+    AddDir(String),
+    RemoveDir(String),
+    DiscoverSteam,
+    AddIgnore(String),
+    RemoveIgnore(String),
+    SetAutoDetect(bool),
+    RemeasureAll,
     Shutdown,
     ToggleBypass,
     ToggleChat,
     Remeasure(String),
-    RemeasureForeground,
     Undo(String),
     SetEnabled(String, bool),
     SetMuteWhenInactive(String, bool),
-    SetTarget(String, f64),
     SetVolume(String, f32),
 }
 
@@ -212,6 +233,9 @@ impl Stream {
 
 #[derive(Default)]
 struct Controller {
+    last_touch: HashMap<String, Instant>,
+    reasons: BTreeMap<String, String>,
+    forgotten: HashSet<String>,
     cfg: Settings,
     armed: bool,
     chat: bool,
@@ -228,6 +252,20 @@ struct Controller {
     dirty: bool,
     status: String,
 }
+fn local_timestamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(time: *mut SYSTEMTIME);
+    }
+    let mut t = SYSTEMTIME::default();
+    // SAFETY: GetLocalTime writes to one valid caller-owned SYSTEMTIME and retains no pointer.
+    unsafe { GetLocalTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
 impl Controller {
     fn clear_measurement(&mut self, path: &str) {
         self.streams.remove(path);
@@ -236,8 +274,127 @@ impl Controller {
         self.remeasure.remove(path);
         self.retry.remove(path);
     }
-    fn change(&mut self, c: Command, ss: &[AudioSession], fg: &Foreground) {
-        if !self.armed {
+    fn forget(&mut self, path: &str) {
+        self.cfg.games.remove(path);
+        self.last_touch.remove(path);
+        self.clear_measurement(path);
+        self.undo.remove(path);
+        self.reasons.remove(path);
+        // Don't let directory discovery immediately recreate a deleted running row.
+        self.forgotten.insert(path.to_string());
+        self.dirty = true;
+    }
+
+    fn recalculate(&mut self, path: &str, unlock: bool) {
+        let Some(g) = self.cfg.games.get_mut(path) else {
+            return;
+        };
+        if g.manual_volume.is_some() && !unlock {
+            return;
+        }
+        let old = g.manual_volume.take().or(g.fixed_volume);
+        let measured = g.measured_lufs;
+        if let Some(level) = measured {
+            let v =
+                crate::dsp::gain_for_target(level, g.target_lufs.unwrap_or(self.cfg.target_lufs));
+            if let Some(before) = old.filter(|before| (before - v).abs() > 0.0001) {
+                self.undo.insert(path.into(), before);
+                self.reasons
+                    .insert(path.into(), "目標音量に合わせて調整".into());
+            }
+            g.fixed_volume = Some(v);
+        } else {
+            g.fixed_volume = None;
+        }
+        self.clear_measurement(path);
+        if unlock && measured.is_none() {
+            self.remeasure.insert(path.to_owned());
+        }
+        self.dirty = true;
+    }
+    fn global_target(&mut self, v: f64, unlock: bool) {
+        if !v.is_finite() {
+            return;
+        }
+        self.cfg.target_lufs = v.clamp(-60., -1.);
+        let paths: Vec<_> = self.cfg.games.keys().cloned().collect();
+        for path in paths {
+            if unlock {
+                self.cfg.games.get_mut(&path).unwrap().target_lufs = None;
+            }
+            self.recalculate(&path, unlock);
+        }
+        self.dirty = true;
+    }
+    fn add_dir(&mut self, dir: &str) {
+        let d = normalize_path(dir);
+        if d.trim_end_matches('\\').len() > 2
+            && std::path::Path::new(&d).is_absolute()
+            && !self.cfg.game_dirs.iter().any(|s| normalize_path(s) == d)
+        {
+            self.cfg.game_dirs.push(dir.trim().into());
+            self.dirty = true;
+        }
+    }
+    // Explicit preference edits write only the Rust configuration. In preview mode
+    // changing a preference still cannot opt the process into mixer control.
+    fn preference(&mut self, c: &Command) -> bool {
+        match c {
+            Command::SetGlobalTarget(v) => self.global_target(*v, false),
+            Command::SetChatDb(v) if v.is_finite() => {
+                self.cfg.chat_factor = 10f32.powf(v.clamp(-36., -1.) as f32 / 20.);
+            }
+            Command::SetHotkeys(chat, measure) => {
+                self.cfg.chat_mode_hotkey = chat.trim().into();
+                self.cfg.remeasure_hotkey = measure.trim().into();
+            }
+            Command::SetTooltips(v) => self.cfg.show_tooltips = *v,
+            Command::SetHideIgnored(v) => self.cfg.hide_ignored = *v,
+            Command::CompleteTutorial => self.cfg.tutorial_completed = true,
+            Command::CompleteLevelSetup => self.cfg.level_setup_completed = true,
+            Command::SetAutoDetect(v) => self.cfg.auto_detect_dirs = *v,
+            Command::AddDir(dir) => self.add_dir(dir),
+            Command::RemoveDir(dir) => {
+                let d = normalize_path(dir);
+                self.cfg.game_dirs.retain(|s| normalize_path(s) != d);
+            }
+            Command::DiscoverSteam => {
+                let n = self.cfg.game_dirs.len();
+                for d in config::discover_steam_game_dirs() {
+                    self.add_dir(&d)
+                }
+                self.status = format!(
+                    "Steam ライブラリを {} 件追加しました",
+                    self.cfg.game_dirs.len() - n
+                );
+            }
+            Command::AddIgnore(value) | Command::RemoveIgnore(value) => {
+                let path = normalize_path(value);
+                let file = path.rsplit('\\').next().unwrap_or_default();
+                if file.len() <= 4 || !file.ends_with(".exe") {
+                    return true;
+                }
+                self.cfg
+                    .exclude_exes
+                    .retain(|s| !s.eq_ignore_ascii_case(file));
+                if matches!(c, Command::AddIgnore(_)) {
+                    if self.armed && self.cfg.games.contains_key(&path) {
+                        self.forget(&path);
+                    }
+                    self.cfg.exclude_exes.push(file.into());
+                    self.cfg.exclude_exes.sort();
+                } else {
+                    self.forgotten
+                        .retain(|p| p.rsplit('\\').next() != Some(file));
+                }
+            }
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+    fn change(&mut self, c: Command, ss: &[AudioSession]) {
+        if self.preference(&c) || !self.armed {
             return;
         }
         let path = match &c {
@@ -254,93 +411,132 @@ impl Controller {
                 self.chat = !self.chat;
                 return;
             }
-            Command::RemeasureForeground => {
-                let Some(s) = ss.iter().find(|s| {
-                    foreground(s, fg)
-                        && self
-                            .cfg
-                            .games
-                            .get(&normalize_path(&s.exe_path))
-                            .is_some_and(|g| g.enabled)
-                }) else {
-                    return;
-                };
-                normalize_path(&s.exe_path)
+            Command::RemeasureAll => {
+                let paths: HashSet<_> = ss
+                    .iter()
+                    .filter(|s| {
+                        valid(s)
+                            && s.active
+                            && self
+                                .cfg
+                                .games
+                                .get(&normalize_path(&s.exe_path))
+                                .is_some_and(|g| g.enabled)
+                    })
+                    .map(|s| normalize_path(&s.exe_path))
+                    .collect();
+                for path in paths {
+                    self.change(Command::Remeasure(path), ss);
+                }
+                return;
             }
-            Command::Shutdown => return,
+            Command::ApplyAll => {
+                self.global_target(self.cfg.target_lufs, true);
+                return;
+            }
             Command::Remeasure(p)
             | Command::SetVolume(p, _)
             | Command::Undo(p)
             | Command::SetEnabled(p, _)
-            | Command::SetTarget(p, _)
-            | Command::SetMuteWhenInactive(p, _) => normalize_path(p),
+            | Command::SetMuteWhenInactive(p, _)
+            | Command::RemoveGame(p)
+            | Command::Unlock(p)
+            | Command::TargetFromGame(p) => normalize_path(p),
+            _ => return,
         };
-        let Some(s) = ss
+        let live = ss
             .iter()
-            .find(|s| valid(s) && normalize_path(&s.exe_path) == path)
-        else {
-            return;
-        };
+            .find(|s| valid(s) && normalize_path(&s.exe_path) == path);
         if let Command::SetEnabled(_, enabled) = c {
-            self.cfg
-                .games
-                .entry(path.clone())
-                .or_insert_with(|| GameSettings {
-                    display_name: name(s),
-                    ..Default::default()
-                })
-                .enabled = enabled;
-            self.clear_measurement(&path);
-        } else {
+            if let Some(s) = live.filter(|_| enabled) {
+                self.forgotten.remove(&path);
+                self.cfg
+                    .games
+                    .entry(path.clone())
+                    .or_insert_with(|| GameSettings {
+                        display_name: name(s),
+                        ..Default::default()
+                    });
+            }
             let Some(g) = self.cfg.games.get_mut(&path) else {
                 return;
             };
-            if self.cfg.bypass || !g.enabled {
-                return;
-            }
-            match c {
-                Command::SetMuteWhenInactive(_, on) => {
-                    g.mute_when_inactive = on;
-                    self.dirty = true;
-                    return;
-                }
-                Command::SetVolume(_, v) if v.is_finite() => {
-                    g.manual_volume = Some(v.clamp(0.01, 1.));
-                    g.fixed_volume = None;
-                    g.measured_lufs = None;
-                    self.undo.remove(&path);
-                }
-                Command::Undo(_) => {
-                    let Some(v) = self.undo.remove(&path) else {
-                        return;
-                    };
-                    g.manual_volume = Some(v);
-                    g.fixed_volume = None;
-                    g.measured_lufs = None;
-                }
-                Command::SetTarget(_, _) | Command::Remeasure(_) | Command::RemeasureForeground => {
-                    if let Command::SetTarget(_, v) = c {
-                        if !v.is_finite() {
-                            return;
-                        }
-                        g.target_lufs = Some(v.clamp(-60., -1.));
-                        self.dirty = true;
-                        if g.manual_volume.is_some() {
-                            return;
-                        }
-                    }
-                    g.fixed_volume = None;
-                    g.manual_volume = None;
-                    g.measured_lufs = None;
-                    self.clear_measurement(&path);
-                    self.remeasure.insert(path.clone());
-                    self.dirty = true;
-                    return;
-                }
-                _ => return,
+            g.enabled = enabled;
+            if enabled {
+                let file = path.rsplit('\\').next().unwrap_or_default();
+                self.cfg.exclude_exes.retain(|s| {
+                    let excluded = normalize_path(s);
+                    excluded != file && excluded != path
+                });
             }
             self.clear_measurement(&path);
+            self.dirty = true;
+            return;
         }
+        let Some(g) = self.cfg.games.get_mut(&path) else {
+            return;
+        };
+        match c {
+            Command::RemoveGame(_) => {
+                self.forget(&path);
+                return;
+            }
+            Command::SetMuteWhenInactive(_, on) => {
+                g.mute_when_inactive = on;
+                self.dirty = true;
+                return;
+            }
+            Command::TargetFromGame(_) => {
+                let Some(level) = g.measured_lufs else {
+                    self.status = "先にゲーム音を計測してください".into();
+                    return;
+                };
+                let base = live
+                    .map(|s| {
+                        self.temporary
+                            .get(&s.key)
+                            .map_or(s.volume, |(_, base)| *base)
+                    })
+                    .or(g.manual_volume)
+                    .or(g.fixed_volume)
+                    .unwrap_or(1.);
+                let target = level + 20. * f64::from(base.max(0.005)).log10();
+                self.global_target((target * 10.).round() / 10., true);
+                return;
+            }
+            Command::Unlock(_) => {
+                self.recalculate(&path, true);
+                return;
+            }
+            _ if self.cfg.bypass || !g.enabled => return,
+            Command::SetVolume(_, v) if v.is_finite() => {
+                g.manual_volume = Some(v.clamp(0.01, 1.));
+                g.fixed_volume = None;
+                self.undo.remove(&path);
+                self.reasons.insert(path.clone(), "手動で設定".into());
+            }
+            Command::Undo(_) => {
+                let Some(v) = self.undo.remove(&path) else {
+                    return;
+                };
+                g.manual_volume = Some(v);
+                g.fixed_volume = None;
+                self.reasons
+                    .insert(path.clone(), "調整前に戻して固定".into());
+            }
+            Command::Remeasure(_) => {
+                g.fixed_volume = None;
+                g.manual_volume = None;
+                g.measured_lufs = None;
+                self.clear_measurement(&path);
+                self.remeasure.insert(path.clone());
+                self.reasons.insert(path, "再計測待ち".into());
+                self.dirty = true;
+                return;
+            }
+            _ => return,
+        }
+        self.clear_measurement(&path);
         self.dirty = true;
     }
     fn scanned(&mut self, ss: &[AudioSession]) {
@@ -348,12 +544,17 @@ impl Controller {
             return;
         }
         self.mutes.reconcile(ss);
+        if !self.forgotten.is_empty() {
+            self.forgotten
+                .retain(|path| ss.iter().any(|s| normalize_path(&s.exe_path) == *path));
+        }
         let live: HashSet<_> = ss.iter().map(|s| &s.key).collect();
         self.applied.retain(|k, _| live.contains(k));
         self.temporary.retain(|k, _| live.contains(k));
         for s in ss.iter().filter(|s| valid(s)) {
             let path = normalize_path(&s.exe_path);
             if !self.cfg.games.contains_key(&path)
+                && !self.forgotten.contains(&path)
                 && self.cfg.auto_detect_dirs
                 && discovered(&self.cfg, &path)
             {
@@ -364,6 +565,17 @@ impl Controller {
                         ..Default::default()
                     },
                 );
+                self.dirty = true;
+            }
+            if s.active
+                && let Some(g) = self.cfg.games.get_mut(&path)
+                && self
+                    .last_touch
+                    .get(&path)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(900))
+            {
+                g.extra.insert("last_seen".into(), local_timestamp().into());
+                self.last_touch.insert(path.clone(), Instant::now());
                 self.dirty = true;
             }
             // A physical mixer adjustment outside GVK pins that user's choice.
@@ -378,7 +590,8 @@ impl Controller {
                 if let Some(g) = self.cfg.games.get_mut(&path).filter(|g| g.enabled) {
                     g.manual_volume = Some(s.volume);
                     g.fixed_volume = None;
-                    g.measured_lufs = None;
+                    self.reasons
+                        .insert(path.clone(), "Windows 音量ミキサーで変更".into());
                     self.clear_measurement(&path);
                     self.undo.remove(&path);
                     self.dirty = true;
@@ -510,6 +723,17 @@ impl Controller {
                         self.undo.insert(p.clone(), original);
                     }
                     g.fixed_volume = Some(v);
+                    self.reasons.insert(
+                        p.clone(),
+                        if monitoring {
+                            "目標を超えたため再調整"
+                        } else if self.remeasure.contains(&p) {
+                            "再計測完了"
+                        } else {
+                            "計測完了"
+                        }
+                        .into(),
+                    );
                     g.measured_lufs = Some(res.measured_lufs);
                     self.dirty = true;
                     self.status = format!(
@@ -530,6 +754,28 @@ impl Controller {
 
     fn view(&self, ss: &[AudioSession], fg: &Foreground) -> View {
         let mut v = View {
+            settings: self.cfg.clone(),
+            can_undo: self
+                .cfg
+                .games
+                .iter()
+                .filter(|(p, g)| {
+                    self.armed && !self.cfg.bypass && g.enabled && self.undo.contains_key(*p)
+                })
+                .map(|(p, _)| p.clone())
+                .collect(),
+            reasons: self.reasons.clone(),
+            progress: self
+                .streams
+                .iter()
+                .filter(|(p, _)| {
+                    self.cfg
+                        .games
+                        .get(*p)
+                        .is_some_and(|g| g.fixed_volume.is_none())
+                })
+                .map(|(p, s)| (p.clone(), s.cal.sample_count()))
+                .collect(),
             armed: self.armed,
             bypass: self.cfg.bypass,
             chat: self.chat,
@@ -649,7 +895,7 @@ pub fn run(
                 break 'worker;
             }
             changed = true;
-            state.change(c, &sessions, &fg);
+            state.change(c, &sessions);
         }
         if healthy {
             state.apply(&audio, &mut sessions, &fg, false);
@@ -663,7 +909,8 @@ pub fn run(
             save_at = now + Duration::from_millis(500);
         }
         if now >= publish_at || changed {
-            let next = state.view(&sessions, &fg);
+            let mut next = state.view(&sessions, &fg);
+            next.healthy = healthy;
             if last.as_ref() != Some(&next) {
                 if view.send(next.clone()).is_err() {
                     break;
@@ -797,8 +1044,8 @@ mod tests {
         let m = Mock::default();
         let mut ss = [session("a", false)];
         c.scanned(&ss);
-        c.change(Command::SetVolume(EXE.into(), 0.15), &ss, &fg());
-        c.change(Command::ToggleChat, &ss, &fg());
+        c.change(Command::SetVolume(EXE.into(), 0.15), &ss);
+        c.change(Command::ToggleChat, &ss);
         c.apply(&m, &mut ss, &background(), false);
         c.apply(&m, &mut ss, &fg(), true);
         assert!(m.mutes.borrow().is_empty() && m.volumes.borrow().is_empty() && !c.dirty);
@@ -850,14 +1097,14 @@ mod tests {
             let m = Mock::default();
             let mut ss = [session("a", false)];
             c.scanned(&ss);
-            c.change(Command::ToggleChat, &ss, &fg());
+            c.change(Command::ToggleChat, &ss);
             c.apply(&m, &mut ss, &background(), false);
             assert!(ss[0].muted && ss[0].volume < 0.8);
             if manual {
                 ss[0].volume = 0.33
             }
             c.scanned(&ss);
-            c.change(Command::ToggleBypass, &ss, &fg());
+            c.change(Command::ToggleBypass, &ss);
             c.apply(&m, &mut ss, &background(), false);
             assert!(!ss[0].muted);
             assert_eq!(ss[0].volume, if manual { 0.33 } else { 0.8 });
@@ -869,9 +1116,9 @@ mod tests {
         let p = normalize_path(EXE);
         let ss = [session("a", false)];
         c.undo.insert(p.clone(), 0.42);
-        c.change(Command::Undo(EXE.into()), &ss, &fg());
+        c.change(Command::Undo(EXE.into()), &ss);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.42));
-        c.change(Command::RemeasureForeground, &ss, &fg());
+        c.change(Command::RemeasureAll, &ss);
         assert!(c.cfg.games[&p].manual_volume.is_none() && c.remeasure.contains(&p));
     }
     #[test]
@@ -889,6 +1136,123 @@ mod tests {
         assert!(!discovered(&cfg, &normalize_path(EXE)));
     }
     #[test]
+    fn preview_persists_only_explicit_preferences_not_mixer_commands() {
+        let mut c = state();
+        c.armed = false;
+        let m = Mock::default();
+        let mut ss = [session("a", false)];
+        let original = c.cfg.games.clone();
+        for cmd in [
+            Command::SetChatDb(-20.),
+            Command::SetHotkeys("Ctrl+A".into(), String::new()),
+            Command::CompleteTutorial,
+            Command::CompleteLevelSetup,
+            Command::SetTooltips(false),
+            Command::SetHideIgnored(true),
+            Command::SetVolume(EXE.into(), 0.3),
+            Command::RemoveGame(EXE.into()),
+        ] {
+            c.change(cmd, &ss)
+        }
+        c.apply(&m, &mut ss, &background(), false);
+        let snap = c.view(&ss, &fg());
+        assert_eq!(snap.settings.games, original);
+        assert!(c.dirty);
+        assert!(m.mutes.borrow().is_empty() && m.volumes.borrow().is_empty());
+        assert_eq!(snap.settings.chat_mode_hotkey, "Ctrl+A");
+        assert!(snap.settings.remeasure_hotkey.is_empty());
+        assert!(snap.settings.tutorial_completed && snap.settings.level_setup_completed);
+        assert!(!snap.settings.show_tooltips && snap.settings.hide_ignored);
+        assert!((snap.settings.chat_factor - 0.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn offline_game_edits_survive_refresh_and_delete() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        for cmd in [
+            Command::SetVolume(EXE.into(), 0.25),
+            Command::SetMuteWhenInactive(EXE.into(), false),
+            Command::SetEnabled(EXE.into(), false),
+        ] {
+            c.change(cmd, &[]);
+        }
+        c.scanned(&[]);
+        let snap = c.view(&[], &fg());
+        assert!(snap.sessions.is_empty());
+        let g = &snap.settings.games[&p];
+        assert_eq!(g.manual_volume, Some(0.25));
+        assert!(!g.enabled && !g.mute_when_inactive);
+        c.change(Command::RemoveGame(EXE.into()), &[]);
+        assert!(!c.cfg.games.contains_key(&p));
+    }
+
+    #[test]
+    fn global_target_preserves_pins_until_apply_all_and_supports_undo() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let g = c.cfg.games.get_mut(&p).unwrap();
+        g.measured_lufs = Some(-20.);
+        g.manual_volume = Some(0.5);
+        c.change(Command::SetGlobalTarget(-40.), &[]);
+        assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
+        c.change(Command::ApplyAll, &[]);
+        let g = &c.cfg.games[&p];
+        assert!(g.manual_volume.is_none());
+        assert!((g.fixed_volume.unwrap() - 0.1).abs() < 0.0001);
+        assert_eq!(c.view(&[], &fg()).can_undo, vec![p.clone()]);
+        c.change(Command::Undo(EXE.into()), &[]);
+        assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
+        c.change(Command::Unlock(EXE.into()), &[]);
+        assert!((c.cfg.games[&p].fixed_volume.unwrap() - 0.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn reference_uses_unducked_volume_and_clamps_lufs() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let g = c.cfg.games.get_mut(&p).unwrap();
+        g.measured_lufs = Some(-20.);
+        g.manual_volume = Some(0.5);
+        let mut ss = [session("a", false)];
+        c.chat = true;
+        c.apply(&Mock::default(), &mut ss, &fg(), false);
+        c.change(Command::TargetFromGame(EXE.into()), &ss);
+        assert_eq!(c.cfg.target_lufs, -26.);
+        c.change(Command::SetGlobalTarget(-80.), &ss);
+        assert_eq!(c.cfg.target_lufs, -60.);
+        c.change(Command::SetGlobalTarget(f64::NAN), &ss);
+        assert_eq!(c.cfg.target_lufs, -60.);
+        c.change(Command::SetChatDb(-90.), &ss);
+        assert!((c.cfg.chat_factor - 10f32.powf(-1.8)).abs() < 0.0001);
+    }
+    #[test]
+    fn exclusion_and_delete_dont_immediately_reregister_running_game() {
+        let mut c = state();
+        c.cfg.game_dirs.clear();
+        let p = normalize_path(EXE);
+        let ss = [session("a", false)];
+        for dir in [r"C:\GVKTest", "c:/gvktest/"] {
+            c.change(Command::AddDir(dir.into()), &ss);
+        }
+        assert_eq!(c.cfg.game_dirs.len(), 1);
+        c.change(Command::RemoveGame(EXE.into()), &ss);
+        c.scanned(&ss);
+        assert!(!c.cfg.games.contains_key(&p));
+        c.scanned(&[]);
+        c.scanned(&ss);
+        assert!(c.cfg.games.contains_key(&p));
+        c.change(Command::AddIgnore(EXE.into()), &ss);
+        c.scanned(&[]);
+        c.scanned(&ss);
+        assert!(!c.cfg.games.contains_key(&p));
+        c.change(Command::RemoveIgnore("EXAMPLE.exe".into()), &ss);
+        c.scanned(&ss);
+        assert!(c.cfg.games.contains_key(&p));
+        c.change(Command::RemoveDir("C:/GVKTest".into()), &ss);
+        assert!(c.cfg.game_dirs.is_empty());
+    }
+    #[test]
     fn unknown_app_requires_explicit_opt_in() {
         let mut c = Controller {
             armed: true,
@@ -898,12 +1262,65 @@ mod tests {
         let m = Mock::default();
         let mut ss = [session("a", false)];
         c.scanned(&ss);
-        c.change(Command::SetVolume(EXE.into(), 0.4), &ss, &fg());
+        c.change(Command::SetVolume(EXE.into(), 0.4), &ss);
         c.apply(&m, &mut ss, &fg(), false);
         assert!(m.volumes.borrow().is_empty());
-        c.change(Command::SetEnabled(EXE.into(), true), &ss, &fg());
-        c.change(Command::SetVolume(EXE.into(), 0.4), &ss, &fg());
+        c.change(Command::SetEnabled(EXE.into(), true), &ss);
+        c.change(Command::SetVolume(EXE.into(), 0.4), &ss);
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!(ss[0].volume, 0.4);
+    }
+    #[test]
+    fn explicit_readd_removes_matching_exclusions_and_retains_others() {
+        let mut c = state();
+        let ss = [session("a", false)];
+        c.change(Command::AddIgnore(EXE.into()), &ss);
+        c.cfg.exclude_exes = vec![" EXAMPLE.EXE ".into(), EXE.into(), "other.exe".into()];
+        c.change(Command::SetEnabled(EXE.into(), true), &ss);
+        assert_eq!(c.cfg.exclude_exes, vec!["other.exe"]);
+        assert!(c.cfg.games[&normalize_path(EXE)].enabled);
+        c.cfg.exclude_exes.push("example.exe".into());
+        c.change(Command::SetEnabled(EXE.into(), true), &[]);
+        assert_eq!(c.cfg.exclude_exes, vec!["other.exe"]);
+    }
+
+    #[test]
+    fn last_seen_is_rate_limited() {
+        let mut c = state();
+        let ss = [session("a", false)];
+        c.scanned(&ss);
+        let stamp = c.cfg.games[&normalize_path(EXE)].extra["last_seen"]
+            .as_str()
+            .unwrap();
+        assert_eq!(stamp.len(), 19);
+        assert!(c.dirty);
+        c.dirty = false;
+        c.scanned(&ss);
+        assert!(!c.dirty);
+    }
+
+    #[test]
+    fn remeasure_all_requires_active_enabled_registered_game() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let mut s = session("a", false);
+        for (active, enabled, pid) in [
+            (false, true, 1234567),
+            (true, false, 1234567),
+            (true, true, 0),
+        ] {
+            s.active = active;
+            s.pid = pid;
+            c.cfg.games.get_mut(&p).unwrap().enabled = enabled;
+            c.change(Command::RemeasureAll, std::slice::from_ref(&s));
+            assert!(c.remeasure.is_empty());
+        }
+        s.pid = 1234567;
+        c.change(Command::RemeasureAll, std::slice::from_ref(&s));
+        assert!(c.remeasure.contains(&p));
+        c.remeasure.clear();
+        c.cfg.games.clear();
+        c.change(Command::RemeasureAll, &[s]);
+        assert!(c.remeasure.is_empty());
     }
 }

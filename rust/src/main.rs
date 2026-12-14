@@ -3,15 +3,27 @@
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod branding;
+#[cfg(windows)]
 mod capture;
 mod config;
+#[cfg(windows)]
+mod dialogs;
 mod dsp;
 #[cfg(windows)]
 mod engine;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod update;
+#[cfg(windows)]
+mod update_download;
+#[cfg(windows)]
+mod update_install;
 
 #[cfg(windows)]
 mod app {
@@ -21,7 +33,7 @@ mod app {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::PCWSTR;
 
-    use crate::{audio, config, engine, ui};
+    use crate::{audio, config, engine, ui, update, update_install};
 
     const RUST_SINGLETON: &str = r"Local\GameVolumeKeeperRust.singleton";
     const MIXER_SINGLETON: &str = r"Local\trayhost.game-volume-keeper.singleton";
@@ -51,6 +63,9 @@ mod app {
 
     pub fn launch() -> Result<(), String> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if let Some(result) = update_install::dispatch(&args) {
+            return result;
+        }
         if args.len() == 1 && args[0] == "--version" {
             println!("GameVolumeKeeper Rust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -99,6 +114,7 @@ mod app {
             .name("gvk-rust-wasapi".into())
             .spawn(move || engine::run(config::default_path(), armed, command_rx, view_tx))
             .map_err(|e| e.to_string())?;
+        update::check_async();
         let result = ui::run(view_rx, command_tx.clone(), background);
         let _ = command_tx.send(engine::Command::Shutdown);
         let worker_result = worker
