@@ -1,7 +1,8 @@
 //! Per-process WASAPI capture. Never fall back to a system output mix.
 use std::{
+    collections::HashSet,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -73,6 +74,51 @@ impl Queue {
     }
 }
 
+/// Keep a PID reserved until its previous worker has left the driver,
+/// including after cancellation. If Windows reused the PID in the meantime,
+/// defer the new process as well: never overlap the two generations.
+#[derive(Default)]
+struct Workers(Mutex<HashSet<u32>>);
+
+struct Reservation {
+    pool: &'static Workers,
+    pid: u32,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.pool
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.pid);
+    }
+}
+
+impl Workers {
+    fn spawn<W: FnOnce() -> Result<()> + Send + 'static>(
+        &'static self,
+        pid: u32,
+        setup: impl FnOnce() -> Result<W>,
+    ) -> Result<Option<thread::JoinHandle<Result<()>>>> {
+        if !self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(pid) {
+            return Ok(None);
+        }
+        let reservation = Reservation { pool: self, pid };
+        let work = setup()?;
+        thread::Builder::new()
+            .name(format!("gvk-loopback-{pid}"))
+            .spawn(move || {
+                let _reservation = reservation;
+                work()
+            })
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+static WORKERS: LazyLock<Workers> = LazyLock::new(Workers::default);
+
 pub struct Capture {
     stop: Arc<OwnedHandle>,
     queue: Arc<Mutex<Queue>>,
@@ -83,29 +129,34 @@ pub struct Capture {
 
 impl Capture {
     /// Opening a stream is asynchronous; activation failures surface through read().
-    pub fn new(pid: u32) -> Result<Self> {
+    pub fn new(pid: u32) -> Result<Option<Self>> {
         if pid == 0 || pid == std::process::id() {
             return Err("Invalid game PID".into());
         }
-        let stop = Arc::new(event(true)?);
-        let queue = Arc::new(Mutex::new(Queue {
-            mask: SURROUND,
-            gap: true,
-            ..Default::default()
-        }));
-        let signal = stop.clone();
-        let output = queue.clone();
-        let worker = thread::Builder::new()
-            .name(format!("gvk-loopback-{pid}"))
-            .spawn(move || run(pid, &signal, &output))
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
+        let mut resources = None;
+        let Some(worker) = WORKERS.spawn(pid, || {
+            let stop = Arc::new(event(true)?);
+            let queue = Arc::new(Mutex::new(Queue {
+                mask: SURROUND,
+                gap: true,
+                ..Default::default()
+            }));
+            let signal = stop.clone();
+            let output = queue.clone();
+            resources = Some((stop, queue));
+            Ok(move || run(pid, &signal, &output))
+        })?
+        else {
+            return Ok(None);
+        };
+        let (stop, queue) = resources.expect("setup ran before spawn");
+        Ok(Some(Self {
             stop,
             queue,
             worker: Some(worker),
             mask: SURROUND,
             gap: true,
-        })
+        }))
     }
 
     pub fn read_into(&mut self, pcm: &mut Vec<f32>) -> Result<()> {
@@ -570,5 +621,48 @@ mod tests {
             "WASAPI process loopback opened: {} channels",
             stream.channels
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_worker_holds_only_its_pid_until_driver_returns() {
+        static POOL: LazyLock<Workers> = LazyLock::new(Workers::default);
+        let (cancel, cancelled) = mpsc::channel();
+        let (wait, stopped) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let worker = POOL
+            .spawn(41, || {
+                Ok(move || {
+                    cancelled.recv_timeout(Duration::from_secs(2)).unwrap();
+                    wait.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(())
+                })
+            })
+            .unwrap()
+            .unwrap();
+        cancel.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..32 {
+            assert!(POOL.spawn(41, || Ok(|| Ok(()))).unwrap().is_none());
+        }
+        POOL.spawn(42, || Ok(|| Ok(())))
+            .unwrap()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        POOL.spawn(41, || Ok(|| Ok(())))
+            .unwrap()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
     }
 }

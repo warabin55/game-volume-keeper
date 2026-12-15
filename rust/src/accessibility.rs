@@ -68,8 +68,14 @@ struct State {
     hwnd: usize,
     instance: usize,
     revision: usize,
+    action_tickets: [usize; 3],
     view: Option<View>,
     announced: Option<View>,
+}
+impl State {
+    fn action_ticket(self, tab: usize) -> usize {
+        self.action_tickets[tab]
+    }
 }
 static LIVE: Mutex<Option<State>> = Mutex::new(None);
 static TICKET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -81,6 +87,7 @@ pub(crate) fn attach(hwnd: usize) {
         hwnd,
         instance: ticket(),
         revision: 0,
+        action_tickets: std::array::from_fn(|_| ticket()),
         view: None,
         announced: None,
     });
@@ -96,14 +103,23 @@ pub(crate) fn publish(hwnd: usize, view: Option<View>) {
     if let Some(state) = lock.as_mut().filter(|s| s.hwnd == hwnd)
         && state.view != view
     {
+        // Selection, focus and geometry can change without invalidating queued actions.
+        // Crossing a tab's availability boundary does invalidate them, including a
+        // disable/re-enable or hide/show before the queued request is dispatched.
+        for tab in 0..3 {
+            if available(state.view, tab) != available(view, tab) {
+                state.action_tickets[tab] = ticket();
+            }
+        }
         state.view = view;
         state.revision = ticket();
     }
 }
+fn available(view: Option<View>, tab: usize) -> bool {
+    tab < 3 && view.is_some_and(|v| v.enabled && !v.bounds[tab + 2].empty())
+}
 fn can_select(s: State, tab: usize) -> bool {
-    (tab < 3)
-        && s.view
-            .is_some_and(|v| v.enabled && !v.bounds[tab + 2].empty())
+    available(s.view, tab)
 }
 fn focus_target(id: usize, view: View) -> Option<usize> {
     let tab = match id {
@@ -124,7 +140,7 @@ pub(crate) fn focus_request_matches(
 }
 pub(crate) fn request_matches(hwnd: usize, revision: usize, tab: usize) -> bool {
     let state = *LIVE.lock().unwrap();
-    state.is_some_and(|s| s.hwnd == hwnd && s.revision == revision && can_select(s, tab))
+    state.is_some_and(|s| s.hwnd == hwnd && can_select(s, tab) && s.action_ticket(tab) == revision)
 }
 #[derive(Debug, PartialEq, Eq, Default)]
 struct Changes {
@@ -499,7 +515,7 @@ impl Node {
             PostMessageW(
                 Some(HWND(self.hwnd as _)),
                 msg,
-                WPARAM(s.revision),
+                WPARAM(s.action_ticket(tab)),
                 LPARAM(tab as isize),
             )
         }
@@ -636,6 +652,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    static LIVE_TEST: Mutex<()> = Mutex::new(());
     static FOCUS_DISPATCHED: AtomicUsize = AtomicUsize::new(0);
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::Com::*;
@@ -696,6 +713,60 @@ mod tests {
             close(hwnd.0 as usize);
         }
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+
+    #[test]
+    fn adjacent_accessibility_requests_survive_focus_and_selection_changes() {
+        let _guard = LIVE_TEST.lock().unwrap();
+        let hwnd = 42;
+        for focus_first in [true, false] {
+            attach(hwnd);
+            publish(hwnd, Some(sample(0)));
+            let token = LIVE.lock().unwrap().unwrap().action_ticket(1);
+            let mut next = sample(0);
+            if focus_first {
+                assert!(focus_request_matches(hwnd, token, 1, hwnd, hwnd));
+                next.focus = Some(1);
+            } else {
+                assert!(request_matches(hwnd, token, 1));
+                next.selected = 1;
+            }
+            publish(hwnd, Some(next));
+            if focus_first {
+                assert!(request_matches(hwnd, token, 1));
+            } else {
+                assert!(focus_request_matches(hwnd, token, 1, hwnd, hwnd));
+            }
+            assert!(!focus_request_matches(hwnd, token, 1, 0, 0));
+            let mut moved = next;
+            moved.bounds[3].x += 20;
+            publish(hwnd, Some(moved));
+            assert!(request_matches(hwnd, token, 1));
+            for invalid in [
+                None,
+                Some(View {
+                    enabled: false,
+                    ..next
+                }),
+                Some({
+                    let mut hidden = next;
+                    hidden.bounds[3] = Bounds::default();
+                    hidden
+                }),
+            ] {
+                let valid = LIVE.lock().unwrap().unwrap().action_ticket(1);
+                publish(hwnd, invalid);
+                assert!(!request_matches(hwnd, valid, 1));
+                publish(hwnd, Some(next));
+                assert!(!request_matches(hwnd, valid, 1));
+            }
+            let valid = LIVE.lock().unwrap().unwrap().action_ticket(1);
+            close(hwnd);
+            attach(hwnd);
+            publish(hwnd, Some(next));
+            assert!(!request_matches(hwnd, valid, 1));
+            close(hwnd);
+        }
     }
 
     #[test]
@@ -935,12 +1006,12 @@ mod tests {
             off.bounds[4] = Bounds::default();
             publish(hwnd, Some(off));
             assert!(item.Select().is_err());
-            let stale = LIVE.lock().unwrap().unwrap().revision;
+            let stale = LIVE.lock().unwrap().unwrap().action_ticket(2);
             assert!(!focus_request_matches(hwnd, stale, 2, hwnd, hwnd));
             publish(hwnd, Some(sample(2)));
-            assert!(!request_matches(hwnd, stale, 0));
-            assert!(!focus_request_matches(hwnd, stale, 0, hwnd, hwnd));
-            let current = LIVE.lock().unwrap().unwrap().revision;
+            assert!(!request_matches(hwnd, stale, 2));
+            assert!(!focus_request_matches(hwnd, stale, 2, hwnd, hwnd));
+            let current = LIVE.lock().unwrap().unwrap().action_ticket(0);
             assert!(focus_request_matches(hwnd, current, 0, hwnd, hwnd));
             assert!(!focus_request_matches(hwnd, current, 0, 0, hwnd));
             assert!(!focus_request_matches(hwnd, current, 0, hwnd, 0));
@@ -951,6 +1022,7 @@ mod tests {
     }
     #[test]
     fn accessibility_hidden_client_selects_tabs() {
+        let _guard = LIVE_TEST.lock().unwrap();
         unsafe {
             let class = windows_core::w!("GVK_UIA_SelectTest");
             let instance = HINSTANCE(GetModuleHandleW(std::ptr::null()));

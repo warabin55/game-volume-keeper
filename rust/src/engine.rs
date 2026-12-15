@@ -248,17 +248,24 @@ struct Stream {
     cal: SessionCalibrator,
 }
 impl Stream {
-    fn new(s: &AudioSession, target: f64, total: usize, floor: f32) -> Result<Self, String> {
-        let cap = Capture::new(s.pid)?;
+    fn new(
+        s: &AudioSession,
+        target: f64,
+        total: usize,
+        floor: f32,
+    ) -> Result<Option<Self>, String> {
+        let Some(cap) = Capture::new(s.pid)? else {
+            return Ok(None);
+        };
         let meter = LoudnessMeter::new(cap.sample_rate(), cap.channels(), cap.channel_mask())?;
-        Ok(Self {
+        Ok(Some(Self {
             key: s.key.clone(),
             pid: s.pid,
             cap,
             pcm: Vec::new(),
             meter,
             cal: SessionCalibrator::new(target, total, floor),
-        })
+        }))
     }
     fn levels(&mut self, target: f64, total: usize, floor: f32) -> Result<Vec<f64>, String> {
         self.cap.read_into(&mut self.pcm)?;
@@ -1909,10 +1916,11 @@ impl Controller {
                     self.guard.remove(&p);
                 }
                 match Stream::new(s, target, total, self.cfg.min_volume) {
-                    Ok(st) => {
+                    Ok(Some(st)) => {
                         self.retry.remove(&p);
                         self.streams.insert(p.clone(), st);
                     }
+                    Ok(None) => continue,
                     Err(e) => {
                         self.status = e;
                         self.retry
