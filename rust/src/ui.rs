@@ -1,6 +1,7 @@
 //! Native Windows UI. Only the message thread owns windows; all mixer work is
 //! performed by the engine. Drawing and hit testing use the same DIP layout.
 use crate::engine::{Command, View};
+use crate::view_mailbox::ViewReceiver;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::{
     cell::{Cell, RefCell},
@@ -173,7 +174,7 @@ fn removal_still_current(request: &Removal, view: &View, tab: usize, selected: &
 struct Ui {
     hwnd: HWND,
     popup: HWND,
-    rx: Receiver<View>,
+    rx: ViewReceiver,
     tx: Sender<Command>,
     view: Option<View>,
     initial_view: Option<View>,
@@ -667,7 +668,7 @@ fn observe_provisional_view(ready: &mut bool, view: &View, mark_ready: impl FnOn
     *ready && view.activated
 }
 
-fn newest_view(rx: &Receiver<View>, mut next: Option<View>) -> Result<Option<View>, TryRecvError> {
+fn newest_view(rx: &ViewReceiver, mut next: Option<View>) -> Result<Option<View>, TryRecvError> {
     loop {
         match rx.try_recv() {
             Ok(v) => next = Some(v),
@@ -3757,7 +3758,7 @@ fn prepare_then_wait<T>(
 }
 
 pub fn run(
-    rx: Receiver<View>,
+    rx: ViewReceiver,
     tx: Sender<Command>,
     finished: Receiver<()>,
     background: bool,
@@ -4164,7 +4165,7 @@ mod tests {
 
     #[test]
     fn post_commit_keeps_healthy_view_without_duplicate_publication() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::view_mailbox::mailbox();
         let view = View {
             healthy: true,
             armed: true,
@@ -4175,7 +4176,7 @@ mod tests {
             status: "new".into(),
             ..view.clone()
         };
-        tx.send(later.clone()).unwrap();
+        assert_eq!(tx.publish(&later), crate::view_mailbox::Publish::Published);
         assert_eq!(newest_view(&rx, Some(view)), Ok(Some(later)));
         assert_eq!(newest_view(&rx, None), Ok(None));
     }

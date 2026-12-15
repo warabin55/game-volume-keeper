@@ -9,11 +9,12 @@ use crate::{
     capture::Capture,
     config::{self, GameSettings, Settings, normalize_path},
     dsp::{LoudnessMeter, SessionCalibrator},
+    view_mailbox::{Publish, ViewSender},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -2280,7 +2281,7 @@ pub fn run(
     path: PathBuf,
     armed: bool,
     cmd: Receiver<Command>,
-    view: Sender<View>,
+    view: ViewSender,
 ) -> Result<(), String> {
     let mut provisional = crate::update_install::is_provisional();
     let mut state = Controller {
@@ -2471,11 +2472,14 @@ pub fn run(
             let mut next = state.view(&sessions, &fg);
             next.healthy = healthy;
             next.activated = !provisional;
-            if last.as_ref() != Some(&next) {
+            if view.has_pending_ready() || last.as_ref() != Some(&next) {
                 // Main drops the view receiver before enqueueing Shutdown.
                 // Still drain commands in order, or exit if command senders disconnect.
-                publish_view = view.send(next.clone()).is_ok();
-                last = Some(next);
+                match view.publish(&next) {
+                    Publish::Published => last = Some(next),
+                    Publish::Busy => {}
+                    Publish::Closed => publish_view = false,
+                }
             }
             publish_at = now + Duration::from_millis(150);
         }
@@ -2978,7 +2982,7 @@ mod tests {
         let dir = fixture_dir();
         let path = dir.join("config.json");
         let (tx, rx) = std::sync::mpsc::channel();
-        let (view, views) = std::sync::mpsc::channel();
+        let (view, views) = crate::view_mailbox::mailbox();
         drop(views);
         for n in 0..80 {
             tx.send(Command::SetGlobalTarget(

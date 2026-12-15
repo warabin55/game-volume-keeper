@@ -26,6 +26,8 @@ mod update;
 mod update_download;
 #[cfg(windows)]
 mod update_install;
+#[cfg(windows)]
+mod view_mailbox;
 
 #[cfg(windows)]
 mod app {
@@ -288,7 +290,7 @@ mod app {
         let path = config::default_path();
         let _settings_lock = config::lock_directory(&path)?;
         let (command_tx, command_rx) = mpsc::channel();
-        let (view_tx, view_rx) = mpsc::channel();
+        let (view_tx, view_rx) = crate::view_mailbox::mailbox();
         let (finished_tx, finished_rx) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("gvk-rust-wasapi".into())
