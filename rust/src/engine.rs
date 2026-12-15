@@ -573,6 +573,7 @@ impl Controller {
         if !unlock && (target - self.cfg.target_lufs).abs() < f64::EPSILON {
             return;
         }
+        let effective_changed = (target - self.cfg.target_lufs).abs() >= f64::EPSILON;
         self.cfg.target_lufs = target;
         if unlock {
             self.allowed_raise.retain(|key, _| {
@@ -591,6 +592,15 @@ impl Controller {
                 || (!unlock && self.cfg.games[&path].target_lufs.is_some())
             {
                 continue;
+            }
+            if effective_changed
+                && self.cfg.games[&path].target_lufs.is_none()
+                && let Some(pid) = self.hotkey_measurement_pid(&path, None)
+            {
+                self.feedback(pid, "再計測を中止しました（目標音量が変更されました）");
+                // A pinned game skips recalculation, but its manual measurement
+                // still holds a calibration created for the previous target.
+                self.clear_request(&path);
             }
             self.recalculate(&path, unlock);
         }
@@ -691,6 +701,21 @@ impl Controller {
             .as_ref()
             .map_or(1, |(n, _, _)| n.wrapping_add(1));
         self.foreground_feedback = Some((serial, pid, message));
+    }
+
+    fn hotkey_measurement_pid(&self, path: &str, key: Option<&str>) -> Option<u32> {
+        if let Some((pid, owner, _)) = self.scoped_remeasure.get(path)
+            && key.is_none_or(|key| owner == key)
+            && self.pending_hotkey.contains(path)
+        {
+            return Some(*pid);
+        }
+        self.pending_volume_feedback
+            .iter()
+            .find_map(|(owner, candidate)| {
+                (candidate.path == path && candidate.hotkey && key.is_none_or(|key| owner == key))
+                    .then_some(candidate.pid)
+            })
     }
 
     fn result_feedback(&mut self, pid: u32, hotkey: bool, message: impl Into<String>) {
@@ -1399,6 +1424,14 @@ impl Controller {
                 self.pending_undo.remove(&s.key);
                 self.remeasure_queue.retain(|request| request.key != s.key);
                 self.session_override.remove(&s.key);
+                if self
+                    .scoped_remeasure
+                    .get(&path)
+                    .is_some_and(|(_, key, _)| *key == s.key)
+                    && let Some(pid) = self.hotkey_measurement_pid(&path, Some(&s.key))
+                {
+                    self.feedback(pid, "再計測を中止しました（Windows 音量ミキサーで変更）");
+                }
                 if let Some(candidate) = self.pending_volume_feedback.remove(&s.key) {
                     self.result_feedback(
                         candidate.pid,
@@ -3496,6 +3529,53 @@ mod tests {
         c.apply(&m, &mut ss, &fg(), false);
         assert!(!ss[0].muted);
         assert_eq!(*m.mutes.borrow(), vec![true, false]);
+    }
+
+    #[test]
+    fn foreground_remeasure_reports_external_change_only_for_its_owner() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let mut ss = [session("a", false), session("b", false)];
+        ss[1].pid = ss[0].pid + 1;
+        c.apply(&Mock::default(), &mut ss, &fg(), false);
+        c.change(Command::RemeasureForeground(ss[0].pid), &ss);
+        ss[1].volume = 0.4;
+        c.scanned(&ss);
+        assert!(c.scoped_remeasure.contains_key(&p));
+        assert!(c.foreground_feedback.is_none());
+        ss[0].volume = 0.3;
+        c.scanned(&ss);
+        assert!(!c.scoped_remeasure.contains_key(&p));
+        let (serial, pid, message) = c.foreground_feedback.clone().unwrap();
+        assert_eq!(pid, ss[0].pid);
+        assert!(message.contains("Windows 音量ミキサー"));
+        c.scanned(&ss);
+        c.apply(&Mock::default(), &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.3);
+        assert_eq!(c.foreground_feedback.unwrap().0, serial);
+    }
+
+    #[test]
+    fn foreground_remeasure_reports_only_changed_effective_target_even_when_pinned() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let ss = [session("a", false)];
+        let g = c.cfg.games.get_mut(&p).unwrap();
+        g.target_lufs = Some(-40.);
+        g.manual_volume = Some(0.5);
+        c.change(Command::RemeasureForeground(ss[0].pid), &ss);
+        c.global_target(-42., false);
+        assert!(c.scoped_remeasure.contains_key(&p));
+        assert!(c.foreground_feedback.is_none());
+        c.cfg.games.get_mut(&p).unwrap().target_lufs = None;
+        c.global_target(-43., false);
+        assert!(!c.scoped_remeasure.contains_key(&p));
+        let (serial, pid, message) = c.foreground_feedback.clone().unwrap();
+        assert_eq!(pid, ss[0].pid);
+        assert!(message.contains("目標"));
+        c.global_target(-43., false);
+        assert_eq!(c.foreground_feedback.unwrap().0, serial);
+        assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
     }
 
     #[test]

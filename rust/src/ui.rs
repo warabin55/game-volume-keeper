@@ -339,6 +339,10 @@ fn selected_volume(rows: &[Entry], selected: &[String], preferred: &str) -> Opti
         .or_else(|| selected.iter().rev().find_map(|key| volume(key)))
 }
 
+fn keyboard_selection_volume(rows: &[Entry], selected: &[String], row: &Entry, tab: usize) -> i32 {
+    selected_volume(rows, selected, &row.key).unwrap_or_else(|| manual_default(tab))
+}
+
 fn rendered_row(displayed: &[(usize, String)], rows: &[Entry], index: usize) -> Option<usize> {
     let (_, key) = displayed.iter().find(|(i, _)| *i == index)?;
     rows.iter().position(|row| row.key == *key)
@@ -2361,13 +2365,13 @@ impl Ui {
                         data.iter()
                             .position(|r| Some(&r.key) == self.anchor.as_ref()),
                     );
-                    self.current = row.volume;
                     self.anchor = Some(data[j].key.clone());
                     self.selected = data[span].iter().map(|r| r.key.clone()).collect();
+                    self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 } else if !pressed(VK_CONTROL) {
-                    self.current = row.volume;
                     self.anchor = Some(row.key.clone());
                     self.selected = vec![row.key.clone()];
+                    self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 }
             }
             _ => return,
@@ -4164,6 +4168,16 @@ mod tests {
             assert!(!row_eligible(&view, true, unverified, action));
         }
         assert!(row_eligible(&view, true, verified, Action::Enable));
+        let mixed = ["verified".to_owned(), "unverified".to_owned()];
+        assert_eq!(keyboard_selection_volume(&rows, &mixed, unverified, 0), 25);
+        assert_eq!(
+            keyboard_selection_volume(&rows, &mixed[..1], verified, 0),
+            25
+        );
+        assert_eq!(
+            keyboard_selection_volume(&rows, &mixed[1..], unverified, 0),
+            manual_default(0)
+        );
         assert_eq!(
             selected_volume(
                 &rows,

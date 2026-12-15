@@ -1308,11 +1308,21 @@ mod tests {
             competing.env("GVK_RUST_TEST_COMPETITOR", "1");
             assert!(competing.status().unwrap().success());
             if env::var_os("GVK_RUST_TEST_LATE_ACK").is_some() {
+                // The outer test must acquire a handle to this exact helper
+                // before releasing the deliberately delayed acknowledgement.
+                fs::write(
+                    dir.join("helper-identity"),
+                    format!(
+                        "{} {}",
+                        pending.child.id(),
+                        created(pending.child.as_raw_handle()).unwrap()
+                    ),
+                )
+                .unwrap();
                 assert_eq!(
                     pending.request().unwrap_err().kind(),
                     io::ErrorKind::TimedOut
                 );
-                fs::write(dir.join("ack-release"), []).unwrap();
                 return; // Clean normal exit, without authorizing the update.
             }
             pending.request().unwrap();
@@ -1337,13 +1347,25 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let done = dir.join("done");
-        let start = Instant::now();
-        while !done.exists() && start.elapsed() < Duration::from_secs(15) {
-            thread::sleep(PAUSE);
-        }
-        assert_eq!(fs::read_to_string(done).unwrap(), "unchanged");
+        let identity = fs::read_to_string(dir.join("helper-identity")).unwrap();
+        let (pid, birth) = identity.split_once(' ').unwrap();
+        let helper = owned(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid.parse().unwrap(),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            created(helper.as_raw_handle()).unwrap(),
+            birth.parse::<u64>().unwrap()
+        );
+        fs::write(dir.join("ack-release"), []).unwrap();
+        assert_eq!(wait_for_exit(helper.as_raw_handle(), 15000).unwrap(), 0);
+        assert_eq!(fs::read_to_string(dir.join("done")).unwrap(), "unchanged");
         assert_eq!(hash_file(&target).unwrap(), old);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
