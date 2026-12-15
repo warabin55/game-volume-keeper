@@ -80,6 +80,37 @@ enum Action {
     AddIgnore,
     DelIgnore,
 }
+fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<Action> {
+    use Action::*;
+    match focus {
+        Some(
+            Row(_)
+            | Rule(_, _)
+            | Slider(2)
+            | JumpToLive
+            | ShowExcluded
+            | Enable
+            | Mute
+            | Measure
+            | Undo
+            | Remove
+            | Ignore
+            | Unlock
+            | Reference
+            | Set
+            | Prev
+            | Next
+            | HideIgnored
+            | AutoDirs
+            | AddDir
+            | DelDir
+            | Steam
+            | AddIgnore
+            | DelIgnore,
+        ) => Some(Tab(destination)),
+        _ => focus,
+    }
+}
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
@@ -2427,7 +2458,10 @@ impl Ui {
                 self.set_focus(Some(Action::Tab(next)));
                 self.action(Action::Tab(next));
             }
-            Some(Action::Rule(group, i)) => {
+            Some(a @ Action::Rule(group, i)) => {
+                if self.tab != 2 || !self.hits.iter().any(|(_, action)| *action == a) {
+                    return;
+                }
                 let items = if group == 0 {
                     &v.settings.game_dirs
                 } else {
@@ -2808,8 +2842,9 @@ impl Ui {
                 self.selected.clear();
                 self.top = 0;
                 self.anchor = None;
-                if matches!(self.focus, Some(Row(_))) {
-                    self.set_focus(Some(Tab(i)));
+                let focus = tab_focus_after_switch(self.focus, i);
+                if focus != self.focus {
+                    self.set_focus(focus);
                 }
                 self.current = manual_default(i);
             }
@@ -5259,6 +5294,17 @@ mod tests {
         assert!(!inside(&rect(5, 5, 10, 10), 15, 10));
         assert!(inside(&rect(15, 5, 10, 10), 15, 10));
     }
+    #[test]
+    fn tab_switch_drops_old_page_focus_but_keeps_common_and_explicit_tab_focus() {
+        use Action::*;
+        for old in [Rule(0, 0), Rule(1, 0), Row(0), Slider(2), DelIgnore, Set] {
+            assert_eq!(tab_focus_after_switch(Some(old), 0), Some(Tab(0)));
+        }
+        for old in [None, Some(Tips), Some(Slider(0)), Some(Tab(1))] {
+            assert_eq!(tab_focus_after_switch(old, 2), old);
+        }
+    }
+
     #[test]
     fn tabs_preserve_game_defaults_and_exclusion() {
         let mut v = View::default();

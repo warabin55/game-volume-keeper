@@ -802,12 +802,22 @@ impl Controller {
         ss: &[AudioSession],
     ) -> Option<RemeasureBlock> {
         let path = normalize_path(&s.exe_path);
+        self.session_remeasure_block_for(s, ss, &path, || excluded(&self.cfg, &path))
+    }
+
+    fn session_remeasure_block_for(
+        &self,
+        s: &AudioSession,
+        ss: &[AudioSession],
+        path: &str,
+        is_excluded: impl FnOnce() -> bool,
+    ) -> Option<RemeasureBlock> {
         if !self.armed || self.cfg.bypass || !self.cfg.level_setup_completed {
             Some(RemeasureBlock::Paused)
         } else if !controllable(s)
             || !s.active
-            || excluded(&self.cfg, &path)
-            || !self.cfg.games.get(&path).is_some_and(|g| g.enabled)
+            || is_excluded()
+            || !self.cfg.games.get(path).is_some_and(|g| g.enabled)
         {
             Some(RemeasureBlock::Unavailable)
         } else if s.volume <= 0. {
@@ -1326,7 +1336,17 @@ impl Controller {
         self.active_endpoint_catalog = catalog;
     }
 
+    #[cfg(test)]
     fn scanned_with_coverage(&mut self, ss: &[AudioSession], complete: &HashSet<String>) {
+        self.observe_sessions(ss, complete, true);
+    }
+
+    fn observe_sessions(
+        &mut self,
+        ss: &[AudioSession],
+        complete: &HashSet<String>,
+        fresh_catalog: bool,
+    ) {
         if !self.armed {
             return;
         }
@@ -1346,7 +1366,8 @@ impl Controller {
             );
         }
         let known_endpoints = self.active_endpoint_catalog.as_ref();
-        let complete_inventory = known_endpoints.is_some_and(|ids| ids.is_subset(complete));
+        let complete_inventory =
+            fresh_catalog && known_endpoints.is_some_and(|ids| ids.is_subset(complete));
         self.session_devices
             .retain(|key, (device, seen, path, _, active)| {
                 live.contains(key)
@@ -2164,6 +2185,16 @@ impl Controller {
     }
 
     fn view(&self, ss: &[AudioSession], fg: &Foreground) -> View {
+        let excludes: HashSet<_> = self
+            .cfg
+            .exclude_exes
+            .iter()
+            .map(|p| normalize_path(p))
+            .collect();
+        let is_excluded = |p: &str| {
+            excludes.contains(p) || excludes.contains(p.rsplit('\\').next().unwrap_or(""))
+        };
+        let mut game_blocks = HashMap::new();
         let mut v = View {
             settings: self.cfg.clone(),
             foreground_feedback: self.foreground_feedback.clone(),
@@ -2174,7 +2205,7 @@ impl Controller {
                     self.armed
                         && !self.cfg.bypass
                         && self.cfg.level_setup_completed
-                        && !excluded(&self.cfg, &path)
+                        && !is_excluded(&path)
                         && self.cfg.games.get(&path).is_some_and(|g| g.enabled)
                         && self.undo_baseline(s, &path).is_some()
                 })
@@ -2189,7 +2220,8 @@ impl Controller {
                         && !self.cfg.bypass
                         && self.cfg.level_setup_completed
                         && g.enabled
-                        && !excluded(&self.cfg, p)
+                        && !is_excluded(p)
+                        && self.undo.contains_key(*p)
                         && ss.iter().any(|s| self.undo_baseline(s, p).is_some())
                 })
                 .map(|(p, _)| p.clone())
@@ -2231,8 +2263,7 @@ impl Controller {
         for s in ss.iter().filter(|s| valid(s)) {
             let p = normalize_path(&s.exe_path);
             let g = self.cfg.games.get(&p);
-            let enabled =
-                controllable(s) && g.is_some_and(|g| g.enabled) && !excluded(&self.cfg, &p);
+            let enabled = controllable(s) && g.is_some_and(|g| g.enabled) && !is_excluded(&p);
             let target_lufs = g
                 .and_then(|g| g.target_lufs)
                 .unwrap_or(self.cfg.target_lufs);
@@ -2255,10 +2286,25 @@ impl Controller {
                     waiting: None,
                 });
             }
-            let remeasure_block = self
-                .session_remeasure_block(s, ss)
-                .map(RemeasureBlock::message);
             let exact = controllable(s);
+            let block = self.session_remeasure_block_for(s, ss, &p, || is_excluded(&p));
+            if exact && s.active && g.is_some() {
+                let reason = game_blocks
+                    .entry(p.clone())
+                    .or_insert(Some(RemeasureBlock::Unavailable));
+                match block {
+                    None => *reason = None,
+                    Some(block)
+                        if reason.is_some()
+                            && (!matches!(block, RemeasureBlock::Zero)
+                                || matches!(reason, Some(RemeasureBlock::Unavailable))) =>
+                    {
+                        *reason = Some(block)
+                    }
+                    _ => {}
+                }
+            }
+            let remeasure_block = block.map(RemeasureBlock::message);
             let session_fixed = exact && self.session_override.contains_key(&s.key);
             let session_reason = if exact && self.pending_volume_feedback.contains_key(&s.key) {
                 Some("計測完了・音量を反映中".into())
@@ -2292,7 +2338,11 @@ impl Controller {
             });
         }
         for path in self.cfg.games.keys() {
-            if let Some(reason) = self.game_remeasure_block(path, ss) {
+            if let Some(reason) = game_blocks
+                .get(path)
+                .copied()
+                .unwrap_or(Some(RemeasureBlock::Unavailable))
+            {
                 v.game_remeasure_block
                     .insert(path.clone(), reason.message());
             }
@@ -2383,10 +2433,50 @@ impl Controller {
     }
 }
 
+struct ObservedScan {
+    sessions: Vec<AudioSession>,
+    complete: HashSet<String>,
+    catalog: Option<HashSet<String>>,
+    uncertainty: HashSet<Option<u32>>,
+    fresh_catalog: bool,
+}
+
+impl ObservedScan {
+    fn collect(audio: &mut AudioBackend, fresh_catalog: bool) -> Result<Self, String> {
+        let (sessions, complete) = if fresh_catalog {
+            audio.scan_fresh_with_coverage()?
+        } else {
+            audio.scan_with_coverage()?
+        };
+        Ok(Self {
+            sessions,
+            complete,
+            catalog: audio.authoritative_active_endpoint_ids(),
+            uncertainty: audio.capture_uncertainty.clone(),
+            fresh_catalog,
+        })
+    }
+
+    fn observe(self, state: &mut Controller) -> (Vec<AudioSession>, HashSet<String>, bool) {
+        state.active_endpoint_catalog = self.catalog;
+        state.capture_uncertainty = self.uncertainty;
+        if state.active_endpoint_catalog.is_none() {
+            state.capture_uncertainty.insert(None);
+        }
+        let complete_inventory = self.fresh_catalog
+            && state
+                .active_endpoint_catalog
+                .as_ref()
+                .is_some_and(|ids| ids.is_subset(&self.complete));
+        state.observe_sessions(&self.sessions, &self.complete, self.fresh_catalog);
+        (self.sessions, self.complete, complete_inventory)
+    }
+}
+
 fn restore_on_exit<M: Mixer>(
     state: &mut Controller,
     mixer: &mut M,
-    mut scan: impl FnMut(&mut M) -> Result<(Vec<AudioSession>, HashSet<String>), String>,
+    mut scan: impl FnMut(&mut M) -> Result<ObservedScan, String>,
 ) -> Result<(), String> {
     if !state.armed {
         return Ok(());
@@ -2398,8 +2488,8 @@ fn restore_on_exit<M: Mixer>(
             std::thread::sleep(Duration::from_millis(80));
         }
         match scan(mixer) {
-            Ok((mut fresh, complete)) => {
-                state.scanned_with_coverage(&fresh, &complete);
+            Ok(observation) => {
+                let (mut fresh, complete, _) = observation.observe(state);
                 state.status.clear();
                 state.apply(mixer, &mut fresh, &Foreground::default(), true);
                 let unresolved =
@@ -2513,30 +2603,27 @@ pub fn run(
         if now >= scan_at {
             // Narrow the inventory-staleness window while explicitly measuring.
             // An output can still start between this scan and the end of capture.
-            let scan = if state.remeasure.is_empty() && state.pending_volume_feedback.is_empty() {
-                audio.scan_with_coverage()
-            } else {
-                audio.scan_fresh_with_coverage()
-            };
+            let fresh = !state.remeasure.is_empty() || !state.pending_volume_feedback.is_empty();
+            let scan = ObservedScan::collect(&mut audio, fresh).and_then(|scan| {
+                let external_change = !state.cfg.bypass
+                    && scan.sessions.iter().any(|s| {
+                        state
+                            .applied
+                            .get(&s.key)
+                            .is_some_and(|v| !same_mixer_volume(*v, s.volume))
+                    });
+                if !fresh && external_change {
+                    // Re-read both the endpoints and the exact mixer observations
+                    // before promoting a session edit to persistent game settings.
+                    ObservedScan::collect(&mut audio, true)
+                } else {
+                    Ok(scan)
+                }
+            });
             match scan {
-                Ok((ss, complete)) => {
-                    sessions = ss;
-                    state.active_endpoint_catalog = audio.authoritative_active_endpoint_ids();
-                    state
-                        .capture_uncertainty
-                        .clone_from(&audio.capture_uncertainty);
-                    if state.active_endpoint_catalog.is_none() {
-                        state.capture_uncertainty.insert(None);
-                    }
-                    // Require a fresh, authoritative endpoint catalog. An unrelated
-                    // unreadable session doesn't invalidate the exact mixer handle;
-                    // known active outputs missing from this snapshot are checked at commit.
-                    confirmed_coverage = state.active_endpoint_catalog.is_some();
-                    complete_inventory = state
-                        .active_endpoint_catalog
-                        .as_ref()
-                        .is_some_and(|active| active.is_subset(&complete));
-                    state.scanned_with_coverage(&sessions, &complete);
+                Ok(observation) => {
+                    confirmed_coverage = observation.fresh_catalog && observation.catalog.is_some();
+                    (sessions, _, complete_inventory) = observation.observe(&mut state);
                     healthy = true;
                 }
                 Err(e) => {
@@ -2648,7 +2735,9 @@ pub fn run(
         }
     }
     finish_shutdown(saver, &mut state, |state| {
-        restore_on_exit(state, &mut audio, AudioBackend::scan_with_coverage)
+        restore_on_exit(state, &mut audio, |audio| {
+            ObservedScan::collect(audio, true)
+        })
     })
 }
 
@@ -3628,12 +3717,75 @@ mod tests {
             }
             let mut current = session("a", false);
             current.volume = 0.27;
-            Ok((vec![current], HashSet::from(["device".into()])))
+            Ok(ObservedScan {
+                sessions: vec![current],
+                complete: HashSet::from(["device".into()]),
+                catalog: Some(HashSet::from(["device".into()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog: true,
+            })
         })
         .unwrap();
         assert_eq!(calls, 2);
         assert!(m.volumes.borrow().is_empty());
     }
+    #[test]
+    fn external_volume_is_game_wide_only_with_fresh_complete_inventory() {
+        for (fresh_catalog, complete_other, expect_global) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            c.applied.insert("a".into(), 0.9);
+            let mut a = session("a", false);
+            a.volume = 0.27;
+            let mut complete = HashSet::from(["device".into()]);
+            if complete_other {
+                complete.insert("other".into());
+            }
+            ObservedScan {
+                sessions: vec![a],
+                complete,
+                catalog: Some(HashSet::from(["device".into(), "other".into()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog,
+            }
+            .observe(&mut c);
+            assert_eq!(
+                c.cfg.games[&path].manual_volume,
+                expect_global.then_some(0.27)
+            );
+            assert_eq!(
+                c.session_override.get("a").copied(),
+                (!expect_global).then_some(0.27)
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_uses_catalog_from_same_scan_as_session_coverage() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        c.active_endpoint_catalog = Some(HashSet::from(["device".into()]));
+        c.applied.insert("a".into(), 0.9);
+        let mut a = session("a", false);
+        a.volume = 0.27;
+        restore_on_exit(&mut c, &mut Mock::default(), |_| {
+            Ok(ObservedScan {
+                sessions: vec![a.clone()],
+                complete: HashSet::from(["device".into()]),
+                catalog: Some(HashSet::from(["device".into(), "other".into()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog: true,
+            })
+        })
+        .unwrap();
+        assert_eq!(c.cfg.games[&path].manual_volume, None);
+        assert_eq!(c.session_override.get("a").copied(), Some(0.27));
+    }
+
     #[test]
     fn shutdown_refuses_stale_snapshot_when_scan_fails() {
         let mut c = state();
@@ -4509,6 +4661,14 @@ mod tests {
     fn remeasure_view_shares_exact_and_game_eligibility() {
         let mut c = state();
         let path = normalize_path(EXE);
+        let offline = r"c:\offline.exe".to_owned();
+        c.cfg.games.insert(
+            offline.clone(),
+            GameSettings {
+                enabled: true,
+                ..Default::default()
+            },
+        );
         let mut ss = [
             session("a", false),
             session("b", false),
@@ -4517,10 +4677,29 @@ mod tests {
         ss[2].pid += 1;
         ss[2].volume = 0.;
         let v = c.view(&ss, &fg());
+        assert_eq!(
+            v.game_remeasure_block[&offline],
+            RemeasureBlock::Unavailable.message()
+        );
+        assert_eq!(
+            v.sessions
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
         assert!(v.sessions[0].remeasure_block.unwrap().contains("複数"));
         assert!(v.sessions[2].remeasure_block.unwrap().contains("0%"));
         assert!(v.game_remeasure_block[&path].contains("複数"));
         ss.reverse();
+        assert_eq!(
+            c.view(&ss, &fg())
+                .sessions
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b", "a"]
+        );
         assert_eq!(
             c.view(&ss, &fg()).game_remeasure_block[&path],
             v.game_remeasure_block[&path]
