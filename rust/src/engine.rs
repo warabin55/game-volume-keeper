@@ -767,6 +767,16 @@ impl Controller {
                 })
     }
 
+    fn session_only_scope(
+        &self,
+        path: &str,
+        key: &str,
+        live: &[AudioSession],
+        complete_inventory: bool,
+    ) -> bool {
+        !complete_inventory || self.has_same_game_sibling(path, key, live)
+    }
+
     fn uncertain_capture(&self, pid: u32) -> bool {
         self.capture_uncertainty.contains(&None) || self.capture_uncertainty.contains(&Some(pid))
     }
@@ -1302,13 +1312,18 @@ impl Controller {
     }
     #[cfg(test)]
     fn scanned(&mut self, ss: &[AudioSession]) {
-        let complete = self
+        let complete: HashSet<_> = self
             .session_devices
             .values()
             .map(|(id, ..)| id.clone())
             .chain(ss.iter().map(|s| s.device_id.clone()))
             .collect();
+        let catalog = self.active_endpoint_catalog.clone();
+        if catalog.is_none() {
+            self.active_endpoint_catalog = Some(complete.clone());
+        }
         self.scanned_with_coverage(ss, &complete);
+        self.active_endpoint_catalog = catalog;
     }
 
     fn scanned_with_coverage(&mut self, ss: &[AudioSession], complete: &HashSet<String>) {
@@ -1331,6 +1346,7 @@ impl Controller {
             );
         }
         let known_endpoints = self.active_endpoint_catalog.as_ref();
+        let complete_inventory = known_endpoints.is_some_and(|ids| ids.is_subset(complete));
         self.session_devices
             .retain(|key, (device, seen, path, _, active)| {
                 live.contains(key)
@@ -1446,13 +1462,23 @@ impl Controller {
                 self.applied.remove(&s.key);
                 self.allowed_raise.remove(&s.key);
                 self.pending_undo.remove(&s.key);
-                self.remeasure_queue.retain(|request| request.key != s.key);
+                let mut queued_hotkey_pid = None;
+                self.remeasure_queue.retain(|request| {
+                    if request.key != s.key {
+                        return true;
+                    }
+                    if request.hotkey {
+                        queued_hotkey_pid = Some(request.pid);
+                    }
+                    false
+                });
                 self.session_override.remove(&s.key);
+                let active_hotkey_pid = self.hotkey_measurement_pid(&path, Some(&s.key));
                 if self
                     .scoped_remeasure
                     .get(&path)
                     .is_some_and(|(_, key, _)| *key == s.key)
-                    && let Some(pid) = self.hotkey_measurement_pid(&path, Some(&s.key))
+                    && let Some(pid) = active_hotkey_pid
                 {
                     self.feedback(pid, "再計測を中止しました（Windows 音量ミキサーで変更）");
                 }
@@ -1463,10 +1489,15 @@ impl Controller {
                         "音量を反映しませんでした（Windows 音量ミキサーで変更）",
                     );
                 }
+                if active_hotkey_pid.is_none()
+                    && let Some(pid) = queued_hotkey_pid
+                {
+                    self.feedback(pid, "再計測を中止しました（Windows 音量ミキサーで変更）");
+                }
                 if let Some(keys) = self.undo_retry.get_mut(&path) {
                     keys.remove(&s.key);
                 }
-                let has_sibling = self.has_same_game_sibling(&path, &s.key, ss);
+                let session_only = self.session_only_scope(&path, &s.key, ss, complete_inventory);
                 if let Some(g) = self.cfg.games.get_mut(&path).filter(|g| g.enabled) {
                     // The mixer value the user chose is already the intended value.
                     // Do not reverse the duck gain or re-duck it in this chat period.
@@ -1474,7 +1505,7 @@ impl Controller {
                     if self.chat {
                         self.chat_exempt.insert(s.key.clone());
                     }
-                    if has_sibling {
+                    if session_only {
                         self.session_override.insert(s.key.clone(), manual);
                     } else {
                         g.manual_volume = Some(manual);
@@ -1736,9 +1767,8 @@ impl Controller {
             }
             // Incomplete session enumeration can hide a sibling even when the
             // selected exact session and its capture are safe to operate on.
-            let session_only = c.session_only
-                || !complete_inventory
-                || self.has_same_game_sibling(&c.path, &key, ss);
+            let session_only =
+                c.session_only || self.session_only_scope(&c.path, &key, ss, complete_inventory);
             let duck = self.chat && !self.chat_exempt.contains(&key);
             let actual = if duck {
                 ducked_volume(c.volume, self.cfg.chat_factor, self.cfg.min_volume)
@@ -3444,6 +3474,62 @@ mod tests {
             }
             assert_eq!(c.remeasure_queue.take_ready(|_| true).unwrap().key, "b");
             assert!(c.remeasure_queue.take_ready(|_| true).is_none());
+        }
+    }
+
+    #[test]
+    fn r38_external_edit_partial_inventory_stays_session_local() {
+        let mut c = state();
+        let m = Mock::default();
+        let mut a = session("a", false);
+        let mut b = session("b", false);
+        b.device_id = "other".into();
+        b.volume = 0.2;
+        let path = normalize_path(EXE);
+        c.cfg.games.get_mut(&path).unwrap().fixed_volume = Some(0.2);
+        c.active_endpoint_catalog = Some(HashSet::from(["device".into(), "other".into()]));
+        c.apply(&m, std::slice::from_mut(&mut a), &fg(), false);
+        a.volume = 0.8;
+        c.scanned_with_coverage(std::slice::from_ref(&a), &HashSet::from(["device".into()]));
+        let mut ss = [a, b];
+        c.scanned_with_coverage(&ss, &HashSet::from(["device".into(), "other".into()]));
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.8);
+        assert_eq!(ss[1].volume, 0.2);
+        assert_eq!(c.cfg.games[&path].manual_volume, None);
+    }
+
+    #[test]
+    fn r38_external_edit_reports_canceled_queued_hotkey_once() {
+        for hotkey in [false, true] {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            let mut ss = [session("a", false), session("b", false)];
+            ss[0].pid = 73;
+            ss[1].pid = 74;
+            c.scanned(&ss);
+            c.apply(&Mock::default(), &mut ss, &fg(), false);
+            c.remeasure.insert(path.clone());
+            c.scoped_remeasure
+                .insert(path.clone(), (74, "b".into(), true));
+            c.pending_hotkey.insert(path.clone());
+            c.remeasure_queue.push(remeasure_queue::Request {
+                path: path.clone(),
+                pid: 73,
+                key: "a".into(),
+                hotkey,
+                session_only: true,
+            });
+            ss[0].volume = 0.6;
+            c.scanned(&ss);
+            c.scanned(&ss);
+            assert_eq!(
+                c.foreground_feedback.as_ref().map(|(n, pid, _)| (*n, *pid)),
+                hotkey.then_some((1, 73))
+            );
+            assert!(c.remeasure_queue.take_ready(|_| true).is_none());
+            assert_eq!(c.scoped_remeasure[&path].1, "b");
+            assert!(c.remeasure.contains(&path));
         }
     }
 

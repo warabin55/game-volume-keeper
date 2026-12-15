@@ -769,6 +769,77 @@ fn arrow_range(
     (anchor, anchor.min(to)..=anchor.max(to))
 }
 
+fn hotkey_registration(spec: &str, armed: bool, registered: bool) -> (&'static str, u32) {
+    if spec.is_empty() || !armed {
+        ("無効", DIM)
+    } else if registered {
+        ("登録済み", GREEN)
+    } else {
+        ("登録失敗", 0x4444ef)
+    }
+}
+
+fn hotkey_help(i: usize, spec: &str, armed: bool, registered: bool) -> String {
+    format!(
+        "{}ホットキー：{}（{}）",
+        if i == 0 { "雑談" } else { "再計測" },
+        if spec.is_empty() { "なし" } else { spec },
+        hotkey_registration(spec, armed, registered).0
+    )
+}
+
+fn invalid_hotkey_hint(spec: &str) -> &'static str {
+    if spec == "F12" {
+        "F12 は予約キーです。別のキーを押してください。"
+    } else {
+        "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_help_reports_hotkey_registration_state() {
+    for (spec, armed, registered, expected) in [
+        (
+            "Ctrl+Alt+F10",
+            true,
+            true,
+            "雑談ホットキー：Ctrl+Alt+F10（登録済み）",
+        ),
+        (
+            "Ctrl+Alt+F10",
+            true,
+            false,
+            "雑談ホットキー：Ctrl+Alt+F10（登録失敗）",
+        ),
+        (
+            "Ctrl+Alt+F10",
+            false,
+            false,
+            "雑談ホットキー：Ctrl+Alt+F10（無効）",
+        ),
+        ("", true, false, "雑談ホットキー：なし（無効）"),
+    ] {
+        assert_eq!(hotkey_help(0, spec, armed, registered), expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_f12_hint_suggests_a_different_key() {
+    assert_eq!(shortcut("F12"), None);
+    assert_eq!(shortcut("A"), None);
+    assert!(shortcut("F11").is_some());
+    assert_eq!(
+        invalid_hotkey_hint("F12"),
+        "F12 は予約キーです。別のキーを押してください。"
+    );
+    assert_eq!(
+        invalid_hotkey_hint("A"),
+        "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。"
+    );
+}
+
 fn hotkey_name(vk: u32) -> Option<String> {
     let name = match vk {
         8 | 27 => return Some(String::new()),
@@ -1546,14 +1617,10 @@ impl Ui {
             d.btn(k + 281, y + 10, 30, "↺", Reset(i), true);
             let (state, col) = if active {
                 ("入力中", BLUE)
-            } else if self.specs[i].is_empty() || !armed {
-                ("無効", DIM)
-            } else if self.capture.is_some() {
+            } else if !self.specs[i].is_empty() && armed && self.capture.is_some() {
                 ("入力待ち", DIM)
-            } else if self.keys[i] {
-                ("登録済み", GREEN)
             } else {
-                ("登録失敗", 0x4444ef)
+                hotkey_registration(&self.specs[i], armed, self.keys[i])
             };
             d.text(k + 320, y + 10, 65, state, col);
         }
@@ -2495,15 +2562,7 @@ impl Ui {
                             .value(1, 20. * f64::from(cfg.chat_factor).log10())
                     ),
                     Slider(_) => format!("手動音量：{}%", self.current),
-                    Bind(i) => format!(
-                        "{}ホットキー：{}",
-                        if i == 0 { "雑談" } else { "再計測" },
-                        if self.specs[i].is_empty() {
-                            "なし"
-                        } else {
-                            &self.specs[i]
-                        }
-                    ),
+                    Bind(i) => hotkey_help(i, &self.specs[i], v.armed, self.keys[i]),
                     Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
                     Startup => format!("Windows 起動時に自動起動：{}", on(self.autostart)),
                     AllowAutoVolumeIncrease => format!(
@@ -2548,8 +2607,7 @@ impl Ui {
                 if spec.is_empty() || shortcut(&spec).is_some() {
                     self.save_key(i, spec);
                 } else {
-                    self.notice =
-                        "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。".into();
+                    self.notice = invalid_hotkey_hint(&spec).into();
                     self.invalidate();
                 }
             }
