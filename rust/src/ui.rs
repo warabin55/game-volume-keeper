@@ -883,6 +883,7 @@ fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
     match action {
         Action::Measure => can_measure(v, &row.path, live.then_some(row.key.as_str())),
         Action::Undo => can_undo_row(v, live, row),
+        Action::Unlock => !live && !crate::engine::excluded(&v.settings, &row.path),
         Action::Mute if live => v.settings.games.contains_key(&row.path),
         Action::Set if !live => {
             row.enabled && !v.bypass && !crate::engine::excluded(&v.settings, &row.path)
@@ -1771,7 +1772,7 @@ impl Ui {
             };
             for &(s, a, b) in actions {
                 let available = ok && selected.clone().any(|r| row_eligible(v, live, r, a));
-                let label = if a == Measure {
+                let label = if matches!(a, Measure | Unlock) {
                     let (n, total) = selection_eligibility(v, live, a, selected.clone());
                     partial_label(s, n, total)
                 } else {
@@ -4796,6 +4797,38 @@ mod tests {
         assert!(selected_row_command(&v, false, &enabled, Action::Set, 0.5).is_none());
     }
 
+    #[test]
+    fn unlock_eligibility_preserves_excluded_profiles_and_explicit_disabled_unlock() {
+        let mut v = View::default();
+        let a = "a.exe";
+        let b = "b.exe";
+        v.settings.games.insert(a.into(), Default::default());
+        v.settings.games.insert(
+            b.into(),
+            crate::config::GameSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        v.settings.exclude_exes.push(a.into());
+        let rows = entries(&v, 1);
+        let excluded = rows.iter().find(|r| r.path == a).unwrap();
+        assert_eq!(
+            selection_eligibility(&v, false, Action::Unlock, [excluded].into_iter()),
+            (0, 1)
+        );
+        let eligible = rows
+            .iter()
+            .filter(|r| row_eligible(&v, false, r, Action::Unlock));
+        assert_eq!(eligible.map(|r| r.path.as_str()).collect::<Vec<_>>(), [b]);
+        let (n, total) = selection_eligibility(&v, false, Action::Unlock, rows.iter());
+        assert_eq!(partial_label("固定解除", n, total), "固定解除 1/2");
+        v.settings.exclude_exes.clear();
+        assert_eq!(
+            selection_eligibility(&v, false, Action::Unlock, entries(&v, 1).iter()),
+            (2, 2)
+        );
+    }
     fn sample_game(key: &str, enabled: bool, mute: bool) -> Entry {
         Entry {
             actionable: true,

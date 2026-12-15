@@ -1076,13 +1076,22 @@ impl Controller {
             }
             Command::ApplyAll => {
                 self.session_override.retain(|key, volume| {
-                    *volume == 0.
-                        || self
-                            .session_devices
-                            .get(key)
-                            .is_none_or(|(_, _, path, ..)| {
-                                excluded(&self.cfg, path) || !self.cfg.games.contains_key(path)
-                            })
+                    let Some((_, _, path, ..)) = self.session_devices.get(key) else {
+                        return true;
+                    };
+                    if *volume == 0.
+                        || excluded(&self.cfg, path)
+                        || !self.cfg.games.contains_key(path)
+                    {
+                        return true;
+                    }
+                    if self.cfg.games[path].measured_lufs.is_some() {
+                        self.undo_retry
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(key.clone());
+                    }
+                    false
                 });
                 self.global_target(self.cfg.target_lufs, true);
                 return;
@@ -1165,7 +1174,18 @@ impl Controller {
                             .map(|s| &s.key),
                     )
                     .collect();
-                self.session_override.retain(|key, _| !keys.contains(key));
+                self.session_override.retain(|key, _| {
+                    if !keys.contains(key) {
+                        return true;
+                    }
+                    if g.measured_lufs.is_some() {
+                        self.undo_retry
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(key.clone());
+                    }
+                    false
+                });
                 self.allowed_raise.retain(|key, _| !keys.contains(key));
                 self.recalculate(&path, true);
                 return;
@@ -2597,6 +2617,62 @@ mod tests {
         assert_eq!(saved_rx.try_recv(), Ok(-46.));
         assert_eq!(result, Err("restore failure; save failure".into()));
     }
+    #[test]
+    fn unlock_same_remembered_volume_records_real_session_adjustment() {
+        assert_release_pin_undo(false);
+    }
+    #[test]
+    fn apply_all_same_remembered_volume_records_real_session_adjustment() {
+        assert_release_pin_undo(true);
+    }
+    fn assert_release_pin_undo(all: bool) {
+        {
+            let mut c = state();
+            let p = normalize_path(EXE);
+            let mut ss = [
+                session("a", false),
+                session("sibling", false),
+                session("excluded", false),
+            ];
+            ss[1].volume = 0.2;
+            ss[2].exe_path = r"C:\GVKTest\Excluded.exe".into();
+            c.cfg.exclude_exes.push("Excluded.exe".into());
+            let excluded = normalize_path(&ss[2].exe_path);
+            c.cfg.games.insert(excluded, GameSettings::default());
+            c.cfg.target_lufs = 20. * 0.2_f64.log10() - 20.;
+            let g = c.cfg.games.get_mut(&p).unwrap();
+            g.fixed_volume = Some(0.2);
+            g.measured_lufs = Some(-20.);
+            c.scanned(&ss);
+            c.session_override.insert("a".into(), 0.8);
+            c.session_override.insert("excluded".into(), 0.8);
+            c.undo
+                .insert(p.clone(), HashMap::from([("sibling".into(), (0.6, 0.2))]));
+            let m = Mock::default();
+            c.apply(&m, &mut ss, &fg(), false);
+            c.change(
+                if all {
+                    Command::ApplyAll
+                } else {
+                    Command::Unlock(EXE.into())
+                },
+                &ss,
+            );
+            m.fail_volume_once.set(true);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(ss[0].volume, 0.8);
+            assert_eq!(c.undo_baseline(&ss[0], &p), None);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert!(same_mixer_volume(ss[0].volume, 0.2));
+            assert_eq!(c.undo_baseline(&ss[0], &p), Some(0.8), "ApplyAll={all}");
+            assert_eq!(c.undo_baseline(&ss[1], &p), Some(0.6));
+            assert_eq!(c.session_override.get("excluded"), Some(&0.8));
+            c.change(Command::UndoSession("a".into()), &ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(ss[0].volume, 0.8);
+        }
+    }
+
     #[test]
     fn game_adjustment_preserves_sibling_exact_undo() {
         let mut c = state();

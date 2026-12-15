@@ -32,6 +32,8 @@ jobs:
         run: cargo test --locked update_install::tests::isolated_update_and_rollback -- --ignored --exact
       - name: Test expired UI update
         run: cargo test --locked update_install::tests::expired_ui_update_does_not_quit_or_replace_executable -- --ignored --exact
+      - name: Test late updater acknowledgment
+        run: cargo test --locked update_install::tests::late_ack_does_not_replace_on_normal_exit -- --ignored --exact
       - name: Build
         run: cargo build --release --locked
       - name: Package the verified name

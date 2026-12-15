@@ -103,6 +103,7 @@ struct Plan {
     digest: String,
     quit: String,
     quit_ack: String,
+    quit_authorize: String,
     armed: bool,
     background: bool,
 }
@@ -379,6 +380,19 @@ fn signal(token: &str) -> io::Result<()> {
     let name = event_name(token)?;
     unsafe {
         let ev = owned(OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()))?;
+        #[cfg(test)]
+        if let Ok(plan) = env::var(PLAN)
+            && let Ok(plan) = serde_json::from_str::<Plan>(&plan)
+            && token == plan.quit_ack
+            && let Ok(root) = env::var("GVK_RUST_TEST_LATE_ACK")
+        {
+            let path = PathBuf::from(root).join("ack-release");
+            let start = Instant::now();
+            while !path.exists() {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         if SetEvent(ev.as_raw_handle()) == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -434,6 +448,7 @@ pub struct PendingExit {
     quit: String,
     _request: OwnedHandle,
     ack: OwnedHandle,
+    authorize: OwnedHandle,
     helper: PathBuf,
 }
 
@@ -449,7 +464,11 @@ impl PendingExit {
             ensure(
                 self.child.try_wait()?.is_none(),
                 "Update helper already stopped",
-            )
+            )?;
+            if unsafe { SetEvent(self.authorize.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         })();
         if result.is_err() && self.child.try_wait().ok().flatten().is_some() {
             let _ = fs::remove_file(&self.helper);
@@ -471,6 +490,7 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
         token: nonce()?,
         quit: nonce()?,
         quit_ack: nonce()?,
+        quit_authorize: nonce()?,
         digest: digest.to_owned(),
         armed,
         background,
@@ -479,6 +499,7 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
     let ready = event(&plan.token)?;
     let request = event(&plan.quit)?;
     let ack = event(&plan.quit_ack)?;
+    let authorize = event(&plan.quit_authorize)?;
     let mut original = File::open(&paths.target)?;
     write_new(&paths.next, &mut bytes)?;
     if let Err(e) = write_new(&paths.helper, &mut original) {
@@ -502,6 +523,7 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
             quit: plan.quit,
             _request: request,
             ack,
+            authorize,
             helper: paths.helper.clone(),
         })
     };
@@ -684,15 +706,33 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
                 == WAIT_OBJECT_0 + 1,
             "Original app did not request update shutdown in time",
         )?;
-        signal(&plan.quit_ack)
+        let authorize = owned(unsafe {
+            OpenEventW(
+                PROCESS_SYNCHRONIZE,
+                0,
+                event_name(&plan.quit_authorize)?.as_ptr(),
+            )
+        })?;
+        signal(&plan.quit_ack)?;
+        Ok(authorize)
     })();
-    if let Err(e) = approval {
+    let authorize = match approval {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = fs::remove_file(&paths.old);
+            let _ = fs::remove_file(&paths.next);
+            return Err(e);
+        }
+    };
+    let exit = wait_for_exit(handle, 45000);
+    if unsafe { WaitForSingleObject(authorize.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
         let _ = fs::remove_file(&paths.old);
         let _ = fs::remove_file(&paths.next);
-        return Err(e);
+        return Err(io::Error::other(
+            "Original app did not authorize update shutdown",
+        ));
     }
     *handoff = true;
-    let exit = wait_for_exit(handle, 45000);
     drop(parent);
     match exit {
         Ok(0) => {}
@@ -1169,6 +1209,13 @@ mod tests {
                 return;
             }
             let result = dispatch(&[HELPER.into()]).unwrap();
+            if env::var_os("GVK_RUST_TEST_LATE_ACK").is_some() {
+                if let Err(e) = result {
+                    assert!(e.contains("did not authorize"), "{e}");
+                    publish_fixture_done(&dir, "unchanged");
+                }
+                return;
+            }
             if env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some() {
                 assert!(result.unwrap_err().contains("終了コード: 17"));
             } else if env::var_os("GVK_RUST_TEST_FAIL").is_some() {
@@ -1260,11 +1307,43 @@ mod tests {
             let mut competing = command(&exe);
             competing.env("GVK_RUST_TEST_COMPETITOR", "1");
             assert!(competing.status().unwrap().success());
+            if env::var_os("GVK_RUST_TEST_LATE_ACK").is_some() {
+                assert_eq!(
+                    pending.request().unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+                fs::write(dir.join("ack-release"), []).unwrap();
+                return; // Clean normal exit, without authorizing the update.
+            }
             pending.request().unwrap();
             if env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some() {
                 process::exit(17);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "spawns isolated test executables in fresh temporary directories"]
+    fn late_ack_does_not_replace_on_normal_exit() {
+        let dir = temp();
+        let target = dir.join("game-volume-keeper-rust.exe");
+        fs::copy(env::current_exe().unwrap(), &target).unwrap();
+        let old = hash_file(&target).unwrap();
+        assert!(
+            command(&target)
+                .env("GVK_RUST_TEST_ROOT", &dir)
+                .env("GVK_RUST_TEST_LATE_ACK", &dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let done = dir.join("done");
+        let start = Instant::now();
+        while !done.exists() && start.elapsed() < Duration::from_secs(15) {
+            thread::sleep(PAUSE);
+        }
+        assert_eq!(fs::read_to_string(done).unwrap(), "unchanged");
+        assert_eq!(hash_file(&target).unwrap(), old);
     }
 
     #[test]
