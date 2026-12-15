@@ -593,14 +593,25 @@ impl Controller {
             {
                 continue;
             }
-            if effective_changed
-                && self.cfg.games[&path].target_lufs.is_none()
-                && let Some(pid) = self.hotkey_measurement_pid(&path, None)
-            {
-                self.feedback(pid, "再計測を中止しました（目標音量が変更されました）");
-                // A pinned game skips recalculation, but its manual measurement
-                // still holds a calibration created for the previous target.
-                self.clear_request(&path);
+            if effective_changed && self.cfg.games[&path].target_lufs.is_none() {
+                let pid = self.hotkey_measurement_pid(&path, None);
+                // A pinned game skips recalculation. Cancel its old-target work
+                // regardless of origin, including results awaiting a mixer write.
+                // Queued requests have not yet captured a target.
+                if self.remeasure.contains(&path)
+                    || self
+                        .pending_volume_feedback
+                        .values()
+                        .any(|c| c.path == path)
+                {
+                    self.clear_request(&path);
+                    let message = "再計測を中止しました（目標音量が変更されました）";
+                    if let Some(pid) = pid {
+                        self.feedback(pid, message);
+                    } else {
+                        self.status = message.into();
+                    }
+                }
             }
             self.recalculate(&path, unlock);
         }
@@ -3576,6 +3587,60 @@ mod tests {
         c.global_target(-43., false);
         assert_eq!(c.foreground_feedback.unwrap().0, serial);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
+    }
+
+    #[test]
+    fn global_target_invalidates_only_stale_pinned_measurements() {
+        let path = normalize_path(EXE);
+        let ss = [session("a", false)];
+        let mut mismatches = Vec::new();
+        for origin in ["live", "remembered", "awaiting"] {
+            for (individual_target, target, stale) in [
+                (None, -54.5, true),
+                (None, -34.5, false),
+                (Some(-42.), -54.5, false),
+            ] {
+                let mut c = state();
+                c.cfg.target_lufs = -34.5;
+                let game = c.cfg.games.get_mut(&path).unwrap();
+                game.manual_volume = Some(0.2);
+                game.target_lufs = individual_target;
+                match origin {
+                    "live" => c.change(Command::RemeasureSession("a".into()), &ss),
+                    "remembered" => c.change(Command::Remeasure(path.clone()), &ss),
+                    _ => {
+                        c.pending_volume_feedback.insert(
+                            "a".into(),
+                            ScopedCandidate {
+                                path: path.clone(),
+                                pid: ss[0].pid,
+                                session_only: false,
+                                volume: 1.,
+                                expected: ss[0].volume,
+                                lufs: -34.5,
+                                hotkey: false,
+                                deadline: Instant::now() + Duration::from_secs(5),
+                                reported: false,
+                            },
+                        );
+                    }
+                }
+                let outstanding = |c: &Controller| {
+                    c.remeasure.contains(&path) || c.pending_volume_feedback.contains_key("a")
+                };
+                assert!(outstanding(&c), "{origin}: test setup");
+                c.global_target(target, false);
+                if outstanding(&c) == stale {
+                    mismatches.push((origin, individual_target, target));
+                }
+                assert_eq!(c.cfg.games[&path].manual_volume, Some(0.2));
+                assert!(c.foreground_feedback.is_none());
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "stale-target mismatches: {mismatches:?}"
+        );
     }
 
     #[test]

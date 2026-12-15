@@ -98,6 +98,8 @@ thread_local! {
     static UPDATE_CONFIRM: RefCell<Option<UpdateConfirm>> = const { RefCell::new(None) };
     static UPDATE_MODAL: Cell<bool> = const { Cell::new(false) };
     static REMOVAL: RefCell<Option<Removal>> = const { RefCell::new(None) };
+    static ROW_MENU: RefCell<Option<RowMenu>> = const { RefCell::new(None) };
+    static ROW_MENU_MODAL: Cell<bool> = const { Cell::new(false) };
     static REMOVAL_MODAL: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -132,6 +134,37 @@ fn present_update(
     }
 }
 
+struct RowMenu {
+    owner: HWND,
+    point: POINT,
+    tab: usize,
+    selected: Vec<String>,
+    volume: i32,
+    items: Vec<(String, Action, Vec<String>)>,
+}
+
+fn present_row_menu(
+    present: impl FnOnce(&RowMenu) -> Option<usize>,
+    resolve: impl FnOnce(RowMenu, usize),
+) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ROW_MENU_MODAL.with(|busy| busy.set(false));
+        }
+    }
+    if ROW_MENU_MODAL.with(Cell::get) || !STATE.with(|state| state.try_borrow_mut().is_ok()) {
+        return;
+    }
+    let Some(request) = ROW_MENU.with(|pending| pending.borrow_mut().take()) else {
+        return;
+    };
+    ROW_MENU_MODAL.with(|busy| busy.set(true));
+    let _reset = Reset;
+    if let Some(index) = present(&request) {
+        resolve(request, index);
+    }
+}
 struct Removal {
     owner: HWND,
     paths: Vec<String>,
@@ -2898,6 +2931,9 @@ impl Ui {
         self.invalidate();
     }
     fn context(&mut self, lp: isize) {
+        if ROW_MENU_MODAL.with(Cell::get) {
+            return;
+        }
         if dialogs::active() {
             return;
         }
@@ -2947,75 +2983,81 @@ impl Ui {
                 self.anchor = None;
                 self.action(a);
             }
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            use Action::*;
-            let selected = rows.iter().filter(|row| {
-                self.selected.contains(&row.key) && row.actionable && !row.path.is_empty()
-            });
-            let v = self.view.as_ref().expect("armed view");
-            let enable_label = if selection_target_state(v, self.tab == 0, Enable, selected.clone())
-                == Some(true)
-            {
+            self.invalidate();
+            let Some(v) = self.view.as_ref() else { return };
+            let request = RowMenu {
+                owner: self.hwnd,
+                point: pt,
+                tab: self.tab,
+                selected: self.selected.clone(),
+                volume: self.current,
+                items: Self::row_menu_items(v, self.tab, &self.selected, self.current),
+            };
+            ROW_MENU.with(|pending| *pending.borrow_mut() = Some(request));
+        }
+    }
+
+    fn row_menu_items(
+        v: &View,
+        tab: usize,
+        selected_keys: &[String],
+        volume: i32,
+    ) -> Vec<(String, Action, Vec<String>)> {
+        let rows = entries(v, tab);
+        use Action::*;
+        let selected = rows.iter().filter(|row| {
+            selected_keys.contains(&row.key) && row.actionable && !row.path.is_empty()
+        });
+
+        let enable_label =
+            if selection_target_state(v, tab == 0, Enable, selected.clone()) == Some(true) {
                 "有効にする"
             } else {
                 "無効にする"
             };
-            let live = self.tab == 0;
-            let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
-            let mute_label = if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
-                "非アクティブ消音を ON にする"
-            } else {
-                "非アクティブ消音を OFF にする"
-            };
-            let items: &[(&str, Action)] = if self.tab == 0 {
-                &[
-                    ("再計測", Measure),
-                    ("対象に追加", Enable),
-                    ("除外", Ignore),
-                    (mute_label, Mute),
-                ]
-            } else {
-                &[
-                    (enable_label, Enable),
-                    ("再計測", Measure),
-                    ("固定解除", Unlock),
-                    ("現在の手動音量を保存", Set),
-                    (mute_label, Mute),
-                    ("削除", Remove),
-                ]
-            };
-            let selected = rows
-                .iter()
-                .filter(|r| self.selected.contains(&r.key) && r.actionable);
-            for (i, (label, a)) in items.iter().enumerate() {
-                let (count, total) = selection_eligibility(v, live, *a, selected.clone());
-                let flags = if count == 0 { MF_GRAYED } else { MF_STRING };
-                AppendMenuW(
-                    menu,
-                    flags,
-                    i + 1,
-                    wide(&partial_label(label, count, total)).as_ptr(),
-                );
-            }
-            let picked = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            DestroyMenu(menu);
-            if picked > 0
-                && let Some((_, a)) = items.get(picked as usize - 1)
-            {
-                self.action(*a);
-            }
-        }
+        let live = tab == 0;
+        let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
+        let mute_label = if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
+            "非アクティブ消音を ON にする"
+        } else {
+            "非アクティブ消音を OFF にする"
+        };
+        let set_label = format!("手動音量 {volume}% を保存");
+        let items: &[(&str, Action)] = if tab == 0 {
+            &[
+                ("再計測", Measure),
+                ("対象に追加", Enable),
+                ("除外", Ignore),
+                (mute_label, Mute),
+            ]
+        } else {
+            &[
+                (enable_label, Enable),
+                ("再計測", Measure),
+                ("固定解除", Unlock),
+                (&set_label, Set),
+                (mute_label, Mute),
+                ("削除", Remove),
+            ]
+        };
+        let selected = rows
+            .iter()
+            .filter(|r| selected_keys.contains(&r.key) && r.actionable);
+        items
+            .iter()
+            .map(|(label, action)| {
+                let keys: Vec<_> = selected
+                    .clone()
+                    .filter(|row| row_eligible(v, live, row, *action))
+                    .map(|row| row.key.clone())
+                    .collect();
+                (
+                    partial_label(label, keys.len(), selected.clone().count()),
+                    *action,
+                    keys,
+                )
+            })
+            .collect()
     }
     fn tray_icon(&mut self, add: bool) {
         unsafe {
@@ -3701,6 +3743,87 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 MB_OK | MB_ICONINFORMATION,
             );
         });
+        present_row_menu(
+            |request| {
+                UpdateWindow(request.owner);
+                let menu = CreatePopupMenu();
+                if menu.is_null() {
+                    return None;
+                }
+                for (i, (label, _, keys)) in request.items.iter().enumerate() {
+                    AppendMenuW(
+                        menu,
+                        if keys.is_empty() {
+                            MF_GRAYED
+                        } else {
+                            MF_STRING
+                        },
+                        i + 1,
+                        wide(label).as_ptr(),
+                    );
+                }
+                let picked = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    request.point.x,
+                    request.point.y,
+                    0,
+                    request.owner,
+                    null(),
+                );
+                DestroyMenu(menu);
+                (picked as usize).checked_sub(1)
+            },
+            |request, index| {
+                let Some((_, action, keys)) = request.items.get(index) else {
+                    return;
+                };
+                if keys.is_empty() || IsWindow(request.owner) == 0 {
+                    return;
+                }
+                STATE.with(|cell| {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(ui) = state.as_mut().filter(|ui| {
+                        ui.hwnd == request.owner
+                            && ui.ready
+                            && !ui.interactive_exit
+                            && !ui.suppress_exit_warning
+                            && !dialogs::active()
+                            && ui.tab == request.tab
+                            && ui.selected == request.selected
+                            && ui.current == request.volume
+                    }) else {
+                        return;
+                    };
+                    let Ok(next) = newest_view(&ui.rx, ui.initial_view.take()) else {
+                        return;
+                    };
+                    ui.initial_view = next;
+                    let Some(view) = ui.view.as_ref().filter(|v| v.activated && v.armed) else {
+                        return;
+                    };
+                    if Ui::row_menu_items(view, request.tab, &request.selected, request.volume)
+                        != request.items
+                    {
+                        return;
+                    }
+                    if let Some(latest) = ui.initial_view.as_ref()
+                        && (!(latest.activated && latest.armed)
+                            || Ui::row_menu_items(
+                                latest,
+                                request.tab,
+                                &request.selected,
+                                request.volume,
+                            ) != request.items)
+                    {
+                        return;
+                    }
+                    ui.action(*action);
+                });
+            },
+        );
         present_update(
             |request| {
                 let question = format!(
@@ -4087,6 +4210,34 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn row_menu_waits_for_state_release_and_does_not_dispatch_cancel() {
+        ROW_MENU.with(|p| {
+            *p.borrow_mut() = Some(RowMenu {
+                owner: null_mut(),
+                point: POINT::default(),
+                tab: 1,
+                selected: vec!["game".into()],
+                volume: 80,
+                items: vec![],
+            })
+        });
+        STATE.with(|cell| {
+            let _borrow = cell.borrow_mut();
+            present_row_menu(|_| panic!("shown under borrow"), |_, _| unreachable!());
+        });
+        present_row_menu(
+            |request| {
+                assert!(STATE.with(|cell| cell.try_borrow_mut().is_ok()));
+                assert_eq!(request.volume, 80);
+                present_row_menu(|_| panic!("nested menu"), |_, _| unreachable!());
+                None
+            },
+            |_, _| panic!("cancel dispatched"),
+        );
+        assert!(ROW_MENU.with(|pending| pending.borrow().is_none()));
+    }
+
     use super::*;
 
     #[test]
