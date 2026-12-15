@@ -41,17 +41,15 @@ mod app {
     struct Instance(HANDLE);
 
     impl Instance {
-        fn acquire(name: &str) -> Result<Self, String> {
+        fn acquire(name: &str) -> Result<Option<Self>, String> {
             let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
             let raw = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
                 .map_err(|e| format!("Could not create instance lock ({name}): {e}"))?;
             let lock = Self(raw);
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-                return Err(format!(
-                    "Another GameVolumeKeeper instance already holds {name}"
-                ));
+                return Ok(None);
             }
-            Ok(lock)
+            Ok(Some(lock))
         }
     }
 
@@ -88,23 +86,34 @@ mod app {
         if args.len() == 2 && args[0] == "--import-python" {
             return config::import_python(&PathBuf::from(&args[1]), &config::default_path());
         }
-        if args
-            .iter()
-            .any(|arg| arg != "--armed" && arg != "--background")
+        let watchdog = args.len() == 1 && args[0] == "--watchdog";
+        if watchdog && !crate::startup::enabled()? {
+            return Ok(());
+        }
+        if !watchdog
+            && args
+                .iter()
+                .any(|arg| arg != "--armed" && arg != "--background")
         {
             return Err("Usage: game-volume-keeper-rust [--armed] [--background] | --probe | --version | --import-python PATH".into());
         }
-        let armed = args.iter().any(|arg| arg == "--armed");
-        let background = args.iter().any(|arg| arg == "--background");
-        let _lock = match Instance::acquire(RUST_SINGLETON) {
-            Ok(lock) => lock,
-            Err(_) if !armed && !background && ui::signal_existing_window() => return Ok(()),
-            Err(err) => return Err(err),
+        let armed = watchdog
+            || args.iter().any(|arg| arg == "--armed")
+            || (args.is_empty() && crate::startup::enabled().unwrap_or(false));
+        let background = watchdog || args.iter().any(|arg| arg == "--background");
+        let _lock = match Instance::acquire(RUST_SINGLETON)? {
+            Some(lock) => lock,
+            None if watchdog => return Ok(()),
+            None if !background && ui::signal_existing_window() => return Ok(()),
+            None => return Err("Another GameVolumeKeeper Rust instance is already running".into()),
         };
         // The Python tray uses this same mutex. Neither binary can take over or
         // auto-restore a mixer session while its counterpart owns the mutex.
         let _mix_lock = if armed {
-            Some(Instance::acquire(MIXER_SINGLETON)?)
+            Some(
+                Instance::acquire(MIXER_SINGLETON)?
+                    .ok_or("Another GameVolumeKeeper instance already controls the mixer")?,
+            )
         } else {
             None
         };

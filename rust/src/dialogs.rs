@@ -17,6 +17,11 @@ use windows_sys::Win32::{
 };
 
 const WIDTH: i32 = 468;
+const GUIDE_W: i32 = 400;
+const GUIDE_H: i32 = 190;
+const TAIL: i32 = 13;
+const GUIDE_BLUE: u32 = 0xff8d4c;
+const GUIDE_CARD: u32 = 0x2e2522;
 const FG: u32 = 0xfff8f4;
 const DIM: u32 = 0xc2afaa;
 const BLUE: u32 = 0xde6734;
@@ -78,6 +83,7 @@ struct Window {
     page: Page,
     focus: usize,
     pressed: Option<usize>,
+    balloon: Cell<Option<(i32, i32, bool)>>,
 }
 type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
@@ -119,7 +125,7 @@ pub fn tutorial(parent: HWND, chat: &str, remeasure: &str) {
     open(
         parent,
         "チュートリアル",
-        202,
+        GUIDE_H + TAIL,
         Page::Guide {
             step: 0,
             text: steps(chat, remeasure),
@@ -131,12 +137,19 @@ pub fn confirm_close(parent: HWND, autostart: bool) {
 }
 pub fn tutorial_tab() -> Option<usize> {
     WINDOW.with(|w| match &w.try_borrow().ok()?.as_ref()?.page {
-        Page::Guide { step, .. } => Some(if *step < 4 { 0 } else { 2 }),
+        Page::Guide { step, .. } => match step {
+            0 | 2 | 3 => Some(0),
+            4 => Some(2),
+            _ => None,
+        },
         _ => None,
     })
 }
 pub fn anchors(areas: &[RECT; 6]) {
     ANCHORS.set(*areas);
+    follow_guide();
+}
+pub fn follow_guide() {
     WINDOW.with(|state| {
         if let Ok(cell) = state.try_borrow()
             && let Some(window) = cell.as_ref()
@@ -155,13 +168,25 @@ fn scale(x: i32, dpi: i32) -> i32 {
 fn clamp_pos(p: i32, min: i32, max: i32) -> i32 {
     p.min(max).max(min)
 }
-fn work_area(hwnd: HWND) -> RECT {
+fn placement(target: RECT, bounds: RECT, w: i32, h: i32, edge: i32) -> (i32, i32, i32, bool) {
+    let mid = target.left + (target.right - target.left) / 2;
+    let x = clamp_pos(mid - w / 2, bounds.left, bounds.right - w);
+    let below = bounds.bottom - target.bottom >= h
+        || bounds.bottom - target.bottom >= target.top - bounds.top;
+    let y = clamp_pos(
+        if below { target.bottom } else { target.top - h },
+        bounds.top,
+        bounds.bottom - h,
+    );
+    (x, y, clamp_pos(mid - x, edge, w - edge), below)
+}
+fn work_area(monitor: HMONITOR) -> RECT {
     unsafe {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
             return info.rcWork;
         }
         RECT {
@@ -189,21 +214,27 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
         };
         RegisterClassW(&wc);
         let dpi = GetDpiForWindow(parent).max(96);
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let guide = matches!(page, Page::Guide { .. });
+        let style = if guide {
+            WS_POPUP
+        } else {
+            WS_POPUP | WS_CAPTION | WS_SYSMENU
+        };
+        let ex = if guide { WS_EX_TOOLWINDOW } else { 0 };
         let mut rect = RECT {
-            right: scale(WIDTH, dpi as i32),
+            right: scale(if guide { GUIDE_W } else { WIDTH }, dpi as i32),
             bottom: scale(height, dpi as i32),
             ..Default::default()
         };
-        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
+        AdjustWindowRectExForDpi(&mut rect, style, 0, ex, dpi);
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let mut r = RECT::default();
         GetWindowRect(parent, &mut r);
-        let area = work_area(parent);
+        let area = work_area(MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST));
         let x = clamp_pos((r.left + r.right - w) / 2, area.left, area.right - w);
         let y = clamp_pos((r.top + r.bottom - h) / 2, area.top, area.bottom - h);
         let hwnd = CreateWindowExW(
-            0,
+            ex,
             class.as_ptr(),
             wide(title).as_ptr(),
             style,
@@ -219,17 +250,22 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
         if hwnd.is_null() {
             return;
         }
-        DwmSetWindowAttribute(hwnd, 20, (&1i32 as *const i32).cast(), 4);
+        if !guide {
+            DwmSetWindowAttribute(hwnd, 20, (&1i32 as *const i32).cast(), 4);
+        }
         let window = Window {
             parent,
             hwnd,
             page,
             focus: 0,
             pressed: None,
+            balloon: Cell::new(None),
         };
         window.move_guide();
         WINDOW.with_borrow_mut(|w| *w = Some(window));
-        EnableWindow(parent, 0);
+        if !guide {
+            EnableWindow(parent, 0);
+        }
         ShowWindow(hwnd, SW_SHOW);
         SetFocus(hwnd);
     }
@@ -242,10 +278,12 @@ fn caption(c: &Canvas, text: &str) {
     c.label(c.area(22, 14, WIDTH - 44, 28), text, FG, true, false);
 }
 fn body(c: &Canvas, text: &str) {
+    description(c, text, c.area(22, 51, WIDTH - 44, 94), DIM);
+}
+fn description(c: &Canvas, text: &str, mut rect: RECT, color: u32) {
     unsafe {
-        let mut rect = c.area(22, 51, WIDTH - 44, 94);
         let old = SelectObject(c.dc, c.body);
-        SetTextColor(c.dc, DIM);
+        SetTextColor(c.dc, color);
         DrawTextW(
             c.dc,
             wide(text).as_ptr(),
@@ -278,8 +316,14 @@ impl Window {
                 (340, 180, 106, "この値を使う", BLUE),
             ],
             Page::Guide { step, .. } => vec![
-                (350, 151, 96, if *step == 5 { "完了" } else { "次へ" }, BLUE),
-                (237, 151, 103, "スキップ", PANEL),
+                (
+                    300,
+                    145 + self.guide_offset(),
+                    78,
+                    if *step == 5 { "完了" } else { "次へ" },
+                    GUIDE_BLUE,
+                ),
+                (211, 145 + self.guide_offset(), 79, "スキップ", PANEL),
             ],
             Page::Close(_) => vec![
                 (22, 132, 132, "トレイに最小化", BLUE),
@@ -296,6 +340,14 @@ impl Window {
             (left..left + w).contains(&x) && (top..top + 32).contains(&y)
         })
     }
+    fn guide_offset(&self) -> i32 {
+        if self.balloon.get().is_some_and(|(_, _, below)| below) {
+            TAIL
+        } else {
+            0
+        }
+    }
+
     fn move_guide(&self) {
         let Page::Guide { step, .. } = &self.page else {
             return;
@@ -308,30 +360,75 @@ impl Window {
             let dpi = GetDpiForWindow(self.parent).max(96) as i32;
             let mut origin = POINT::default();
             ClientToScreen(self.parent, &mut origin);
+            if IsIconic(self.parent) != 0 {
+                return;
+            }
+            let s = |n: i32| scale(n.abs(), dpi) * n.signum();
+            let target = RECT {
+                left: origin.x + s(anchor.left),
+                right: origin.x + s(anchor.right),
+                top: origin.y + s(anchor.top),
+                bottom: origin.y + s(anchor.bottom),
+            };
+            let w = s(GUIDE_W);
+            let h = s(GUIDE_H + TAIL);
+            let tail = s(TAIL);
+            let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
+            let mut owner = RECT::default();
+            if GetWindowRect(self.parent, &mut owner) != 0 {
+                let top = bounds.top.max(owner.top);
+                let bottom = bounds.bottom.min(owner.bottom);
+                if (target.top - top).max(bottom - target.bottom) >= h {
+                    bounds.top = top;
+                    bounds.bottom = bottom;
+                }
+            }
+            let (x, y, tip, below) = placement(target, bounds, w, h, tail + 1);
             let mut r = RECT::default();
             GetWindowRect(self.hwnd, &mut r);
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let bounds = work_area(self.parent);
-            let mid = origin.x + scale((anchor.left + anchor.right) / 2, dpi);
-            let top = origin.y + scale(anchor.top - 6, dpi);
-            let bottom = origin.y + scale(anchor.bottom + 6, dpi);
-            let y = if bounds.bottom - bottom >= h || bounds.bottom - bottom >= top - bounds.top {
-                bottom
-            } else {
-                top - h
-            };
-            let x = clamp_pos(mid - w / 2, bounds.left, bounds.right - w);
-            let y = clamp_pos(y, bounds.top, bounds.bottom - h);
-            if r.left != x || r.top != y {
+            if r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h {
                 SetWindowPos(
                     self.hwnd,
                     null_mut(),
                     x,
                     y,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
                 );
+            }
+            if self.balloon.get() != Some((dpi, tip, below)) {
+                let (body_top, body_bottom, base, point) = if below {
+                    (tail, h, tail + 1, 0)
+                } else {
+                    (0, h - tail, h - tail - 1, h)
+                };
+                let region = CreateRectRgn(0, body_top, w, body_bottom);
+                let corners = [
+                    POINT {
+                        x: tip - tail,
+                        y: base,
+                    },
+                    POINT { x: tip, y: point },
+                    POINT {
+                        x: tip + tail,
+                        y: base,
+                    },
+                ];
+                let arrow = CreatePolygonRgn(corners.as_ptr(), 3, WINDING);
+                let applied = !region.is_null()
+                    && !arrow.is_null()
+                    && CombineRgn(region, region, arrow, RGN_OR) != 0
+                    && SetWindowRgn(self.hwnd, region, 1) != 0;
+                if !arrow.is_null() {
+                    DeleteObject(arrow);
+                }
+                if applied {
+                    self.balloon.set(Some((dpi, tip, below)));
+                    InvalidateRect(self.hwnd, null(), 0);
+                } else if !region.is_null() {
+                    DeleteObject(region);
+                }
             }
         }
     }
@@ -358,10 +455,28 @@ impl Window {
                 c.label(c.area(22, 219, WIDTH - 44, 28), status, DIM, false, false);
             }
             Page::Guide { step, text } => {
-                caption(c, TITLES[*step]);
-                body(c, &text[*step]);
+                let offset = self.guide_offset();
+                c.fill(c.area(0, 0, GUIDE_W, GUIDE_H + TAIL), GUIDE_BLUE, 0);
+                c.fill(
+                    c.area(2, offset + 2, GUIDE_W - 4, GUIDE_H - 4),
+                    GUIDE_CARD,
+                    0,
+                );
                 c.label(
-                    c.area(22, 151, 100, 32),
+                    c.area(20, offset + 12, GUIDE_W - 40, 29),
+                    TITLES[*step],
+                    FG,
+                    true,
+                    false,
+                );
+                description(
+                    c,
+                    &text[*step],
+                    c.area(20, offset + 49, GUIDE_W - 40, 86),
+                    FG,
+                );
+                c.label(
+                    c.area(22, offset + 145, 100, 32),
                     &format!("{} / 6", step + 1),
                     LIGHT,
                     true,
@@ -718,12 +833,46 @@ mod tests {
         assert_eq!(clamp_pos(-2200, -1920, -480), -1920);
     }
     #[test]
+    fn guide_points_toward_target_on_either_side() {
+        let area = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let top = RECT {
+            left: -1900,
+            right: -1860,
+            top: 40,
+            bottom: 72,
+        };
+        assert_eq!(placement(top, area, 400, 203, 14), (-1920, 72, 40, true));
+        let bottom = RECT {
+            left: -38,
+            right: -6,
+            top: 1020,
+            bottom: 1050,
+        };
+        assert_eq!(
+            placement(bottom, area, 400, 203, 14),
+            (-400, 817, 378, false)
+        );
+        let edge = RECT {
+            left: -10,
+            right: 0,
+            top: 0,
+            bottom: 12,
+        };
+        assert_eq!(placement(edge, area, 400, 203, 14), (-400, 12, 386, true));
+    }
+    #[test]
     fn level_needs_explicit_confirmation() {
         let mut w = Window {
             parent: null_mut(),
             hwnd: null_mut(),
             focus: 0,
             pressed: None,
+            balloon: Cell::new(None),
             page: Page::Level {
                 tenths: -345,
                 preview: Preview::new(),

@@ -92,6 +92,8 @@ struct Ui {
     rule_top: [usize; 2],
     current: i32,
     drag: Option<(usize, RECT, f64)>,
+    slider_display: SliderDisplay,
+    displayed_rows: Vec<(usize, String)>,
     capture: Option<usize>,
     hover: Option<(Action, Instant)>,
     tip_visible: bool,
@@ -109,6 +111,35 @@ struct Ui {
     tray: bool,
     taskbar_created: u32,
     last_popup: Option<(i32, i32, i32, i32, String)>,
+}
+#[derive(Default)]
+struct SliderDisplay {
+    pending: [Option<(u64, f64)>; 2],
+    revision: u64,
+}
+impl SliderDisplay {
+    fn request(&mut self, index: usize, value: f64) -> u64 {
+        self.revision += 1;
+        self.pending[index] = Some((self.revision, value));
+        self.revision
+    }
+    fn acknowledge(&mut self, revision: u64) {
+        for slot in &mut self.pending {
+            if slot.is_some_and(|(sent, _)| sent <= revision) {
+                *slot = None;
+            }
+        }
+    }
+    fn value(&self, index: usize, acknowledged: f64) -> f64 {
+        self.pending
+            .get(index)
+            .and_then(|value| *value)
+            .map_or(acknowledged, |(_, value)| value)
+    }
+}
+fn rendered_row(displayed: &[(usize, String)], rows: &[Entry], index: usize) -> Option<usize> {
+    let (_, key) = displayed.iter().find(|(i, _)| *i == index)?;
+    rows.iter().position(|row| row.key == *key)
 }
 fn scaled(n: i32, dpi: i32) -> i32 {
     (n * dpi + 48) / 96
@@ -547,13 +578,14 @@ impl Ui {
     fn draw(&mut self, c: &Canvas) {
         use Action::*;
         self.hits.clear();
+        self.displayed_rows.clear();
         let (w, h) = (c.width, c.height);
         dialogs::anchors(&[
-            rect(35, 108, w - 435, 44),
-            rect(w - 251, 14, 120, 30),
-            rect(30, h - 95, 75, 30),
-            rect(290, h - 95, 160, 30),
-            rect(30, 325, w / 2 - 40, h - 375),
+            rect(35, 129, w - 480, 24),
+            rect(w - 258, 14, 122, 30),
+            rect(30, h - 95, 73, 30),
+            rect(279, h - 95, 152, 30),
+            rect(214, h - 68, 177, 30),
             rect(w - 45, -32, 45, 32),
         ]);
         let mut d = Screen {
@@ -599,7 +631,7 @@ impl Ui {
         let slider_value = |i, n| {
             self.drag
                 .filter(|(k, _, _)| *k == i)
-                .map_or(n, |(_, _, v)| v)
+                .map_or_else(|| self.slider_display.value(i, n), |(_, _, v)| v)
         };
         let target = slider_value(0, cfg.target_lufs);
         let duck = slider_value(1, 20. * f64::from(cfg.chat_factor).log10());
@@ -859,6 +891,7 @@ impl Ui {
             d.fill(30, FIRST - 32, b, 32, PANEL);
             d.fill(30, FIRST, b, h - FIRST - 106, BG);
             for (idx, row) in data.iter().enumerate().skip(self.top).take(self.rows) {
+                self.displayed_rows.push((idx, row.key.clone()));
                 let y = FIRST + ROW * (idx - self.top) as i32;
                 let r = c.area(30, y, b, ROW);
                 if self.selected.contains(&row.key) {
@@ -943,8 +976,9 @@ impl Ui {
                 );
             }
             d.text(30, h - 57, 70, "手動音量", FG);
-            d.slider(103, h - 52, w - 376, 2, f64::from(self.current), ok);
-            d.text(w - 267, h - 57, 52, &format!("{}%", self.current), FG);
+            let current = slider_value(2, f64::from(self.current)) as i32;
+            d.slider(103, h - 52, w - 376, 2, f64::from(current), ok);
+            d.text(w - 267, h - 57, 52, &format!("{current}%"), FG);
             d.btn(
                 w - 209,
                 h - 57,
@@ -1011,22 +1045,34 @@ impl Ui {
             } else {
                 raw.round()
             };
-            if *i == 2 {
-                self.current = *n as i32
-            }
             self.invalidate();
         }
     }
-    fn finish_drag(&mut self) {
+    fn set_slider(&mut self, i: usize, value: f64) {
+        let revision = self.slider_display.request(i, value);
+        self.send(if i == 0 {
+            Command::SetGlobalTarget(value, revision)
+        } else {
+            Command::SetChatDb(value, revision)
+        });
+        self.invalidate();
+    }
+    fn finish_drag(&mut self, x: i32) {
+        self.drag_at(x);
         if let Some((i, _, v)) = self.drag.take() {
-            match i {
-                0 => self.send(Command::SetGlobalTarget(v)),
-                1 => self.send(Command::SetChatDb(v)),
-                _ => {}
+            if i < 2 {
+                self.set_slider(i, v);
+            } else {
+                self.current = v as i32;
             }
             unsafe {
                 ReleaseCapture();
             }
+            self.invalidate();
+        }
+    }
+    fn cancel_drag(&mut self) {
+        if self.drag.take().is_some() {
             self.invalidate();
         }
     }
@@ -1071,6 +1117,7 @@ impl Ui {
             Some((_, a)) => self.action(a),
             None => {
                 self.selected.clear();
+                self.anchor = None;
                 self.rule = [None, None];
                 self.invalidate();
             }
@@ -1117,19 +1164,28 @@ impl Ui {
             self.action(Action::Remove)
         } else if vk == 27 {
             self.selected.clear();
+            self.anchor = None;
+            self.rule = [None, None];
             self.invalidate();
         }
     }
     fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
     }
-    fn startup(&mut self, on: bool) {
-        if self.view.as_ref().is_some_and(|v| v.armed) && self.autostart != on {
-            match startup::set_enabled(on, true) {
-                Ok(b) => self.autostart = b,
-                Err(e) => self.notice = e,
+    fn startup(&mut self, on: bool) -> bool {
+        if !self.view.as_ref().is_some_and(|v| v.armed) || self.autostart == on {
+            return true;
+        }
+        self.invalidate();
+        match startup::set_enabled(on, true) {
+            Ok(b) => {
+                self.autostart = b;
+                true
             }
-            self.invalidate();
+            Err(e) => {
+                self.notice = e;
+                false
+            }
         }
     }
     fn action(&mut self, a: Action) {
@@ -1151,7 +1207,9 @@ impl Ui {
         let Some(v) = self.view.as_ref() else { return };
         let cfg = &v.settings;
         match a {
-            Startup => self.startup(!self.autostart),
+            Startup => {
+                self.startup(!self.autostart);
+            }
             Tips => self.send(Command::SetTooltips(!cfg.show_tooltips)),
             Check => update::check_async(),
             Install => {
@@ -1177,6 +1235,11 @@ impl Ui {
             Sample => dialogs::level_setup(self.hwnd, cfg.target_lufs),
             Guide => dialogs::tutorial(self.hwnd, &self.specs[0], &self.specs[1]),
             Tab(i) => {
+                if i == self.tab {
+                    return;
+                }
+                self.hits.clear();
+                self.displayed_rows.clear();
                 self.tab = i;
                 self.selected.clear();
                 self.top = 0;
@@ -1215,7 +1278,8 @@ impl Ui {
             Next => self.top = self.top.saturating_add(1),
             Row(i) => {
                 let data = entries(v, self.tab);
-                if let Some(row) = data.get(i) {
+                if let Some(i) = rendered_row(&self.displayed_rows, &data, i) {
+                    let row = &data[i];
                     self.current = row.volume;
                     if pressed(VK_SHIFT)
                         && let Some(j) = data
@@ -1236,6 +1300,9 @@ impl Ui {
                         } else {
                             self.selected.push(row.key.clone());
                         }
+                    }
+                    if self.selected.is_empty() {
+                        self.anchor = None;
                     }
                 }
             }
@@ -1295,10 +1362,13 @@ impl Ui {
             let Some(v) = self.view.as_ref().filter(|v| v.armed) else {
                 return;
             };
-            if !entries(v, self.tab)
-                .get(i)
-                .is_some_and(|r| self.selected.contains(&r.key))
-            {
+            let rows = entries(v, self.tab);
+            let Some(index) = rendered_row(&self.displayed_rows, &rows, i) else {
+                return;
+            };
+            if !self.selected.contains(&rows[index].key) {
+                self.selected.clear();
+                self.anchor = None;
                 self.action(a);
             }
             let menu = CreatePopupMenu();
@@ -1457,7 +1527,16 @@ impl Ui {
             if !self.selected.is_empty() {
                 let rows = entries(&v, self.tab);
                 self.selected.retain(|k| rows.iter().any(|r| &r.key == k));
+                if self.selected.is_empty()
+                    || self
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|k| !rows.iter().any(|r| &r.key == k))
+                {
+                    self.anchor = None;
+                }
             }
+            self.slider_display.acknowledge(v.slider_revision);
             self.view = Some(v);
             if register {
                 self.register();
@@ -1494,7 +1573,7 @@ impl Ui {
             match event {
                 Level(n) => {
                     if let Some(n) = n {
-                        self.send(Command::SetGlobalTarget(n));
+                        self.set_slider(0, n);
                     }
                     self.send(Command::CompleteLevelSetup);
                     if self
@@ -1507,11 +1586,9 @@ impl Ui {
                 }
                 Tutorial => {
                     self.send(Command::CompleteTutorial);
-                    self.action(Action::Tab(0));
                 }
                 Close { exit, autostart } => {
-                    self.startup(autostart);
-                    if self.notice.is_empty() || exit {
+                    if self.startup(autostart) || exit {
                         self.action(if exit { Action::Exit } else { Action::Hide });
                     }
                 }
@@ -1677,6 +1754,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match msg {
                 WM_PAINT => paint(hwnd, |c| ui.draw(c)),
                 WM_TIMER => ui.tick(),
+                WM_MOVE => dialogs::follow_guide(),
                 WM_SIZE => ui.invalidate(),
                 WM_MOUSEMOVE => ui.mouse(lp as i16 as i32, (lp >> 16) as i16 as i32),
                 0x02a3 => {
@@ -1685,7 +1763,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     ui.invalidate();
                 }
                 WM_LBUTTONDOWN => ui.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
-                WM_LBUTTONUP | WM_CAPTURECHANGED => ui.finish_drag(),
+                WM_LBUTTONUP => ui.finish_drag(lp as i16 as i32),
+                WM_CAPTURECHANGED | WM_CANCELMODE => {
+                    ui.cancel_drag();
+                    if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                }
                 WM_MOUSEWHEEL => {
                     let step = -3 * ((wp >> 16) as i16 as isize / 120);
                     if ui.tab == 2 {
@@ -1820,6 +1904,8 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
             rule_top: [0, 0],
             current: 100,
             drag: None,
+            slider_display: SliderDisplay::default(),
+            displayed_rows: Vec::new(),
             capture: None,
             hover: None,
             tip_visible: false,
@@ -1897,6 +1983,37 @@ mod tests {
         for s in ["", "None", "ctrl", "F25", "ctrl+f1+a"] {
             assert!(shortcut(s).is_none());
         }
+    }
+    #[test]
+    fn sliders_keep_latest_position_until_matching_ack() {
+        let mut display = SliderDisplay::default();
+        let first = display.request(0, -40.);
+        let second = display.request(0, -45.);
+        let duck = display.request(1, -20.);
+        display.acknowledge(first);
+        assert_eq!(display.value(0, -40.), -45.);
+        assert_eq!(display.value(1, -12.), -20.);
+        display.acknowledge(second);
+        assert_eq!(display.value(0, -43.), -43.);
+        assert_eq!(display.value(1, -12.), -20.);
+        display.acknowledge(duck);
+        assert_eq!(display.value(1, -18.), -18.);
+    }
+    #[test]
+    fn painted_row_keeps_its_identity_after_refresh() {
+        let row = |key: &str| Entry {
+            key: key.into(),
+            path: key.into(),
+            volume: 20,
+            enabled: true,
+            mute: false,
+            cells: Vec::new(),
+        };
+        let displayed = vec![(0, "a".into()), (1, "b".into())];
+        let updated = [row("new"), row("b"), row("a")];
+        assert_eq!(rendered_row(&displayed, &updated, 0), Some(2));
+        assert_eq!(rendered_row(&displayed, &updated[..2], 0), None);
+        assert_eq!(rendered_row(&displayed, &updated, 1), Some(1));
     }
     #[test]
     fn hit_boxes_share_edges_not_clicks() {

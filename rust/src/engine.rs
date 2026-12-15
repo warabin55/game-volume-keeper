@@ -15,6 +15,7 @@ use std::{
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct View {
     pub healthy: bool,
+    pub slider_revision: u64,
     pub settings: Settings,
     pub can_undo: Vec<String>,
     pub reasons: BTreeMap<String, String>,
@@ -51,8 +52,8 @@ pub struct OverlayView {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
-    SetGlobalTarget(f64),
-    SetChatDb(f64),
+    SetGlobalTarget(f64, u64),
+    SetChatDb(f64, u64),
     SetHotkeys(String, String),
     SetTooltips(bool),
     SetHideIgnored(bool),
@@ -234,6 +235,7 @@ impl Stream {
 #[derive(Default)]
 struct Controller {
     last_touch: HashMap<String, Instant>,
+    slider_revision: u64,
     reasons: BTreeMap<String, String>,
     forgotten: HashSet<String>,
     cfg: Settings,
@@ -340,9 +342,15 @@ impl Controller {
     // changing a preference still cannot opt the process into mixer control.
     fn preference(&mut self, c: &Command) -> bool {
         match c {
-            Command::SetGlobalTarget(v) => self.global_target(*v, false),
-            Command::SetChatDb(v) if v.is_finite() => {
-                self.cfg.chat_factor = 10f32.powf(v.clamp(-36., -1.) as f32 / 20.);
+            Command::SetGlobalTarget(v, revision) => {
+                self.global_target(*v, false);
+                self.slider_revision = *revision;
+            }
+            Command::SetChatDb(v, revision) => {
+                if v.is_finite() {
+                    self.cfg.chat_factor = 10f32.powf(v.clamp(-36., -1.) as f32 / 20.);
+                }
+                self.slider_revision = *revision;
             }
             Command::SetHotkeys(chat, measure) => {
                 self.cfg.chat_mode_hotkey = chat.trim().into();
@@ -779,6 +787,7 @@ impl Controller {
             armed: self.armed,
             bypass: self.cfg.bypass,
             chat: self.chat,
+            slider_revision: self.slider_revision,
             status: self.status.clone(),
             ..Default::default()
         };
@@ -1143,7 +1152,7 @@ mod tests {
         let mut ss = [session("a", false)];
         let original = c.cfg.games.clone();
         for cmd in [
-            Command::SetChatDb(-20.),
+            Command::SetChatDb(-20., 1),
             Command::SetHotkeys("Ctrl+A".into(), String::new()),
             Command::CompleteTutorial,
             Command::CompleteLevelSetup,
@@ -1194,7 +1203,7 @@ mod tests {
         let g = c.cfg.games.get_mut(&p).unwrap();
         g.measured_lufs = Some(-20.);
         g.manual_volume = Some(0.5);
-        c.change(Command::SetGlobalTarget(-40.), &[]);
+        c.change(Command::SetGlobalTarget(-40., 1), &[]);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
         c.change(Command::ApplyAll, &[]);
         let g = &c.cfg.games[&p];
@@ -1219,12 +1228,13 @@ mod tests {
         c.apply(&Mock::default(), &mut ss, &fg(), false);
         c.change(Command::TargetFromGame(EXE.into()), &ss);
         assert_eq!(c.cfg.target_lufs, -26.);
-        c.change(Command::SetGlobalTarget(-80.), &ss);
+        c.change(Command::SetGlobalTarget(-80., 1), &ss);
         assert_eq!(c.cfg.target_lufs, -60.);
-        c.change(Command::SetGlobalTarget(f64::NAN), &ss);
+        c.change(Command::SetGlobalTarget(f64::NAN, 2), &ss);
         assert_eq!(c.cfg.target_lufs, -60.);
-        c.change(Command::SetChatDb(-90.), &ss);
+        c.change(Command::SetChatDb(-90., 3), &ss);
         assert!((c.cfg.chat_factor - 10f32.powf(-1.8)).abs() < 0.0001);
+        assert_eq!(c.view(&ss, &fg()).slider_revision, 3);
     }
     #[test]
     fn exclusion_and_delete_dont_immediately_reregister_running_game() {
