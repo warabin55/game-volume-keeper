@@ -179,6 +179,7 @@ struct Ui {
     view: Option<View>,
     initial_view: Option<View>,
     apply_all_pressed: bool,
+    volume_pressed: Option<VolumePress>,
     selected: Vec<String>,
     anchor: Option<String>,
     tab: usize,
@@ -652,6 +653,23 @@ fn removal_help(kind: &str, selected: Option<&str>) -> String {
 
 fn slider_up(vk: u16) -> bool {
     matches!(vk, VK_RIGHT | VK_UP | VK_NEXT)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VolumePress {
+    tab: usize,
+    value: i32,
+    targets: Vec<(String, String)>,
+}
+
+fn finish_volume_press(
+    pressed: &mut Option<VolumePress>,
+    captured: bool,
+    hit: Option<Action>,
+    current: Option<VolumePress>,
+) -> bool {
+    let original = pressed.take();
+    captured && hit == Some(Action::Set) && original.is_some() && original == current
 }
 
 fn finish_apply_all_press(pressed: &mut bool, captured: bool, hit: Option<Action>) -> bool {
@@ -2005,7 +2023,41 @@ impl Ui {
         }
     }
 
+    fn volume_press(&self) -> Option<VolumePress> {
+        if self.tab > 1 || dialogs::active() {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let live = self.tab == 0;
+        let mut targets: Vec<_> = entries(view, self.tab)
+            .into_iter()
+            .filter(|row| {
+                self.selected.contains(&row.key) && row_eligible(view, live, row, Action::Set)
+            })
+            .map(|row| (row.key, row.path))
+            .collect();
+        targets.sort_unstable();
+        (!targets.is_empty()).then_some(VolumePress {
+            tab: self.tab,
+            value: self.current,
+            targets,
+        })
+    }
+
     fn finish_drag(&mut self, x: i32, y: i32) {
+        if self.volume_pressed.is_some() {
+            let captured = unsafe { GetCapture() == self.hwnd };
+            let hit = self.hit(x, y).map(|(_, action)| action);
+            let current = self.volume_press();
+            let fire = finish_volume_press(&mut self.volume_pressed, captured, hit, current);
+            if captured {
+                unsafe { ReleaseCapture() };
+            }
+            if fire {
+                self.action(Action::Set);
+            }
+            return;
+        }
         if self.apply_all_pressed {
             let captured = unsafe { GetCapture() == self.hwnd };
             let hit = self.hit(x, y).map(|(_, a)| a);
@@ -2039,12 +2091,19 @@ impl Ui {
     }
     fn cancel_drag(&mut self) {
         self.apply_all_pressed = false;
+        self.volume_pressed = None;
         let scroll = self.scroll_drag_offset.take().is_some();
         if self.drag.take().is_some() || scroll {
             self.invalidate();
         }
     }
     fn mouse(&mut self, x: i32, y: i32) {
+        if self.volume_pressed.is_some() && self.hit(x, y).map(|(_, a)| a) != Some(Action::Set) {
+            self.volume_pressed = None;
+            if unsafe { GetCapture() == self.hwnd } {
+                unsafe { ReleaseCapture() };
+            }
+        }
         if self.scroll_drag_offset.is_some() {
             self.scroll_drag_at(y);
             return;
@@ -2105,6 +2164,14 @@ impl Ui {
                 SetCapture(self.hwnd);
                 self.apply_all_pressed = GetCapture() == self.hwnd;
             },
+            Some((_, Action::Set)) => {
+                if let Some(press) = self.volume_press() {
+                    unsafe { SetCapture(self.hwnd) };
+                    if unsafe { GetCapture() == self.hwnd } {
+                        self.volume_pressed = Some(press);
+                    }
+                }
+            }
             Some((_, a)) => self.action(a),
             None => {
                 self.selected.clear();
@@ -3915,6 +3982,7 @@ pub fn run(
             view: None,
             initial_view,
             apply_all_pressed: false,
+            volume_pressed: None,
             selected: vec![],
             anchor: None,
             tab: 0,
@@ -4228,6 +4296,60 @@ mod tests {
         assert_eq!(wheel_rows(&mut lists[2], 30), 0);
         assert_eq!(lists, [0; 4]);
         assert_eq!(wheel_rows(&mut lists[2], -240), 6);
+    }
+
+    #[test]
+    fn volume_press_requires_same_target_value_and_captured_release() {
+        let snapshot = || VolumePress {
+            tab: 0,
+            value: 25,
+            targets: vec![("session".into(), "game".into())],
+        };
+        let check = |captured, hit, current, expected| {
+            let mut pending = Some(snapshot());
+            assert_eq!(
+                finish_volume_press(&mut pending, captured, hit, current),
+                expected
+            );
+            assert!(pending.is_none());
+            assert!(!finish_volume_press(
+                &mut pending,
+                true,
+                Some(Action::Set),
+                Some(snapshot())
+            ));
+        };
+        check(true, Some(Action::Set), Some(snapshot()), true);
+        check(false, Some(Action::Set), Some(snapshot()), false);
+        check(true, None, Some(snapshot()), false);
+        check(true, Some(Action::Set), None, false);
+        check(
+            true,
+            Some(Action::Set),
+            Some(VolumePress {
+                value: 50,
+                ..snapshot()
+            }),
+            false,
+        );
+        check(
+            true,
+            Some(Action::Set),
+            Some(VolumePress {
+                tab: 1,
+                ..snapshot()
+            }),
+            false,
+        );
+        check(
+            true,
+            Some(Action::Set),
+            Some(VolumePress {
+                targets: vec![("replacement".into(), "game".into())],
+                ..snapshot()
+            }),
+            false,
+        );
     }
 
     #[test]

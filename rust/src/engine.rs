@@ -2496,21 +2496,27 @@ pub fn run(
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
-    let restored = restore_on_exit(&mut state, &mut audio, AudioBackend::scan_with_coverage);
-    if saver.finish().is_err() {
-        state.dirty = true;
-    }
-    if state.dirty
-        && let Err(e) = config::save(&path, &state.cfg)
-    {
-        return Err(match restored {
-            Ok(()) => e,
-            Err(r) => format!("{r}; {e}"),
-        });
-    }
-    restored
+    finish_shutdown(saver, &mut state, |state| {
+        restore_on_exit(state, &mut audio, AudioBackend::scan_with_coverage)
+    })
 }
 
+fn finish_shutdown(
+    saver: worker_io::ConfigWriter,
+    state: &mut Controller,
+    restore: impl FnOnce(&mut Controller) -> Result<(), String>,
+) -> Result<(), String> {
+    // Commands before Shutdown have been applied. Give their latest settings
+    // to the writer before any driver call can stall restoration.
+    let pending = saver.enqueue_final(&state.cfg, std::mem::take(&mut state.dirty));
+    let restored = restore(state);
+    let saved = pending.finish(state.dirty.then_some(&state.cfg));
+    match (restored, saved) {
+        (Err(r), Err(e)) => Err(format!("{r}; {e}")),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2565,6 +2571,31 @@ mod tests {
             },
         );
         c
+    }
+    #[test]
+    fn shutdown_stall_does_not_block_accepted_settings_and_saves_later_restore_changes() {
+        let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+        let saver = worker_io::ConfigWriter::spawn(move |cfg| {
+            saved_tx.send(cfg.target_lufs).unwrap();
+            if cfg.target_lufs == -46. {
+                Err("save failure".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        let mut state = Controller::default();
+        state.cfg.target_lufs = -45.;
+        state.dirty = true;
+        let result = finish_shutdown(saver, &mut state, |state| {
+            // A driver stall occupies the caller, not the settings writer.
+            assert_eq!(saved_rx.recv_timeout(Duration::from_secs(2)), Ok(-45.));
+            state.cfg.target_lufs = -46.;
+            state.dirty = true;
+            Err("restore failure".into())
+        });
+        assert_eq!(saved_rx.try_recv(), Ok(-46.));
+        assert_eq!(result, Err("restore failure; save failure".into()));
     }
     #[test]
     fn game_adjustment_preserves_sibling_exact_undo() {
