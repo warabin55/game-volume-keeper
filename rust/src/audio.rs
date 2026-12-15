@@ -142,6 +142,26 @@ struct Device {
     manager: IAudioSessionManager2,
 }
 
+pub(crate) enum VolumeWriteError {
+    ExternalChange,
+    Other(String),
+}
+
+impl From<String> for VolumeWriteError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl VolumeWriteError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::ExternalChange => "Windows 音量ミキサーが更新されたため変更を見送りました".into(),
+            Self::Other(error) => error,
+        }
+    }
+}
+
 pub struct AudioBackend {
     handles: HashMap<String, ISimpleAudioVolume>,
     devices: Vec<Device>,
@@ -511,13 +531,13 @@ impl AudioBackend {
             .ok_or_else(|| "Audio session no longer available".into())
     }
 
-    pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), String> {
+    pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {
         let target = volume_target(value)?;
         let mixer = self.mixer(key)?;
         unsafe {
             let current = mixer.GetMasterVolume().map_err(win_error)?;
             if !same_mixer_volume(current, expected) {
-                return Err("Windows 音量ミキサーが更新されたため変更を見送りました".into());
+                return Err(VolumeWriteError::ExternalChange);
             }
             if !same_mixer_volume(current, target) {
                 mixer

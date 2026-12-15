@@ -713,6 +713,11 @@ fn finish_apply_all_press(pressed: &mut bool, captured: bool, hit: Option<Action
     std::mem::take(pressed) && captured && hit == Some(Action::All)
 }
 
+fn keyboard_activation_allowed(action: Action, all: bool, volume: bool) -> bool {
+    // A captured click already owns activation of the same button until release.
+    !(all && action == Action::All || volume && action == Action::Set)
+}
+
 fn observe_provisional_view(ready: &mut bool, view: &View, mark_ready: impl FnOnce()) -> bool {
     if !*ready && view.healthy {
         mark_ready();
@@ -2575,6 +2580,11 @@ impl Ui {
                 if let Some(a) = self
                     .visible_focus()
                     .filter(|a| self.hits.iter().any(|(_, b)| a == b))
+                    && keyboard_activation_allowed(
+                        a,
+                        self.apply_all_pressed,
+                        self.volume_pressed.is_some(),
+                    )
                 {
                     self.action(a);
                 }
@@ -4279,6 +4289,38 @@ mod tests {
                 Some(Action::All)
             ));
         }
+    }
+
+    #[test]
+    fn pointer_owned_actions_do_not_dispatch_twice() {
+        for action in [Action::All, Action::Set] {
+            for released_inside in [false, true] {
+                let mut all = action == Action::All;
+                let mut volume = (action == Action::Set).then(|| VolumePress {
+                    tab: 1,
+                    value: 50,
+                    targets: vec![("game".into(), "path".into())],
+                });
+                let keyboard = keyboard_activation_allowed(action, all, volume.is_some());
+                let hit = released_inside.then_some(action);
+                let pointer = if all {
+                    finish_apply_all_press(&mut all, true, hit)
+                } else {
+                    let current = volume.as_ref().map(|p| VolumePress {
+                        tab: p.tab,
+                        value: p.value,
+                        targets: p.targets.clone(),
+                    });
+                    finish_volume_press(&mut volume, true, hit, current)
+                };
+                assert_eq!(
+                    u8::from(keyboard) + u8::from(pointer),
+                    u8::from(released_inside)
+                );
+                assert!(keyboard_activation_allowed(action, false, false));
+            }
+        }
+        assert!(keyboard_activation_allowed(Action::Tab(1), true, true));
     }
 
     #[test]

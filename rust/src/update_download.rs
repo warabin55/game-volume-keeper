@@ -99,19 +99,50 @@ fn best(entries: &[Value], current: &Version) -> Option<Release> {
         .map(|(_, release)| release)
 }
 
+const RELEASE_PAGE_SIZE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 8;
+
+fn best_across_pages(
+    current: &Version,
+    mut fetch: impl FnMut(usize) -> Result<Vec<Value>>,
+) -> Result<Option<Release>> {
+    let mut selected: Option<(Version, Release)> = None;
+    for page in 1..=MAX_RELEASE_PAGES {
+        let entries = fetch(page)?;
+        if entries.len() > RELEASE_PAGE_SIZE {
+            return Err("GitHub returned too many releases on one page".into());
+        }
+        if let Some(release) = best(&entries, current) {
+            let version = Version::parse(release.version()).map_err(|e| e.to_string())?;
+            if selected
+                .as_ref()
+                .is_none_or(|(old, _)| version.cmp_precedence(old).is_gt())
+            {
+                selected = Some((version, release));
+            }
+        }
+        if entries.len() < RELEASE_PAGE_SIZE {
+            return Ok(selected.map(|(_, release)| release));
+        }
+    }
+    Err("GitHub release search exceeded its page limit".into())
+}
+
 pub fn check() -> Result<Option<Release>> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-    // /latest is the Python channel and excludes prereleases.
-    let data = get(
-        "api.github.com",
-        &format!("/repos/{REPO}/releases?per_page=100"),
-        MAX_JSON,
-        false,
-        Instant::now() + Duration::from_secs(30),
-    )?;
-    let entries: Vec<Value> =
-        serde_json::from_slice(&data).map_err(|e| format!("GitHub metadata: {e}"))?;
-    Ok(best(&entries, &current))
+    // /latest is the Python channel and excludes prereleases. Request numbered
+    // pages on the fixed origin, never following server-provided pagination URLs.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    best_across_pages(&current, |page| {
+        let data = get(
+            "api.github.com",
+            &format!("/repos/{REPO}/releases?per_page={RELEASE_PAGE_SIZE}&page={page}"),
+            MAX_JSON,
+            false,
+            deadline,
+        )?;
+        serde_json::from_slice(&data).map_err(|e| format!("GitHub metadata: {e}"))
+    })
 }
 fn valid_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -235,7 +266,22 @@ fn get(
             null(),
             0,
         ))?;
-        ok(WinHttpSetTimeouts(session.0, 5000, 7000, 10000, 15000))?;
+        let remaining_ms = || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Err("GitHub timeout".to_string())
+            } else {
+                Ok(remaining.as_millis().clamp(1, i32::MAX as u128) as i32)
+            }
+        };
+        let ms = remaining_ms()?;
+        ok(WinHttpSetTimeouts(
+            session.0,
+            ms.min(5000),
+            ms.min(7000),
+            ms.min(10000),
+            ms.min(15000),
+        ))?;
         let connection = Handle::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
@@ -255,6 +301,14 @@ fn get(
             4,
         ))?;
         ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+        let ms = remaining_ms()?;
+        ok(WinHttpSetTimeouts(
+            request.0,
+            ms.min(5000),
+            ms.min(7000),
+            ms.min(10000),
+            ms.min(15000),
+        ))?;
         ok(WinHttpReceiveResponse(request.0, null_mut()))?;
         let mut status = 0u32;
         let mut len = 4;
@@ -288,9 +342,14 @@ fn get(
         let mut body = Vec::with_capacity(limit.min(65536));
         let mut chunk = [0u8; 16384];
         loop {
-            if Instant::now() >= deadline {
-                return Err("GitHub timeout".into());
-            }
+            let ms = remaining_ms()?;
+            ok(WinHttpSetTimeouts(
+                request.0,
+                ms.min(5000),
+                ms.min(7000),
+                ms.min(10000),
+                ms.min(15000),
+            ))?;
             let mut count = 0;
             ok(WinHttpReadData(
                 request.0,
@@ -298,6 +357,7 @@ fn get(
                 chunk.len() as u32,
                 &mut count,
             ))?;
+            remaining_ms()?;
             if count == 0 {
                 break;
             }
@@ -321,6 +381,62 @@ mod tests {
         let make = |name: &str, size: usize| json!({"name":name,"state":"uploaded","size":size,"browser_download_url":format!("https://github.com{}",path(tag,name))});
         json!({"tag_name":tag,"draft":false,"prerelease":tag.contains("-alpha."),"published_at":"2026-12-15T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/{tag}"),"assets":[make(EXE,123456),make(SUM,64)]})
     }
+    #[test]
+    fn release_search_checks_subsequent_pages_and_keeps_highest_precedence() {
+        let current = Version::parse("0.3.0-alpha.1").unwrap();
+        for early in [false, true] {
+            let mut visited = Vec::new();
+            let chosen = best_across_pages(&current, |page| {
+                visited.push(page);
+                Ok(match page {
+                    1 => {
+                        let mut page = vec![entry("v99.0.0"); RELEASE_PAGE_SIZE];
+                        if early {
+                            page[47] = entry("rust-v0.3.0-alpha.2");
+                        }
+                        page
+                    }
+                    2 => vec![entry("rust-v0.3.0-alpha.10"), entry("rust-v0.3.0-alpha.3")],
+                    _ => panic!("unexpected page"),
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                chosen.as_ref().map(Release::version),
+                Some("0.3.0-alpha.10")
+            );
+            assert_eq!(visited, [1, 2]);
+        }
+    }
+
+    #[test]
+    fn release_search_never_claims_success_after_partial_traversal() {
+        let current = Version::parse("0.3.0-alpha.1").unwrap();
+        let failure = best_across_pages(&current, |page| {
+            if page == 1 {
+                Ok(vec![entry("rust-v0.3.0-alpha.2"); RELEASE_PAGE_SIZE])
+            } else {
+                Err("fixture request failed".into())
+            }
+        });
+        assert_eq!(failure.unwrap_err(), "fixture request failed");
+        let mut count = 0;
+        let failure = best_across_pages(&current, |_| {
+            count += 1;
+            Ok(vec![entry("v99.0.0"); RELEASE_PAGE_SIZE])
+        });
+        assert!(failure.unwrap_err().contains("page limit"));
+        assert_eq!(count, MAX_RELEASE_PAGES);
+        assert!(
+            best_across_pages(&current, |page| {
+                assert_eq!(page, 1);
+                Ok(vec![])
+            })
+            .unwrap()
+            .is_none()
+        );
+    }
+
     #[test]
     fn newer_rust_channel_only() {
         let now = Version::parse("0.3.0-alpha.1").unwrap();

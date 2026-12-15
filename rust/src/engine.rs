@@ -5,7 +5,7 @@ mod remeasure_queue;
 mod worker_io;
 
 use crate::{
-    audio::{AudioBackend, AudioSession, same_mixer_volume},
+    audio::{AudioBackend, AudioSession, VolumeWriteError, same_mixer_volume},
     capture::Capture,
     config::{self, GameSettings, Settings, normalize_path},
     dsp::{LoudnessMeter, SessionCalibrator},
@@ -125,6 +125,20 @@ pub(crate) fn excluded(cfg: &Settings, path: &str) -> bool {
 fn controllable(s: &AudioSession) -> bool {
     valid(s) && s.can_control()
 }
+fn valid_game_dir(normalized: &str) -> bool {
+    use std::path::{Component, Path, Prefix};
+    let path = Path::new(normalized);
+    path.is_absolute()
+        && path.file_name().is_some()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix)) if match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                !server.is_empty() && !share.is_empty()
+            }
+            _ => false,
+        })
+}
+
 fn discovered(cfg: &Settings, path: &str) -> bool {
     let filename = path.rsplit('\\').next().unwrap_or("");
     !excluded(cfg, path)
@@ -146,7 +160,7 @@ fn discovered(cfg: &Settings, path: &str) -> bool {
         && cfg.game_dirs.iter().any(|dir| {
             let d = normalize_path(dir);
             let d = d.trim_end_matches('\\');
-            d.len() > 2 && path.strip_prefix(d).is_some_and(|s| s.starts_with('\\'))
+            valid_game_dir(d) && path.strip_prefix(d).is_some_and(|s| s.starts_with('\\'))
         })
 }
 fn remeasure_timeout(sample_count: usize) -> Duration {
@@ -165,11 +179,11 @@ fn name(s: &AudioSession) -> String {
     }
 }
 trait Mixer {
-    fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), String>;
+    fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError>;
     fn mute(&self, key: &str, value: bool) -> Result<bool, String>;
 }
 impl Mixer for AudioBackend {
-    fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), String> {
+    fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {
         self.set_volume(key, expected, value)
     }
     fn mute(&self, key: &str, value: bool) -> Result<bool, String> {
@@ -628,8 +642,7 @@ impl Controller {
 
     fn add_dir(&mut self, dir: &str) {
         let d = normalize_path(dir);
-        let path = std::path::Path::new(&d);
-        if !path.is_absolute() || path.file_name().is_none() {
+        if !valid_game_dir(&d) {
             self.status =
                 "ドライブや共有のルートではなく、ゲーム用のフォルダーを指定してください".into();
         } else if !self.cfg.game_dirs.iter().any(|s| normalize_path(s) == d) {
@@ -1478,6 +1491,18 @@ impl Controller {
             }
         }
     }
+    fn release_volume_undo(&mut self, path: &str, key: &str) {
+        self.pending_undo.remove(key);
+        self.deferred_undo.remove(key);
+        self.temporary.remove(key);
+        if let Some(entries) = self.undo.get_mut(path) {
+            entries.remove(key);
+        }
+        if let Some(keys) = self.undo_retry.get_mut(path) {
+            keys.remove(key);
+        }
+    }
+
     fn apply(&mut self, m: &impl Mixer, ss: &mut [AudioSession], fg: &Foreground, exit: bool) {
         if !self.armed {
             return;
@@ -1598,7 +1623,10 @@ impl Controller {
             let changed_volume = !same_mixer_volume(value, s.volume);
             if changed_volume || pending_before.is_some() {
                 if let Err(e) = m.volume(&s.key, s.volume, value) {
-                    self.status = e;
+                    if matches!(e, VolumeWriteError::ExternalChange) {
+                        self.release_volume_undo(&path, &s.key);
+                    }
+                    self.status = e.message();
                     continue;
                 }
                 if let Some(before) = pending_before
@@ -1724,7 +1752,14 @@ impl Controller {
                     (*base, *adjusted)
                 });
             if let Err(e) = m.volume(&key, c.expected, actual) {
-                self.status = e;
+                if matches!(e, VolumeWriteError::ExternalChange) {
+                    self.release_volume_undo(&c.path, &key);
+                    self.status = e.message();
+                    self.reasons.insert(c.path, self.status.clone());
+                    self.result_feedback(c.pid, c.hotkey, self.status.clone());
+                    continue;
+                }
+                self.status = e.message();
                 if !c.reported {
                     self.result_feedback(
                         c.pid,
@@ -2596,13 +2631,17 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         fail_volume_once: Cell<bool>,
+        external_volume_once: Cell<bool>,
         volumes: RefCell<Vec<f32>>,
         mutes: RefCell<Vec<bool>>,
     }
     impl Mixer for Mock {
-        fn volume(&self, _: &str, _: f32, v: f32) -> Result<(), String> {
+        fn volume(&self, _: &str, _: f32, v: f32) -> Result<(), VolumeWriteError> {
+            if self.external_volume_once.replace(false) {
+                return Err(VolumeWriteError::ExternalChange);
+            }
             if self.fail_volume_once.replace(false) {
-                return Err("temporary mixer error".into());
+                return Err("temporary mixer error".to_string().into());
             }
             self.volumes.borrow_mut().push(v);
             Ok(())
@@ -2644,6 +2683,37 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn undo_compare_mismatch_releases_only_the_changed_session() {
+        let path = normalize_path(EXE);
+        let mut c = state();
+        let mut ss = [session("a", false), session("b", false)];
+        for s in &mut ss {
+            s.volume = 0.4;
+            c.applied.insert(s.key.clone(), 0.4);
+            c.undo
+                .entry(path.clone())
+                .or_default()
+                .insert(s.key.clone(), (1., 0.4));
+        }
+        assert!(c.session_undo(&ss[0], &path));
+        let m = Mock::default();
+        m.external_volume_once.set(true);
+        c.apply(&m, &mut ss, &fg(), false);
+        // The external volume returns to 40% before the next periodic snapshot.
+        c.scanned(&ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.4);
+        assert!(c.undo_baseline(&ss[0], &path).is_none());
+        assert!(c.session_undo(&ss[1], &path));
+        m.fail_volume_once.set(true);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[1].volume, 0.4);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[1].volume, 1.);
+        assert_eq!(*m.volumes.borrow(), [1.]);
+    }
+
     #[test]
     fn shutdown_stall_does_not_block_accepted_settings_and_saves_later_restore_changes() {
         let (saved_tx, saved_rx) = std::sync::mpsc::channel();
@@ -3955,6 +4025,38 @@ mod tests {
         assert!((c.cfg.chat_factor - 10f32.powf(-1.8)).abs() < 0.0001);
         assert_eq!(c.view(&ss, &fg()).slider_revision, 3);
     }
+    #[test]
+    fn persisted_folder_rules_obey_manual_folder_scope() {
+        for (dir, exe, expected) in [
+            (r"D:\", r"D:\Games\example.exe", false),
+            (
+                r"\\server\share",
+                r"\\server\share\tools\example.exe",
+                false,
+            ),
+            (r"\\server", r"\\server\share\tools\example.exe", false),
+            (r"\Games", r"\Games\example.exe", false),
+            (r"D:\Games", r"D:\Games\example.exe", true),
+            (
+                r"\\server\share\Games",
+                r"\\server\share\Games\example.exe",
+                true,
+            ),
+        ] {
+            let mut c = state();
+            c.cfg.game_dirs.clear();
+            c.add_dir(dir);
+            assert_eq!(!c.cfg.game_dirs.is_empty(), expected, "manual: {dir}");
+            c.cfg.game_dirs = vec![dir.into()];
+            assert_eq!(
+                discovered(&c.cfg, &normalize_path(exe)),
+                expected,
+                "persisted: {dir}"
+            );
+            assert_eq!(c.cfg.game_dirs, vec![dir.to_owned()]);
+        }
+    }
+
     #[test]
     fn exclusion_and_delete_dont_immediately_reregister_running_game() {
         let mut c = state();
