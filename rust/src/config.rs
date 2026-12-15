@@ -330,16 +330,20 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 
 fn persist(path: &Path, settings: &Settings, replace: bool) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    persist_numbered(path, settings, replace, &NEXT)
+}
+
+fn persist_numbered(
+    path: &Path,
+    settings: &Settings,
+    replace: bool,
+    next: &AtomicU64,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing configuration directory")?;
     let bytes =
         serde_json::to_vec_pretty(&validate(settings.clone())?).map_err(|e| e.to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let tmp = parent.join(format!(
-        ".gvk-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut f = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let (tmp, mut f) = open_settings_temp(parent, next).map_err(|e| e.to_string())?;
     let result = (|| {
         f.write_all(&bytes)?;
         f.sync_all()?;
@@ -356,6 +360,25 @@ fn persist(path: &Path, settings: &Settings, replace: bool) -> Result<(), String
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(|e| e.to_string())
+}
+
+fn open_settings_temp(parent: &Path, next: &AtomicU64) -> std::io::Result<(PathBuf, fs::File)> {
+    const MAX_ATTEMPTS: usize = 32;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let tmp = parent.join(format!(
+            ".gvk-{}-{}.tmp",
+            std::process::id(),
+            next.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            // A previous process can leave files behind after a crash and
+            // Windows can later reuse its PID. Never touch the existing file.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < MAX_ATTEMPTS => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("at least one attempt and the last always returns")
 }
 
 fn number(v: &Value) -> Option<f64> {
@@ -545,6 +568,38 @@ pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn persistence_skips_existing_temporary_name() {
+        for replace in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "gvk-tmp-collision-{}-{}-{replace}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let dst = dir.join("config.json");
+            let stale = dir.join(format!(".gvk-{}-0.tmp", std::process::id()));
+            fs::write(&stale, b"previous process").unwrap();
+            let settings = Settings {
+                game_dirs: vec![],
+                target_lufs: -42.0,
+                ..Settings::default()
+            };
+            let result = persist_numbered(&dst, &settings, replace, &AtomicU64::new(0));
+            let preserved = fs::read(&stale).unwrap();
+            let published = dst.is_file().then(|| load(&dst).unwrap().target_lufs);
+            fs::remove_dir_all(dir).unwrap();
+            assert_eq!(preserved, b"previous process");
+            assert!(
+                result.is_ok(),
+                "first persistence attempt failed: {result:?}"
+            );
+            assert_eq!(published, Some(-42.0));
+        }
+    }
     #[test]
     fn python_volume_floor_is_typed_and_round_trips() {
         let s = migrate(r#"{"measure_samples":60,"min_volume":"0.2","future_field":42}"#).unwrap();

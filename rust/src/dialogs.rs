@@ -795,7 +795,10 @@ impl Window {
                 VK_ESCAPE => return Some(self.cancel()),
                 VK_F1 if lp & (1 << 30) == 0 => return Some(Effect::Help(self.help_text())),
                 VK_RETURN | VK_SPACE if lp & (1 << 30) == 0 => {
-                    return Some(self.activate(self.focus));
+                    // A pending click owns this button until release or capture loss.
+                    if self.pressed != Some(self.focus) {
+                        return Some(self.activate(self.focus));
+                    }
                 }
                 VK_TAB => {
                     let n = self.buttons().len()
@@ -1048,6 +1051,47 @@ mod tests {
                 Effect::Finish(Some(DialogResult::Close { exit: false, autostart }))
                     if autostart != can_autostart
             ));
+        }
+    }
+
+    #[test]
+    fn dialog_pointer_owns_same_button_until_release() {
+        for key in [VK_RETURN, VK_SPACE] {
+            for (pressed, mouse_message, point, expected) in [
+                (None, WM_LBUTTONUP, (30, 95), true),
+                (Some(3), WM_LBUTTONUP, (30, 95), true),
+                (Some(3), WM_LBUTTONUP, (10, 10), false),
+                (Some(3), WM_CAPTURECHANGED, (0, 0), false),
+                (Some(0), WM_CAPTURECHANGED, (0, 0), true),
+            ] {
+                let mut window = Window {
+                    parent: null_mut(),
+                    hwnd: null_mut(),
+                    focus: 3,
+                    pressed,
+                    balloon: Cell::new(None),
+                    page: Page::Close {
+                        autostart: false,
+                        can_autostart: true,
+                    },
+                };
+                window.message(WM_KEYDOWN, usize::from(key), 0);
+                window.message(mouse_message, 0, point.0 | (point.1 << 16));
+                if mouse_message == WM_CAPTURECHANGED {
+                    window.message(WM_LBUTTONUP, 0, 30 | (95 << 16));
+                }
+                assert!(
+                    matches!(window.page, Page::Close { autostart, .. } if autostart == expected),
+                    "pressed={pressed:?}, mouse message={mouse_message:#x}, key={key:#x}"
+                );
+                if pressed == Some(3) {
+                    window.pressed = pressed;
+                    assert!(matches!(
+                        window.message(WM_KEYDOWN, usize::from(VK_ESCAPE), 0),
+                        Some(Effect::Finish(None))
+                    ));
+                }
+            }
         }
     }
 

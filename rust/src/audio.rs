@@ -879,6 +879,28 @@ mod tests {
         assert!(own.ends_with(".exe"));
     }
 
+    fn mixer_rows_match<T>(sessions: &[AudioSession], handles: &HashMap<String, T>) -> bool {
+        handles.len() == sessions.iter().filter(|s| s.can_control()).count()
+            && sessions
+                .iter()
+                .all(|s| handles.contains_key(&s.key) == s.can_control())
+    }
+
+    #[test]
+    fn mixer_smoke_checks_only_controllable_rows() {
+        let mut rows = SessionRows::<u32>::new();
+        assert!(rows.push(row("native", true), 1, PartialEq::eq));
+        assert!(!rows.push(row("unverified", false), 2, PartialEq::eq));
+        assert!(mixer_rows_match(&rows.sessions, &rows.handles));
+        assert_eq!(rows.handles.remove("native"), Some(1));
+        assert!(!mixer_rows_match(&rows.sessions, &rows.handles));
+        rows.handles.insert("native".into(), 1);
+        rows.handles.insert(rows.sessions[1].key.clone(), 2);
+        assert!(!mixer_rows_match(&rows.sessions, &rows.handles));
+        rows.handles.remove("native");
+        assert!(!mixer_rows_match(&rows.sessions, &rows.handles));
+    }
+
     #[test]
     #[ignore = "requires a live Windows audio service"]
     fn read_only_mixer_smoke() {
@@ -890,13 +912,12 @@ mod tests {
                 backend.devices.len(),
                 sessions.len()
             );
-            assert_eq!(sessions.len(), backend.handles.len());
+            assert!(mixer_rows_match(&sessions, &backend.handles));
             for s in sessions {
                 assert_ne!(s.pid, std::process::id());
                 assert_ne!(s.pid, 0);
                 assert!(!s.exe_path.is_empty());
                 assert!(!s.device_name.is_empty());
-                assert!(backend.handles.contains_key(&s.key));
                 assert!((0.0..=1.0).contains(&s.volume));
             }
         }
