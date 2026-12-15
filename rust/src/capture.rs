@@ -34,6 +34,24 @@ struct Queue {
 }
 
 impl Queue {
+    fn set_mask(&mut self, mask: u32) {
+        if self.mask != mask {
+            self.pcm.clear();
+            self.mask = mask;
+            self.gap = true;
+        }
+    }
+
+    // The consumer supplies its empty buffer from the preceding read so that
+    // capture can accumulate the next packets without copying the current batch.
+    fn swap_pending(&mut self, pcm: &mut Vec<f32>) -> (u32, bool) {
+        debug_assert!(pcm.is_empty());
+        if !self.pcm.is_empty() {
+            std::mem::swap(&mut self.pcm, pcm);
+        }
+        (self.mask, std::mem::take(&mut self.gap))
+    }
+
     fn append(&mut self, samples: usize, data: Option<&[f32]>, gap: bool) {
         let limit = 2 * RATE as usize * self.mask.count_ones() as usize;
         if gap || self.pcm.len() + samples > limit {
@@ -42,6 +60,11 @@ impl Queue {
         }
         if samples > limit {
             return;
+        }
+        let required = self.pcm.len() + samples;
+        if required > self.pcm.capacity() {
+            let capacity = (self.pcm.capacity() * 2).max(required).min(limit);
+            self.pcm.reserve_exact(capacity - self.pcm.len());
         }
         match data {
             Some(pcm) => self.pcm.extend_from_slice(pcm),
@@ -85,7 +108,8 @@ impl Capture {
         })
     }
 
-    pub fn read(&mut self) -> Result<Vec<f32>> {
+    pub fn read_into(&mut self, pcm: &mut Vec<f32>) -> Result<()> {
+        pcm.clear();
         if self.worker.as_ref().is_none_or(|w| w.is_finished()) {
             if let Some(worker) = self.worker.take() {
                 worker.join().map_err(|_| "WASAPI worker panicked")??;
@@ -93,9 +117,10 @@ impl Capture {
             return Err("WASAPI worker stopped".into());
         }
         let mut queue = self.queue.lock().map_err(|_| "WASAPI queue unavailable")?;
-        self.mask = queue.mask;
-        self.gap |= std::mem::take(&mut queue.gap);
-        Ok(std::mem::take(&mut queue.pcm))
+        let (mask, gap) = queue.swap_pending(pcm);
+        self.mask = mask;
+        self.gap |= gap;
+        Ok(())
     }
     pub fn sample_rate(&self) -> u32 {
         RATE
@@ -211,16 +236,19 @@ struct Stream {
     capture: IAudioCaptureClient,
     client: IAudioClient,
     channels: usize,
+    started: bool,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.client.Stop();
+            if self.started {
+                let _ = self.client.Stop();
+            }
         }
     }
 }
 impl Stream {
-    fn open(client: IAudioClient, mask: u32, signal: HANDLE) -> windows::core::Result<Self> {
+    fn prepare(client: IAudioClient, mask: u32, signal: HANDLE) -> windows::core::Result<Self> {
         let fmt = format(mask);
         unsafe {
             client.Initialize(
@@ -233,13 +261,18 @@ impl Stream {
             )?;
             let capture = client.GetService::<IAudioCaptureClient>()?;
             client.SetEventHandle(signal)?;
-            client.Start()?;
             Ok(Self {
                 capture,
                 client,
                 channels: mask.count_ones() as usize,
+                started: false,
             })
         }
+    }
+    fn start(&mut self) -> windows::core::Result<()> {
+        unsafe { self.client.Start()? };
+        self.started = true;
+        Ok(())
     }
     fn drain(&self, queue: &Mutex<Queue>) -> Result<()> {
         // Bound each pass so the stop event cannot be starved by an active driver.
@@ -295,6 +328,42 @@ impl Drop for Apartment {
         }
     }
 }
+/// Check cancellation at the boundaries of driver calls, which themselves
+/// cannot be interrupted. In particular, do not retry a failed open after stop.
+fn open_stream<C, S>(
+    stopped: impl Fn() -> bool,
+    mut activate: impl FnMut() -> Result<C>,
+    mut prepare: impl FnMut(C, u32) -> Result<S>,
+    mut start: impl FnMut(&mut S) -> Result<()>,
+) -> Result<Option<(S, u32)>> {
+    let mut first = None;
+    for mask in [SURROUND, STEREO] {
+        if stopped() {
+            return Ok(None);
+        }
+        let client = activate();
+        if stopped() {
+            return Ok(None);
+        }
+        let prepared = prepare(client?, mask);
+        if stopped() {
+            return Ok(None);
+        }
+        let result = prepared.and_then(|mut stream| {
+            start(&mut stream)?;
+            Ok(stream)
+        });
+        if stopped() {
+            return Ok(None);
+        }
+        match result {
+            Ok(stream) => return Ok(Some((stream, mask))),
+            Err(e) if mask == SURROUND => first = Some(e),
+            Err(e) => return Err(format!("7.1: {}; stereo: {e}", first.unwrap())),
+        }
+    }
+    unreachable!()
+}
 fn run(pid: u32, stop: &OwnedHandle, queue: &Mutex<Queue>) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -304,25 +373,31 @@ fn run(pid: u32, stop: &OwnedHandle, queue: &Mutex<Queue>) -> Result<()> {
     let _apartment = Apartment;
     let signal = event(false)?;
     let handles = [raw(stop), raw(&signal)];
-    let client = activate(pid)?;
-    if unsafe { WaitForSingleObject(handles[0], 0) } == WAIT_OBJECT_0 {
+    let stopped = || unsafe { WaitForSingleObject(handles[0], 0) } == WAIT_OBJECT_0;
+    let Some((stream, mask)) = open_stream(
+        stopped,
+        || activate(pid),
+        |client, mask| Stream::prepare(client, mask, handles[1]).map_err(|e| e.to_string()),
+        |stream| stream.start().map_err(|e| e.to_string()),
+    )?
+    else {
         return Ok(());
-    }
-    let stream = match Stream::open(client, SURROUND, handles[1]) {
-        Ok(stream) => stream,
-        Err(first) => {
-            let stream = Stream::open(activate(pid)?, STEREO, handles[1])
-                .map_err(|e| format!("7.1: {first}; stereo: {e}"))?;
-            queue.lock().map_err(|_| "WASAPI queue unavailable")?.mask = STEREO;
-            stream
-        }
     };
+    if mask == STEREO {
+        queue
+            .lock()
+            .map_err(|_| "WASAPI queue unavailable")?
+            .set_mask(STEREO);
+    }
     loop {
         let ready = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
         if ready == WAIT_OBJECT_0 {
             return Ok(());
         }
         if ready == WAIT_TIMEOUT {
+            // Check for device invalidation even if audio stops signaling.
+            // No queued packets is normal for an idle process.
+            stream.drain(queue)?;
             continue;
         }
         if ready.0 != WAIT_OBJECT_0.0 + 1 {
@@ -335,6 +410,41 @@ fn run(pid: u32, stop: &OwnedHandle, queue: &Mutex<Queue>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_does_not_retry_or_start_capture() {
+        use std::cell::Cell;
+        for cancel_at in [0, 1, 2] {
+            let stopped = Cell::new(false);
+            let activations = Cell::new(0);
+            let starts = Cell::new(0);
+            let opened = open_stream(
+                || stopped.get(),
+                || {
+                    activations.set(activations.get() + 1);
+                    stopped.set(cancel_at == 2 && activations.get() == 2);
+                    Ok(())
+                },
+                |(), mask| {
+                    if mask == SURROUND {
+                        if cancel_at == 1 {
+                            stopped.set(true);
+                        }
+                        Err("unsupported surround".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |()| {
+                    starts.set(starts.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(activations.get(), if cancel_at == 1 { 1 } else { 2 });
+            assert_eq!(starts.get(), usize::from(cancel_at == 0));
+            assert_eq!(opened, (cancel_at == 0).then_some(((), STEREO)));
+        }
+    }
     #[test]
     fn formats_match_python() {
         for (mask, channels) in [(SURROUND, 8), (STEREO, 2)] {
@@ -354,6 +464,58 @@ mod tests {
         }
     }
     #[test]
+    fn stereo_fallback_reports_gap_after_initial_empty_read() {
+        let mut q = Queue {
+            mask: SURROUND,
+            gap: true,
+            ..Default::default()
+        };
+        let mut samples = Vec::new();
+        assert_eq!(q.swap_pending(&mut samples), (SURROUND, true));
+        assert!(samples.is_empty());
+
+        q.append(8, Some(&[0.75; 8]), false);
+        q.set_mask(STEREO);
+        q.append(38_400, None, false);
+        let (mask, gap) = q.swap_pending(&mut samples);
+        assert_eq!((mask, gap), (STEREO, true));
+        assert_eq!(samples.len(), 38_400);
+        assert!(samples.iter().all(|&sample| sample == 0.0));
+        let mut meter = crate::dsp::LoudnessMeter::new(RATE, 2, mask).unwrap();
+        assert_eq!(meter.feed(&samples).len(), 1);
+        samples.clear();
+        assert_eq!(q.swap_pending(&mut samples), (STEREO, false));
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn repeated_reads_reuse_two_buffers_without_mixing_batches() {
+        let mut q = Queue {
+            mask: STEREO,
+            ..Default::default()
+        };
+        let mut samples = Vec::new();
+        let mut warmed = Vec::new();
+        for n in 1..=6 {
+            q.append(2, Some(&[n as f32, -0.25]), false);
+            q.append(2, None, false);
+            assert_eq!(q.swap_pending(&mut samples), (STEREO, false));
+            assert_eq!(samples, [n as f32, -0.25, 0.0, 0.0]);
+            let storage = (samples.as_ptr(), samples.capacity());
+            if n <= 2 {
+                warmed.push(storage);
+            } else {
+                assert_eq!(storage, warmed[(n - 1) % 2]);
+            }
+            samples.clear();
+            assert_eq!(q.swap_pending(&mut samples), (STEREO, false));
+            assert!(samples.is_empty());
+            assert_eq!((samples.as_ptr(), samples.capacity()), storage);
+        }
+        assert_ne!(warmed[0].0, warmed[1].0);
+    }
+
+    #[test]
     fn discontinuity_silence_and_latency_limit() {
         let mut q = Queue {
             mask: STEREO,
@@ -368,6 +530,7 @@ mod tests {
         q.append(192_000, None, false);
         assert!(q.gap);
         assert_eq!(q.pcm.len(), 192_000);
+        assert!(q.pcm.capacity() <= 192_000);
     }
     #[test]
     fn never_capture_system_or_self() {
@@ -385,10 +548,14 @@ mod tests {
         let _apartment = Apartment;
         let signal = event(false).unwrap();
         let pid = std::process::id();
-        let client = activate(pid).unwrap();
-        let stream = Stream::open(client, SURROUND, raw(&signal))
-            .or_else(|_| Stream::open(activate(pid).unwrap(), STEREO, raw(&signal)))
-            .unwrap();
+        let (stream, _) = open_stream(
+            || false,
+            || activate(pid),
+            |client, mask| Stream::prepare(client, mask, raw(&signal)).map_err(|e| e.to_string()),
+            |stream| stream.start().map_err(|e| e.to_string()),
+        )
+        .unwrap()
+        .unwrap();
         let queue = Mutex::new(Queue {
             mask: if stream.channels == 8 {
                 SURROUND

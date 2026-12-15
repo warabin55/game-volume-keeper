@@ -25,6 +25,10 @@ jobs:
         run: cargo fmt --check
       - name: Run tests
         run: cargo +stable test --locked
+      - name: Test isolated update and rollback
+        run: cargo +stable test --locked update_install::tests::isolated_update_and_rollback -- --ignored --exact
+      - name: Test expired UI update
+        run: cargo +stable test --locked update_install::tests::expired_ui_update_does_not_quit_or_replace_executable -- --ignored --exact
       - name: Build preview
         run: cargo +stable build --release --locked
       - uses: actions/upload-artifact@v7

@@ -3,7 +3,7 @@
 use crate::engine::{Command, View};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::{null, null_mut},
 };
 
@@ -11,6 +11,8 @@ const TITLE: &str = "GameVolumeKeeper Rust";
 const POP_CLASS: &str = "GameVolumeKeeper Rust Meter";
 const TRAY_MSG: u32 = 0x8000 + 42;
 const SHOW_MSG: u32 = TRAY_MSG + 1;
+const MODE_PROP: &str = "GVK.Rust.LaunchMode";
+const PENDING_MODE_PROP: &str = "GVK.Rust.PendingLaunchMode";
 const BG: u32 = 0x201a18;
 const CARD: u32 = 0x2e2522;
 const PANEL: u32 = 0x463732;
@@ -21,7 +23,10 @@ const LIGHT: u32 = 0xffb388;
 const GREEN: u32 = 0x7cb93f;
 const YELLOW: u32 = 0x0b9ef5;
 const ROW: i32 = 32;
+const COMPACT_WIDTH: i32 = 944;
+const COMPACT_HEIGHT: i32 = 530;
 const FIRST: i32 = 347;
+const AUTO_INCREASE_CHECK: (i32, i32, i32) = (35, 205, 253);
 use crate::{config::normalize_path, dialogs, startup, update};
 use std::time::{Duration, Instant};
 fn wide(s: &str) -> Vec<u16> {
@@ -38,6 +43,8 @@ enum Action {
     Row(usize),
     Rule(usize, usize),
     Tab(usize),
+    JumpToLive,
+    ShowExcluded,
     Chat,
     Bypass,
     Enable,
@@ -58,6 +65,7 @@ enum Action {
     Sample,
     Guide,
     Tips,
+    AllowAutoVolumeIncrease,
     All,
     Startup,
     HideIgnored,
@@ -78,6 +86,89 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 thread_local! { static STATE:RefCell<Option<Ui>>=const {RefCell::new(None)}; }
+struct SessionEnd {
+    hwnd: HWND,
+    tx: Sender<Command>,
+    finished: Receiver<()>,
+}
+thread_local! {
+    // Separate from STATE: Windows can send these messages inside a modal dialog.
+    static SESSION_END: RefCell<Option<SessionEnd>> = const { RefCell::new(None) };
+    static UPDATE_CONFIRM: RefCell<Option<UpdateConfirm>> = const { RefCell::new(None) };
+    static UPDATE_MODAL: Cell<bool> = const { Cell::new(false) };
+    static REMOVAL: RefCell<Option<Removal>> = const { RefCell::new(None) };
+    static REMOVAL_MODAL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct UpdateConfirm {
+    owner: HWND,
+    offer: update::Offer,
+}
+
+fn present_update(
+    present: impl FnOnce(&UpdateConfirm) -> bool,
+    resolve: impl FnOnce(UpdateConfirm),
+) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UPDATE_MODAL.with(|busy| busy.set(false));
+        }
+    }
+    if UPDATE_MODAL.with(Cell::get)
+        || REMOVAL_MODAL.with(Cell::get)
+        || !STATE.with(|state| state.try_borrow_mut().is_ok())
+    {
+        return;
+    }
+    let Some(request) = UPDATE_CONFIRM.with(|pending| pending.borrow_mut().take()) else {
+        return;
+    };
+    UPDATE_MODAL.with(|busy| busy.set(true));
+    let _reset = Reset;
+    if present(&request) {
+        resolve(request);
+    }
+}
+
+struct Removal {
+    owner: HWND,
+    paths: Vec<String>,
+    question: String,
+}
+
+fn present_removal(present: impl FnOnce(&Removal) -> bool, resolve: impl FnOnce(Removal)) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REMOVAL_MODAL.with(|busy| busy.set(false));
+        }
+    }
+    if UPDATE_MODAL.with(Cell::get)
+        || REMOVAL_MODAL.with(Cell::get)
+        || !STATE.with(|state| state.try_borrow_mut().is_ok())
+    {
+        return;
+    }
+    let Some(request) = REMOVAL.with(|pending| pending.borrow_mut().take()) else {
+        return;
+    };
+    REMOVAL_MODAL.with(|busy| busy.set(true));
+    let _reset = Reset;
+    if present(&request) {
+        resolve(request);
+    }
+}
+
+fn removal_still_current(request: &Removal, view: &View, tab: usize, selected: &[String]) -> bool {
+    view.activated
+        && view.armed
+        && tab == 1
+        && remembered_removals(&entries(view, tab), selected)
+            .iter()
+            .map(|row| &row.path)
+            .eq(request.paths.iter())
+}
 
 struct Ui {
     hwnd: HWND,
@@ -85,33 +176,121 @@ struct Ui {
     rx: Receiver<View>,
     tx: Sender<Command>,
     view: Option<View>,
+    initial_view: Option<View>,
+    apply_all_pressed: bool,
     selected: Vec<String>,
     anchor: Option<String>,
     tab: usize,
     rule: [Option<String>; 2],
     rule_top: [usize; 2],
+    displayed_rules: [Vec<String>; 2],
+    wheel_remainder: [i32; 4],
     current: i32,
     drag: Option<(usize, RECT, f64)>,
+    scrollbar: Option<ScrollBar>,
+    scroll_drag_offset: Option<i32>,
     slider_display: SliderDisplay,
     displayed_rows: Vec<(usize, String)>,
+    painted_rows_cache: [Option<Vec<Entry>>; 2],
     capture: Option<usize>,
     hover: Option<(Action, Instant)>,
     tip_visible: bool,
     autostart: bool,
     notice: String,
+    recovery_notice: Option<String>,
     update_text: String,
     background: bool,
+    interactive_exit: bool,
+    suppress_exit_warning: bool,
     ready: bool,
     first: bool,
     top: usize,
     rows: usize,
     hits: Vec<(RECT, Action)>,
+    accessibility_tab_rects: [Option<RECT>; 3],
+    focus: Option<Action>,
+    focus_row: Option<String>,
     keys: [bool; 2],
+    key_ids: [i32; 2],
     specs: [String; 2],
     tray: bool,
     taskbar_created: u32,
     last_popup: Option<(i32, i32, i32, i32, String)>,
+    foreground_feedback: Option<(u64, u32, String, Instant)>,
+    popup_trace: Option<PopupTrace>,
 }
+#[derive(Debug, PartialEq, Eq)]
+struct PopupTrace {
+    pid: u32,
+    path: String,
+    remeasuring: bool,
+    state: &'static str,
+}
+fn overlay_log(event: &str, trace: &PopupTrace, reason: &str) {
+    use std::{fs, io::Write};
+    let path = crate::config::default_path().with_file_name("overlay.log");
+    let name = trace.path.rsplit(['\\', '/']).next().unwrap_or("");
+    let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
+    if fs::metadata(&path).is_ok_and(|m| m.len() >= 256 * 1024)
+        && fs::rename(&path, path.with_extension("log.1")).is_err()
+    {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            file,
+            "{} {event} pid={} exe={name} mode={} reason={reason}",
+            crate::engine::local_timestamp(),
+            trace.pid,
+            if trace.remeasuring {
+                "remeasure"
+            } else {
+                "measure"
+            }
+        );
+    }
+}
+fn measurement_progress(m: &crate::engine::OverlayView) -> String {
+    match m.waiting {
+        Some("capture_retry") => "音声待ち（再試行中）".into(),
+        Some(_) if m.remeasuring => "再計測待ち".into(),
+        Some(_) => "音声待ち".into(),
+        None => format!("{}/{}", m.samples, m.total),
+    }
+}
+
+fn popup_hide_reason(view: Option<&View>, trace: &PopupTrace, foreground: u32) -> &'static str {
+    if foreground != trace.pid {
+        return "foreground_changed";
+    }
+    let Some(view) = view else {
+        return "view_unavailable";
+    };
+    if !view.armed || view.bypass {
+        return "control_disabled";
+    }
+    if !view.healthy {
+        return "audio_scan_failed";
+    }
+    let path = &trace.path;
+    if view
+        .reasons
+        .get(path)
+        .is_some_and(|s| matches!(s.as_str(), "再計測完了" | "計測完了"))
+    {
+        return "measurement_complete";
+    }
+    if view
+        .settings
+        .games
+        .get(path)
+        .is_none_or(|g| !g.enabled || g.manual_volume.is_some())
+    {
+        return "target_changed";
+    }
+    "no_matching_measurement"
+}
+
 #[derive(Default)]
 struct SliderDisplay {
     pending: [Option<(u64, f64)>; 2],
@@ -137,13 +316,52 @@ impl SliderDisplay {
             .map_or(acknowledged, |(_, value)| value)
     }
 }
+fn painted_index(rows: &[(usize, String)], key: &str) -> Option<usize> {
+    rows.iter().find(|(_, k)| k == key).map(|(index, _)| *index)
+}
+
+fn manual_default(tab: usize) -> i32 {
+    if tab == 1 { 5 } else { 100 }
+}
+
+fn selected_volume(rows: &[Entry], selected: &[String], preferred: &str) -> Option<i32> {
+    let volume = |key: &str| {
+        rows.iter()
+            .find(|r| r.actionable && r.key == key)
+            .map(|r| r.volume)
+    };
+    selected
+        .iter()
+        .find(|key| *key == preferred)
+        .and_then(|key| volume(key))
+        .or_else(|| selected.iter().rev().find_map(|key| volume(key)))
+}
+
 fn rendered_row(displayed: &[(usize, String)], rows: &[Entry], index: usize) -> Option<usize> {
     let (_, key) = displayed.iter().find(|(i, _)| *i == index)?;
     rows.iter().position(|row| row.key == *key)
 }
+fn accept_row_context(
+    displayed: &[(usize, String)],
+    rows: &[Entry],
+    painted_index: usize,
+    capture: &mut Option<usize>,
+) -> Option<(usize, bool)> {
+    let index = rendered_row(displayed, rows, painted_index)?;
+    Some((index, capture.take().is_some()))
+}
+
 fn scaled(n: i32, dpi: i32) -> i32 {
     (n * dpi + 48) / 96
 }
+fn foreground_pid() -> u32 {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pid
+    }
+}
+
 fn dims(r: &RECT) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
@@ -155,6 +373,22 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         bottom: y + h,
     }
 }
+#[derive(Clone, Copy)]
+struct ScrollBar {
+    track: RECT,
+    thumb: RECT,
+    max_top: usize,
+}
+
+impl ScrollBar {
+    fn top_for(self, y: i32, offset: i32) -> usize {
+        let travel =
+            (self.track.bottom - self.track.top - (self.thumb.bottom - self.thumb.top)).max(1);
+        let pos = (y - offset - self.track.top).clamp(0, travel);
+        ((pos as u64 * self.max_top as u64 + travel as u64 / 2) / travel as u64) as usize
+    }
+}
+
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -212,7 +446,38 @@ impl Canvas {
         }
     }
 }
+fn canvas_dpi(dpi: i32, width: i32, height: i32) -> i32 {
+    dpi.min(width * 96 / COMPACT_WIDTH)
+        .min(height * 96 / COMPACT_HEIGHT)
+        .max(1)
+}
+
+unsafe fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
+}
+
+fn working_rect(r: RECT, area: RECT) -> RECT {
+    let (w, h) = dims(&r);
+    let (available_w, available_h) = dims(&area);
+    let w = w.min(available_w);
+    let h = h.min(available_h);
+    rect(
+        r.left.clamp(area.left, area.right - w),
+        r.top.clamp(area.top, area.bottom - h),
+        w,
+        h,
+    )
+}
+
 pub(crate) fn paint(hwnd: HWND, draw: impl FnOnce(&Canvas)) {
+    paint_layout(hwnd, false, draw);
+}
+
+fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let target = BeginPaint(hwnd, &mut ps);
@@ -221,6 +486,7 @@ pub(crate) fn paint(hwnd: HWND, draw: impl FnOnce(&Canvas)) {
         let (w, h) = dims(&r);
         if w > 0 && h > 0 && !target.is_null() {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let dpi = if compact { canvas_dpi(dpi, w, h) } else { dpi };
             let dc = CreateCompatibleDC(target);
             let bm = CreateCompatibleBitmap(target, w, h);
             let prev = SelectObject(dc, bm);
@@ -295,7 +561,10 @@ impl Screen<'_> {
     }
     #[allow(clippy::too_many_arguments)] // Same DIP geometry as btn, plus a separate checked state.
     fn check(&mut self, x: i32, y: i32, w: i32, s: &str, a: Action, on: bool, ok: bool) {
-        self.fill(x, y + 8, 14, 14, if on { BLUE } else { BG });
+        self.fill(x, y + 8, 14, 14, if on { BLUE } else { DIM });
+        if !on {
+            self.fill(x + 1, y + 9, 12, 12, BG);
+        }
         if on {
             self.c
                 .label(self.c.area(x - 1, y + 6, 16, 17), "✓", FG, false, true);
@@ -320,7 +589,7 @@ fn range(id: usize) -> (f64, f64) {
     match id {
         0 => (-60., -6.),
         1 => (-30., -3.),
-        _ => (1., 100.),
+        _ => (0., 100.),
     }
 }
 fn tip(a: Action) -> &'static str {
@@ -348,15 +617,97 @@ fn tip(a: Action) -> &'static str {
         Check => "GitHub の最新版を確認します。",
         Install => "更新内容を確認し、同意した場合のみ更新します。",
         Tips => "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
+        AllowAutoVolumeIncrease => {
+            "既定はオフ（自動で下げるだけ）。オンにすると、小さい音が続くときに少しずつ上げます。手動の再計測とは別の設定です。"
+        }
         HideIgnored => "状態が「除外」のアプリを一覧に表示しません。",
-        Remove => "選択したゲームの記憶を削除します（Delete キーでも可）。",
+        Remove => {
+            "選択したゲームの記憶を削除します。一覧で選択した行にフォーカスがあれば Delete キーでも操作できます。"
+        }
         Enable => "選択したゲームの音量管理を有効/無効に切り替えます。",
-        Ignore => "選択したアプリを除外リストに追加し、音量管理の対象から外します。",
+        AddDir => "自動検出するゲームフォルダを追加します。",
+        AddIgnore => "選んだ実行ファイルと同じ名前を除外します。",
+        Steam => "Steam ライブラリのフォルダを再検出します。",
+        AutoDirs => "手動追加とSteam検出の両方の対象フォルダから、ゲームを自動検出します。",
+        Ignore => "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。",
         Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
         Set | Slider(_) => "スライダーの音量で、選択したアプリを手動固定します。",
         _ => "",
     }
 }
+fn visible_rule_selection<'a>(
+    selected: Option<&'a str>,
+    painted: &[String],
+    current: &[String],
+) -> Option<&'a str> {
+    selected.filter(|key| {
+        painted.iter().any(|item| item == key) && current.iter().any(|item| item == key)
+    })
+}
+
+fn removal_help(kind: &str, selected: Option<&str>) -> String {
+    format!("{kind}を削除：{}", selected.unwrap_or("未選択"))
+}
+
+fn slider_up(vk: u16) -> bool {
+    matches!(vk, VK_RIGHT | VK_UP | VK_NEXT)
+}
+
+fn finish_apply_all_press(pressed: &mut bool, captured: bool, hit: Option<Action>) -> bool {
+    std::mem::take(pressed) && captured && hit == Some(Action::All)
+}
+
+fn observe_provisional_view(ready: &mut bool, view: &View, mark_ready: impl FnOnce()) -> bool {
+    if !*ready && view.healthy {
+        mark_ready();
+        *ready = true;
+    }
+    // A later device/scan failure does not revoke READY. Once the worker
+    // activates, retain its latest diagnostic state rather than aborting.
+    *ready && view.activated
+}
+
+fn newest_view(rx: &Receiver<View>, mut next: Option<View>) -> Result<Option<View>, TryRecvError> {
+    loop {
+        match rx.try_recv() {
+            Ok(v) => next = Some(v),
+            Err(TryRecvError::Empty) => return Ok(next),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn after_key_dispatch<R>(
+    dispatch: impl FnOnce(&mut Option<String>) -> R,
+    present: impl FnOnce(String),
+) -> R {
+    let mut help = None;
+    let result = dispatch(&mut help);
+    if let Some(message) = help {
+        present(message);
+    }
+    result
+}
+
+fn keydown_allowed(vk: u16, capture: bool, repeat: bool) -> bool {
+    !repeat || (!capture && !matches!(vk, VK_RETURN | VK_SPACE | VK_F1 | VK_DELETE))
+}
+
+fn wheel_rows(remainder: &mut i32, delta: i16) -> isize {
+    let total = *remainder + i32::from(delta);
+    *remainder = total % 120;
+    -3 * (total / 120) as isize
+}
+
+fn arrow_range(
+    from: usize,
+    to: usize,
+    anchor: Option<usize>,
+) -> (usize, std::ops::RangeInclusive<usize>) {
+    let anchor = anchor.unwrap_or(from);
+    (anchor, anchor.min(to)..=anchor.max(to))
+}
+
 fn hotkey_name(vk: u32) -> Option<String> {
     let name = match vk {
         8 | 27 => return Some(String::new()),
@@ -428,6 +779,7 @@ fn update_state() -> (String, String, bool, Action) {
     (desc, name, ok, action)
 }
 struct Entry {
+    actionable: bool,
     key: String,
     path: String,
     volume: i32,
@@ -435,6 +787,210 @@ struct Entry {
     mute: bool,
     cells: Vec<String>,
 }
+fn measure_block<'a>(v: &'a View, path: &str, session_key: Option<&str>) -> Option<&'a str> {
+    if !v.armed || v.bypass || !v.settings.level_setup_completed {
+        return Some("再計測できません（自動制御が停止中）");
+    }
+    if !v.healthy {
+        return Some("再計測できません（音声一覧を取得できません）");
+    }
+    match session_key {
+        Some(key) => v.sessions.iter().find(|s| s.key == key).map_or(
+            Some("この再生セッションは終了しました"),
+            |s| {
+                if s.identity_verified {
+                    s.remeasure_block
+                } else {
+                    Some("読み取り専用の再生セッションです")
+                }
+            },
+        ),
+        None => v.game_remeasure_block.get(path).copied(),
+    }
+}
+
+fn can_measure(v: &View, path: &str, session_key: Option<&str>) -> bool {
+    measure_block(v, path, session_key).is_none()
+}
+
+fn selected_row_command(
+    v: &View,
+    live: bool,
+    row: &Entry,
+    action: Action,
+    volume: f32,
+) -> Option<Command> {
+    use Action::*;
+    if !row_eligible(v, live, row, action) {
+        return None;
+    }
+    Some(match action {
+        Measure => {
+            if live {
+                Command::RemeasureSession(row.key.clone())
+            } else {
+                Command::Remeasure(row.path.clone())
+            }
+        }
+        Undo => {
+            if live {
+                Command::UndoSession(row.key.clone())
+            } else {
+                Command::Undo(row.path.clone())
+            }
+        }
+        Set => {
+            if live {
+                Command::SetSessionVolume(row.key.clone(), volume)
+            } else {
+                Command::SetVolume(row.path.clone(), volume)
+            }
+        }
+        Reference => {
+            if live {
+                Command::TargetFromSession(row.key.clone())
+            } else {
+                Command::TargetFromGame(row.path.clone())
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
+    if !row.actionable || row.path.is_empty() {
+        return false;
+    }
+    match action {
+        Action::Measure => can_measure(v, &row.path, live.then_some(row.key.as_str())),
+        Action::Undo => can_undo_row(v, live, row),
+        Action::Mute if live => v.settings.games.contains_key(&row.path),
+        Action::Set if !live => {
+            row.enabled && !v.bypass && !crate::engine::excluded(&v.settings, &row.path)
+        }
+        Action::Set | Action::Reference if live => {
+            row.enabled && !v.bypass && v.settings.level_setup_completed
+        }
+        _ => true,
+    }
+}
+
+fn selection_eligibility<'a>(
+    v: &View,
+    live: bool,
+    action: Action,
+    rows: impl Iterator<Item = &'a Entry>,
+) -> (usize, usize) {
+    rows.fold((0, 0), |(count, total), row| {
+        (
+            count + usize::from(row_eligible(v, live, row, action)),
+            total + 1,
+        )
+    })
+}
+
+fn partial_label(label: &str, eligible: usize, total: usize) -> String {
+    if eligible > 0 && eligible < total {
+        format!("{label} {eligible}/{total}")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn can_undo_row(v: &View, live: bool, row: &Entry) -> bool {
+    if live {
+        v.can_undo_sessions.contains(&row.key)
+    } else {
+        v.can_undo.contains(&row.path)
+    }
+}
+
+fn toggle_on<'a>(mut rows: impl Iterator<Item = &'a Entry>, get: fn(&Entry) -> bool) -> bool {
+    !rows.all(get)
+}
+
+fn selection_target_state<'a>(
+    v: &View,
+    live: bool,
+    action: Action,
+    rows: impl Iterator<Item = &'a Entry>,
+) -> Option<bool> {
+    let mut eligible = rows
+        .filter(|row| row_eligible(v, live, row, action))
+        .peekable();
+    eligible.peek()?;
+    match action {
+        Action::Enable => Some(live || toggle_on(eligible, |r| r.enabled)),
+        Action::Mute => Some(toggle_on(eligible, |r| r.mute)),
+        _ => None,
+    }
+}
+
+fn selection_help(selected: usize, focused_selected: Option<bool>) -> String {
+    match focused_selected {
+        Some(true) => format!("フォーカス行：選択済み（{selected} 件選択中）"),
+        Some(false) => format!("フォーカス行：未選択（{selected} 件選択中）"),
+        None => format!("{selected} 件選択中"),
+    }
+}
+
+fn delete_shortcut(
+    tab: usize,
+    visible_focus: Option<Action>,
+    focused_key: Option<&str>,
+    selected: &[String],
+) -> bool {
+    tab == 1
+        && matches!(visible_focus, Some(Action::Row(_)))
+        && focused_key.is_some_and(|key| selected.iter().any(|selected| selected == key))
+}
+
+fn remembered_removals<'a>(rows: &'a [Entry], selected: &[String]) -> Vec<&'a Entry> {
+    rows.iter()
+        .filter(|row| !row.path.is_empty() && selected.contains(&row.key))
+        .collect()
+}
+
+fn removal_question(rows: &[&Entry]) -> String {
+    let names = rows
+        .iter()
+        .take(4)
+        .map(|row| {
+            format!(
+                "・{}",
+                row.cells
+                    .first()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&row.path)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let extra = if rows.len() > 4 {
+        format!("\nほか {} 件", rows.len() - 4)
+    } else {
+        String::new()
+    };
+    format!(
+        "選択した {} 件のゲームの記憶音量と設定を削除しますか？\n\n{names}{extra}",
+        rows.len()
+    )
+}
+
+fn selection_label(selected: &[String], displayed: &[(usize, String)]) -> Option<String> {
+    let unseen = selected
+        .iter()
+        .filter(|key| painted_index(displayed, key).is_none())
+        .count();
+    if unseen > 0 {
+        Some(format!("画面外 {unseen}件"))
+    } else if selected.len() > 1 {
+        Some(format!("{} 件選択中", selected.len()))
+    } else {
+        None
+    }
+}
+
 fn entries(v: &View, tab: usize) -> Vec<Entry> {
     let cfg = &v.settings;
     let mut rows = Vec::new();
@@ -442,7 +998,7 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
         let p = normalize_path(path);
         let g = cfg.games.get(&p);
         let exe = path.rsplit(['\\', '/']).next().unwrap_or(path);
-        let ignored = cfg.exclude_exes.iter().any(|s| s.eq_ignore_ascii_case(exe));
+        let ignored = crate::engine::excluded(cfg, &p);
         if session.is_some() && ignored && cfg.hide_ignored {
             return;
         }
@@ -451,7 +1007,8 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
             .or_else(|| g.map(|g| g.display_name.clone()))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| exe.into());
-        let enabled = g.is_some_and(|g| g.enabled) || session.is_some_and(|s| s.enabled);
+        let enabled =
+            !ignored && session.map_or_else(|| g.is_some_and(|g| g.enabled), |s| s.enabled);
         let mute = g.is_some_and(|g| g.mute_when_inactive);
         let vol = g
             .and_then(|g| g.manual_volume.or(g.fixed_volume))
@@ -460,14 +1017,56 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
         let lufs = g
             .and_then(|g| g.measured_lufs)
             .map_or("—".into(), |n| format!("{n:.1}"));
-        let mode = if ignored {
+        let reason = match session {
+            Some(s) => s.session_reason.clone(),
+            None => v.reasons.get(&p).cloned(),
+        }
+        .unwrap_or_default();
+        let actionable = session.is_none_or(|s| s.identity_verified);
+        let measurement_applies =
+            session.is_none_or(|s| v.measurement_session_keys.get(&p) == Some(&s.key));
+        let mode = if !actionable {
+            "読み取り専用".into()
+        } else if ignored {
             "除外".into()
-        } else if let Some(n) = v.progress.get(&p) {
-            format!("計測中 {n}/{}", cfg.sample_count)
+        } else if let Some(m) = v
+            .overlay
+            .as_ref()
+            .filter(|m| measurement_applies && normalize_path(&m.exe_path) == p)
+        {
+            if m.waiting.is_some() {
+                measurement_progress(m)
+            } else {
+                format!(
+                    "{} {}",
+                    if m.remeasuring {
+                        "再計測中"
+                    } else {
+                        "計測中"
+                    },
+                    measurement_progress(m)
+                )
+            }
+        } else if reason.starts_with("再計測待ち") || reason.starts_with("再計測一時停止")
+        {
+            reason.clone()
+        } else if let Some(n) = v.progress.get(&p).filter(|_| measurement_applies) {
+            if *n == 0 {
+                "音声待ち".into()
+            } else {
+                let phase = if reason == "再計測中" {
+                    "再計測中"
+                } else {
+                    "計測中"
+                };
+                format!("{phase} {n}/{}", cfg.sample_count)
+            }
         } else if session.is_some_and(|s| s.muted) {
             "ミュート".into()
         } else if !enabled {
             "対象外".into()
+        } else if session.is_some_and(|s| s.session_fixed) {
+            "個別固定".into()
         } else if g.is_some_and(|g| g.manual_volume.is_some()) {
             "手動固定".into()
         } else if vol.is_some() {
@@ -475,7 +1074,6 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
         } else {
             "待機中".into()
         };
-        let reason = v.reasons.get(&p).cloned().unwrap_or_default();
         let cells = if let Some(s) = session {
             vec![
                 name,
@@ -503,6 +1101,7 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
             ]
         };
         rows.push(Entry {
+            actionable,
             key: session.map_or_else(|| p.clone(), |s| s.key.clone()),
             path: p,
             volume: session.map_or(vol.unwrap_or(5), |s| percentage(s.volume)),
@@ -522,6 +1121,104 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
     }
     rows
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExclusionChange {
+    AddName,
+    ReAdd,
+    RemoveRule,
+}
+
+fn other_exclusion_paths(v: &View, paths: &[String], change: ExclusionChange) -> Vec<String> {
+    use std::collections::BTreeSet;
+    fn basename(path: &str) -> &str {
+        path.rsplit('\\').next().unwrap_or_default()
+    }
+    let paths: BTreeSet<_> = paths.iter().map(|p| normalize_path(p)).collect();
+    let names: BTreeSet<_> = paths.iter().map(|p| basename(p)).collect();
+    let before: BTreeSet<_> = v
+        .settings
+        .exclude_exes
+        .iter()
+        .map(|p| normalize_path(p))
+        .collect();
+    let mut after = before.clone();
+    match change {
+        ExclusionChange::AddName => after.extend(
+            names
+                .iter()
+                .filter(|n| n.len() > 4 && n.ends_with(".exe"))
+                .map(|n| (*n).into()),
+        ),
+        ExclusionChange::ReAdd => {
+            after.retain(|r| !paths.contains(r) && !names.contains(r.as_str()))
+        }
+        ExclusionChange::RemoveRule => after.retain(|r| !paths.contains(r)),
+    }
+    let is_excluded =
+        |rules: &BTreeSet<String>, p: &str| rules.contains(p) || rules.contains(basename(p));
+    v.settings
+        .games
+        .keys()
+        .chain(v.sessions.iter().map(|s| &s.exe_path))
+        .map(|p| normalize_path(p))
+        .filter(|p| {
+            !p.is_empty() && !paths.contains(p) && is_excluded(&before, p) != is_excluded(&after, p)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn plan_hotkey_change(
+    old: &str,
+    other: &str,
+    candidate: &str,
+    armed: bool,
+    registered: bool,
+    mut try_register: impl FnMut(u32, u32) -> bool,
+) -> Result<Option<bool>, &'static str> {
+    if candidate.is_empty() {
+        return Ok(Some(false));
+    }
+    let Some((mods, vk)) = shortcut(candidate) else {
+        return Err("このキーの組み合わせは使用できません。元の設定を保持しました。");
+    };
+    if shortcut(other) == Some((mods, vk)) {
+        return Err("もう一方のホットキーと重複しています。元の設定を保持しました。");
+    }
+    if !armed || (registered && shortcut(old) == Some((mods, vk))) {
+        return Ok(None);
+    }
+    if try_register(mods, vk) {
+        Ok(Some(true))
+    } else {
+        Err("ホットキーを登録できませんでした。元の設定を保持しました。")
+    }
+}
+
+fn all_rows_selection(v: &View, tab: usize, focus: &str) -> Option<(Vec<String>, Option<i32>)> {
+    if tab == 2 {
+        return None;
+    }
+    let rows = entries(v, tab);
+    let keys: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
+    let volume = selected_volume(&rows, &keys, focus);
+    Some((keys, volume))
+}
+
+fn local_hotkey(payload: LPARAM) -> Option<u16> {
+    let modifiers = (payload as u32) & 0xffff;
+    let key = ((payload as u32) >> 16) as u16;
+    match (modifiers & !MOD_NOREPEAT, key) {
+        (0, VK_F1) | (MOD_SHIFT, VK_F10) | (MOD_CONTROL, 65) => Some(key),
+        _ => None,
+    }
+}
+
+fn native_close(mods: u32, key: u32) -> bool {
+    mods & !MOD_NOREPEAT == MOD_ALT && key == u32::from(VK_F4)
+}
+
 fn shortcut(spec: &str) -> Option<(u32, u32)> {
     let mut mods = MOD_NOREPEAT;
     let mut vk = None;
@@ -571,23 +1268,37 @@ fn shortcut(spec: &str) -> Option<(u32, u32)> {
             }
         }
     }
-    Some((mods, vk?))
+    let vk = vk?;
+    (!(native_close(mods, vk) || vk == u32::from(VK_F12) && mods == MOD_NOREPEAT)
+        && ((mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0 || (112..=135).contains(&vk)))
+    .then_some((mods, vk))
 }
 
 impl Ui {
     fn draw(&mut self, c: &Canvas) {
+        self.accessibility_tab_rects = [None; 3];
         use Action::*;
         self.hits.clear();
         self.displayed_rows.clear();
+        self.scrollbar = None;
         let (w, h) = (c.width, c.height);
-        dialogs::anchors(&[
+        let (check_x, check_y, check_width) = AUTO_INCREASE_CHECK;
+        let anchors = [
             rect(35, 129, w - 480, 24),
+            rect(check_x, check_y, check_width, 30),
             rect(w - 258, 14, 122, 30),
             rect(30, h - 95, 73, 30),
             rect(279, h - 95, 152, 30),
             rect(214, h - 68, 177, 30),
             rect(w - 45, -32, 45, 32),
-        ]);
+        ];
+        let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        dialogs::anchors(&anchors.map(|r| RECT {
+            left: r.left * c.dpi / monitor_dpi,
+            right: r.right * c.dpi / monitor_dpi,
+            top: r.top * c.dpi / monitor_dpi,
+            bottom: r.bottom * c.dpi / monitor_dpi,
+        }));
         let mut d = Screen {
             c,
             hits: &mut self.hits,
@@ -637,6 +1348,10 @@ impl Ui {
         let duck = slider_value(1, 20. * f64::from(cfg.chat_factor).log10());
         let (status, color) = if !armed {
             ("プレビュー".into(), YELLOW)
+        } else if !v.healthy {
+            ("音声接続を確認中".into(), YELLOW)
+        } else if !cfg.level_setup_completed {
+            ("初期音量設定待ち".into(), YELLOW)
         } else if v.bypass {
             ("バイパス中".into(), DIM)
         } else if v.chat {
@@ -688,20 +1403,39 @@ impl Ui {
             Bypass,
             armed,
         );
-        d.fill(18, 58, w - 36, 194, PANEL);
-        d.fill(19, 59, w - 38, 192, CARD);
+        d.fill(18, 58, w - 36, 204, PANEL);
+        d.fill(19, 59, w - 38, 202, CARD);
         c.label(c.area(35, 69, 108, 30), "基本設定", FG, true, false);
         let (upd, lbl, can, action) = update_state();
+        let measure_notice = if self.tab != 2 && armed && !self.selected.is_empty() {
+            let data = entries(v, self.tab);
+            let mut selected = data.iter().filter(|row| self.selected.contains(&row.key));
+            selected.next().and_then(|row| {
+                let reason =
+                    measure_block(v, &row.path, (self.tab == 0).then_some(row.key.as_str()))?;
+                selected
+                    .all(|row| !row_eligible(v, self.tab == 0, row, Measure))
+                    .then_some(reason)
+            })
+        } else {
+            None
+        };
         d.text(
             145,
             69,
             w - 330,
-            if self.notice.is_empty() {
-                &upd
+            if let Some(recovery) = &self.recovery_notice {
+                recovery
+            } else if self.notice.is_empty() {
+                measure_notice.unwrap_or(&upd)
             } else {
                 &self.notice
             },
-            DIM,
+            if self.recovery_notice.is_some() {
+                YELLOW
+            } else {
+                DIM
+            },
         );
         d.btn(w - 178, 69, 143, &lbl, action, can);
         let k = w - 415;
@@ -761,12 +1495,21 @@ impl Ui {
             };
             d.text(k + 320, y + 10, 65, state, col);
         }
-        d.text(
-            35,
-            207,
-            w - 470,
-            "変更は自動保存  ·  Backspace / Esc でホットキー解除",
+        d.check(
+            check_x,
+            check_y,
+            check_width,
+            "自動調整で音量アップを許可",
+            AllowAutoVolumeIncrease,
+            cfg.allow_auto_volume_increase,
+            true,
+        );
+        c.label(
+            c.area(35, 234, w - 470, 22),
+            "変更は自動保存  ·  Backspace / Esc でホットキー解除  ·  F1 キー操作",
             DIM,
+            false,
+            false,
         );
         d.check(
             w - 438,
@@ -779,9 +1522,9 @@ impl Ui {
         );
         d.btn(w - 231, 207, 196, "全ゲームへ適用（固定解除）", All, armed);
         for (i, x, b, t) in [
-            (0, 18, 158, "起動中の音声アプリ"),
-            (1, 176, 158, "記憶済みゲーム一覧"),
-            (2, 334, 188, "対象フォルダ・除外設定"),
+            (0, 18, 158, crate::accessibility::label(0)),
+            (1, 176, 158, crate::accessibility::label(1)),
+            (2, 334, 188, crate::accessibility::label(2)),
         ] {
             let r = c.area(x, 266, b, 36);
             c.fill(
@@ -797,6 +1540,7 @@ impl Ui {
             );
             c.label(r, t, if self.tab == i { LIGHT } else { DIM }, false, true);
             d.hits.push((r, Tab(i)));
+            self.accessibility_tab_rects[i] = Some(r);
         }
         d.fill(18, 302, w - 36, h - 318, CARD);
         self.rows = visible_rows(h);
@@ -811,13 +1555,14 @@ impl Ui {
                     if i == 0 {
                         "自動検出するゲームフォルダ"
                     } else {
-                        "除外する実行ファイル（exe名）"
+                        "除外ルール（実行ファイル名またはフルパス）"
                     },
                     FG,
                 );
                 d.fill(x, 340, b, h - 420, BG);
                 let n = ((h - 420) / ROW).max(1) as usize;
                 self.rule_top[i] = self.rule_top[i].min(items.len().saturating_sub(n));
+                self.displayed_rules[i].clear();
                 for (j, s) in items.iter().enumerate().skip(self.rule_top[i]).take(n) {
                     let y = 340 + (j - self.rule_top[i]) as i32 * ROW;
                     let r = c.area(x, y, b, ROW);
@@ -826,6 +1571,7 @@ impl Ui {
                     }
                     d.text(x + 6, y, b - 12, s, FG);
                     d.hits.push((r, Rule(i, j)));
+                    self.displayed_rules[i].push(s.clone());
                 }
                 d.btn(
                     x,
@@ -845,14 +1591,19 @@ impl Ui {
                     60,
                     "削除",
                     if i == 0 { DelDir } else { DelIgnore },
-                    self.rule[i].is_some(),
+                    visible_rule_selection(
+                        self.rule[i].as_deref(),
+                        &self.displayed_rules[i],
+                        items,
+                    )
+                    .is_some(),
                 );
                 if i == 0 {
                     d.check(
                         x + 170,
                         309,
                         b - 173,
-                        "Steam 自動検出",
+                        "自動検出を有効",
                         AutoDirs,
                         cfg.auto_detect_dirs,
                         true,
@@ -885,7 +1636,8 @@ impl Ui {
                 ]
             };
             let total: i32 = cols.iter().map(|(_, n)| n).sum();
-            let data = entries(v, self.tab);
+            let data =
+                self.painted_rows_cache[self.tab].get_or_insert_with(|| entries(v, self.tab));
             self.top = self.top.min(data.len().saturating_sub(self.rows));
             let b = w - 76;
             d.fill(30, FIRST - 32, b, 32, PANEL);
@@ -918,6 +1670,30 @@ impl Ui {
                 }
                 x += width;
             }
+            if data.is_empty() {
+                let (message, next) = if live {
+                    if !v.healthy {
+                        ("Windows の音声接続を確認しています。", None)
+                    } else if cfg.hide_ignored && !v.sessions.is_empty() {
+                        (
+                            "表示できる音声アプリはありません。",
+                            Some((152, "除外も表示", ShowExcluded)),
+                        )
+                    } else {
+                        ("ゲームやアプリで音を再生すると、ここに表示されます。", None)
+                    }
+                } else {
+                    (
+                        "音量を記憶したゲームはまだありません。音声アプリから対象に追加できます。",
+                        Some((200, "起動中の音声アプリへ", JumpToLive)),
+                    )
+                };
+                let area = c.area(36, FIRST + 2, b - 12, 27);
+                c.label(area, message, DIM, false, true);
+                if let Some((width, label, action)) = next {
+                    d.btn(30 + (b - width) / 2, FIRST + 32, width, label, action, true);
+                }
+            }
             let sy = FIRST - 32;
             let sh = h - 106 - sy;
             d.fill(w - 45, sy, 15, sh, BG);
@@ -926,31 +1702,63 @@ impl Ui {
             let thumb = (track * self.rows as i32 / span).max(15);
             let delta = (track - thumb) * self.top as i32 / (span - self.rows as i32).max(1);
             d.fill(w - 45, sy + 16 + delta, 15, thumb, PANEL);
+            self.scrollbar = Some(ScrollBar {
+                track: c.area(w - 45, sy + 16, 15, track),
+                thumb: c.area(w - 45, sy + 16 + delta, 15, thumb),
+                max_top: data.len().saturating_sub(self.rows),
+            });
             for (y, l, a) in [(sy, "▲", Prev), (sy + sh - 16, "▼", Next)] {
                 c.label(c.area(w - 45, y, 15, 16), l, DIM, false, true);
                 d.hits.push((c.area(w - 45, y, 15, 16), a));
             }
             let mut x = 30;
             let ok = armed && !self.selected.is_empty();
+            let selected = data.iter().filter(|row| {
+                self.selected.contains(&row.key) && row.actionable && !row.path.is_empty()
+            });
+            let enable_label = if !ok {
+                "有効/無効"
+            } else if selection_target_state(v, self.tab == 0, Enable, selected.clone())
+                == Some(true)
+            {
+                "有効にする"
+            } else {
+                "無効にする"
+            };
+            let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
+            let mute_label = if !ok || mute_rows.clone().next().is_none() {
+                "非アクティブ消音"
+            } else if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
+                "非アクティブ消音 ON"
+            } else {
+                "非アクティブ消音 OFF"
+            };
             let actions: &[(&str, Action, i32)] = if live {
                 &[
                     ("再計測", Measure, 73),
                     ("対象に追加", Enable, 98),
                     ("除外", Ignore, 60),
-                    ("非アクティブ消音切替", Mute, 152),
+                    (mute_label, Mute, 152),
                     ("この音量を目標基準にする", Reference, 178),
                 ]
             } else {
                 &[
-                    ("有効/無効", Enable, 94),
+                    (enable_label, Enable, 94),
                     ("再計測", Measure, 73),
                     ("固定解除", Unlock, 88),
-                    ("非アクティブ消音", Mute, 132),
+                    (mute_label, Mute, 132),
                     ("目標基準にする", Reference, 121),
                 ]
             };
             for &(s, a, b) in actions {
-                d.btn(x, h - 95, b, s, a, ok);
+                let available = ok && selected.clone().any(|r| row_eligible(v, live, r, a));
+                let label = if a == Measure {
+                    let (n, total) = selection_eligibility(v, live, a, selected.clone());
+                    partial_label(s, n, total)
+                } else {
+                    s.to_owned()
+                };
+                d.btn(x, h - 95, b, &label, a, available);
                 x += b + 6;
             }
             if live {
@@ -966,27 +1774,24 @@ impl Ui {
             } else {
                 d.btn(w - 94, h - 95, 64, "削除", Remove, ok);
             }
-            if self.selected.len() > 1 {
+            if let Some(label) = selection_label(&self.selected, &self.displayed_rows) {
                 d.text(
                     if live { w - 118 } else { w - 190 },
                     h - 95,
                     88,
-                    &format!("{} 件選択中", self.selected.len()),
+                    &label,
                     DIM,
                 );
             }
             d.text(30, h - 57, 70, "手動音量", FG);
             let current = slider_value(2, f64::from(self.current)) as i32;
-            d.slider(103, h - 52, w - 376, 2, f64::from(current), ok);
+            let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
+            let can_set = ok && set_count > 0;
+            let set_label = if live { "固定" } else { "保存" };
+            let set_label = partial_label(set_label, set_count, set_total);
+            d.slider(103, h - 52, w - 376, 2, f64::from(current), can_set);
             d.text(w - 267, h - 57, 52, &format!("{current}%"), FG);
-            d.btn(
-                w - 209,
-                h - 57,
-                65,
-                if live { "固定" } else { "保存" },
-                Set,
-                ok,
-            );
+            d.btn(w - 209, h - 57, 65, &set_label, Set, can_set);
             d.btn(
                 w - 138,
                 h - 57,
@@ -995,7 +1800,7 @@ impl Ui {
                 Undo,
                 ok && data
                     .iter()
-                    .any(|r| self.selected.contains(&r.key) && v.can_undo.contains(&r.path)),
+                    .any(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, Undo)),
             );
         }
         if self.tip_visible
@@ -1017,12 +1822,141 @@ impl Ui {
             }
         }
     }
+    fn set_focus(&mut self, a: Option<Action>) {
+        self.focus_row = a.and_then(|a| match a {
+            Action::Row(i) => self
+                .displayed_rows
+                .iter()
+                .find(|(j, _)| *j == i)
+                .map(|(_, key)| key.clone()),
+            _ => None,
+        });
+        self.focus = a;
+    }
+
+    fn visible_focus(&self) -> Option<Action> {
+        match self.focus? {
+            Action::Row(_) => self
+                .focus_row
+                .as_deref()
+                .and_then(|key| painted_index(&self.displayed_rows, key))
+                .map(Action::Row),
+            a => Some(a),
+        }
+    }
+
+    fn publish_tab_accessibility(&self) {
+        use crate::accessibility::{self as a11y, Bounds, View};
+        unsafe {
+            let hwnd = self.hwnd;
+            if !self.ready || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                a11y::publish(hwnd as usize, None);
+                return;
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                a11y::publish(hwnd as usize, None);
+                return;
+            }
+            let clip = |r: RECT| {
+                let (x1, y1, x2, y2) = (
+                    r.left.max(client.left),
+                    r.top.max(client.top),
+                    r.right.min(client.right),
+                    r.bottom.min(client.bottom),
+                );
+                let mut a = POINT { x: x1, y: y1 };
+                let mut b = POINT { x: x2, y: y2 };
+                if x1 >= x2
+                    || y1 >= y2
+                    || ClientToScreen(hwnd, &mut a) == 0
+                    || ClientToScreen(hwnd, &mut b) == 0
+                {
+                    return Bounds::default();
+                }
+                let screen = RECT {
+                    left: a.x,
+                    top: a.y,
+                    right: b.x,
+                    bottom: b.y,
+                };
+                if MonitorFromRect(&screen, MONITOR_DEFAULTTONULL).is_null() {
+                    return Bounds::default();
+                }
+                Bounds {
+                    x: a.x,
+                    y: a.y,
+                    width: b.x - a.x,
+                    height: b.y - a.y,
+                }
+            };
+            let mut areas = [Bounds::default(); 5];
+            areas[0] = clip(client);
+            let mut group: Option<RECT> = None;
+            let mut found = 0;
+            for (i, rect) in self.accessibility_tab_rects.into_iter().enumerate() {
+                if let Some(r) = rect {
+                    areas[2 + i] = clip(r);
+                    found |= 1 << i;
+                    group = Some(group.map_or(r, |g| RECT {
+                        left: g.left.min(r.left),
+                        top: g.top.min(r.top),
+                        right: g.right.max(r.right),
+                        bottom: g.bottom.max(r.bottom),
+                    }));
+                }
+            }
+            if found != 7 {
+                a11y::publish(hwnd as usize, None);
+                return;
+            }
+            areas[1] = group.map_or_else(Bounds::default, clip);
+            let enabled =
+                IsWindowEnabled(hwnd) != 0 && !dialogs::active() && self.capture.is_none();
+            let focus = match self.visible_focus() {
+                Some(Action::Tab(i @ 0..=2))
+                    if enabled
+                        && GetFocus() == hwnd
+                        && GetForegroundWindow() == hwnd
+                        && areas[2 + i].width > 0 =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            };
+            a11y::publish(
+                hwnd as usize,
+                Some(View {
+                    bounds: areas,
+                    selected: self.tab,
+                    focus,
+                    enabled,
+                }),
+            );
+        }
+    }
+
+    fn paint_focus(&self, c: &Canvas) {
+        unsafe {
+            if GetFocus() == self.hwnd
+                && let Some((r, _)) = self
+                    .hits
+                    .iter()
+                    .find(|(_, a)| Some(*a) == self.visible_focus())
+            {
+                let mut r = *r;
+                InflateRect(&mut r, -1, -1);
+                DrawFocusRect(c.dc, &r);
+            }
+        }
+    }
+
     fn invalidate(&self) {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
     }
-    fn show(&self) {
+    fn show(&mut self) {
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
@@ -1040,12 +1974,15 @@ impl Ui {
             let pct =
                 f64::from(x - r.left - knob) / f64::from((r.right - r.left - 2 * knob).max(1));
             let raw = lo + (hi - lo) * pct.clamp(0., 1.);
-            *n = if *i == 0 {
+            let updated = if *i == 0 {
                 (raw * 10.).round() / 10.
             } else {
                 raw.round()
             };
-            self.invalidate();
+            if *n != updated {
+                *n = updated;
+                self.invalidate();
+            }
         }
     }
     fn set_slider(&mut self, i: usize, value: f64) {
@@ -1057,7 +1994,35 @@ impl Ui {
         });
         self.invalidate();
     }
-    fn finish_drag(&mut self, x: i32) {
+    fn scroll_drag_at(&mut self, y: i32) {
+        if let (Some(bar), Some(offset)) = (self.scrollbar, self.scroll_drag_offset) {
+            let top = bar.top_for(y, offset);
+            if top != self.top {
+                self.top = top;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn finish_drag(&mut self, x: i32, y: i32) {
+        if self.apply_all_pressed {
+            let captured = unsafe { GetCapture() == self.hwnd };
+            let hit = self.hit(x, y).map(|(_, a)| a);
+            let fire = finish_apply_all_press(&mut self.apply_all_pressed, captured, hit);
+            if captured {
+                unsafe { ReleaseCapture() };
+            }
+            if fire && !dialogs::active() {
+                self.action(Action::All);
+            }
+            return;
+        }
+        if self.scroll_drag_offset.is_some() {
+            self.scroll_drag_at(y);
+            self.scroll_drag_offset = None;
+            unsafe { ReleaseCapture() };
+            return;
+        }
         self.drag_at(x);
         if let Some((i, _, v)) = self.drag.take() {
             if i < 2 {
@@ -1072,11 +2037,17 @@ impl Ui {
         }
     }
     fn cancel_drag(&mut self) {
-        if self.drag.take().is_some() {
+        self.apply_all_pressed = false;
+        let scroll = self.scroll_drag_offset.take().is_some();
+        if self.drag.take().is_some() || scroll {
             self.invalidate();
         }
     }
     fn mouse(&mut self, x: i32, y: i32) {
+        if self.scroll_drag_offset.is_some() {
+            self.scroll_drag_at(y);
+            return;
+        }
         if self.drag.is_some() {
             self.drag_at(x);
             return;
@@ -1103,9 +2074,24 @@ impl Ui {
         }
         self.notice.clear();
         self.tip_visible = false;
-        if self.capture.take().is_some() {
-            self.register();
+        self.cancel_hotkey_capture();
+        if let Some(bar) = self.scrollbar.filter(|bar| inside(&bar.track, x, y)) {
+            if bar.max_top > 0 {
+                if inside(&bar.thumb, x, y) {
+                    self.scroll_drag_offset = Some(y - bar.thumb.top);
+                    unsafe { SetCapture(self.hwnd) };
+                } else {
+                    self.top = if y < bar.thumb.top {
+                        self.top.saturating_sub(self.rows)
+                    } else {
+                        self.top.saturating_add(self.rows).min(bar.max_top)
+                    };
+                    self.invalidate();
+                }
+            }
+            return;
         }
+        self.set_focus(self.hit(x, y).map(|(_, a)| a));
         match self.hit(x, y) {
             Some((r, Action::Slider(i))) => {
                 self.drag = Some((i, r, 0.));
@@ -1114,6 +2100,10 @@ impl Ui {
                 }
                 self.drag_at(x);
             }
+            Some((_, Action::All)) => unsafe {
+                SetCapture(self.hwnd);
+                self.apply_all_pressed = GetCapture() == self.hwnd;
+            },
             Some((_, a)) => self.action(a),
             None => {
                 self.selected.clear();
@@ -1123,51 +2113,411 @@ impl Ui {
             }
         }
     }
+    fn cancel_hotkey_capture(&mut self) {
+        if self.capture.take().is_some() {
+            self.invalidate();
+        }
+    }
     fn register(&mut self) {
         let armed = self.view.as_ref().is_some_and(|v| v.armed);
         for (i, spec) in self.specs.iter().enumerate() {
             unsafe {
                 if self.keys[i] {
-                    UnregisterHotKey(self.hwnd, i as i32 + 1);
+                    UnregisterHotKey(self.hwnd, self.key_ids[i]);
                 }
                 self.keys[i] = armed
-                    && self.capture.is_none()
-                    && shortcut(spec)
-                        .is_some_and(|(m, v)| RegisterHotKey(self.hwnd, i as i32 + 1, m, v) != 0);
+                    && shortcut(spec).is_some_and(|(m, v)| {
+                        RegisterHotKey(self.hwnd, self.key_ids[i], m, v) != 0
+                    });
             }
         }
         self.invalidate();
     }
     fn save_key(&mut self, i: usize, spec: String) {
         self.capture = None;
-        self.specs[i] = spec;
-        self.send(Command::SetHotkeys(
-            self.specs[0].clone(),
-            self.specs[1].clone(),
-        ));
-        self.register();
+        self.notice.clear();
+        let armed = self.view.as_ref().is_some_and(|v| v.armed);
+        let other = 1 - i;
+        let old_id = self.key_ids[i];
+        // Stage on a spare ID so a failed registration leaves the old one intact.
+        let new_id = if old_id <= 2 { old_id + 2 } else { old_id - 2 };
+        match plan_hotkey_change(
+            &self.specs[i],
+            &self.specs[other],
+            &spec,
+            armed,
+            self.keys[i],
+            |m, v| unsafe { RegisterHotKey(self.hwnd, new_id, m, v) != 0 },
+        ) {
+            Ok(binding) => {
+                if let Some(registered) = binding {
+                    if self.keys[i] {
+                        unsafe { UnregisterHotKey(self.hwnd, old_id) };
+                    }
+                    self.keys[i] = registered;
+                    if registered {
+                        self.key_ids[i] = new_id;
+                    }
+                }
+                self.specs[i] = spec;
+                self.send(Command::SetHotkeys(
+                    self.specs[0].clone(),
+                    self.specs[1].clone(),
+                ));
+            }
+            Err(message) => self.notice = message.into(),
+        }
+        self.invalidate();
     }
-    fn key(&mut self, vk: u32) {
+
+    fn tab_focus(&mut self) {
+        let mut hits = self.hits.clone();
+        hits.sort_by_key(|(r, _)| (r.top / 4, r.left));
+        let mut groups = [false; 3];
+        let controls: Vec<_> = hits
+            .into_iter()
+            .map(|(_, a)| a)
+            .filter(|a| {
+                let i = match a {
+                    Action::Row(_) => 0,
+                    Action::Rule(i, _) => i + 1,
+                    _ => return true,
+                };
+                !std::mem::replace(&mut groups[i], true)
+            })
+            .collect();
+        let same_group = |a, b| match (a, b) {
+            (Action::Row(_), Action::Row(_)) => true,
+            (Action::Rule(i, _), Action::Rule(j, _)) => i == j,
+            _ => a == b,
+        };
+        let backwards = pressed(VK_SHIFT);
+        let Some(last) = controls.len().checked_sub(1) else {
+            return;
+        };
+        let i = self
+            .focus
+            .and_then(|f| controls.iter().position(|a| same_group(*a, f)));
+        self.set_focus(Some(
+            controls[match (i, backwards) {
+                (Some(i), false) => (i + 1) % controls.len(),
+                (Some(i), true) => (i + last) % controls.len(),
+                (None, false) => 0,
+                (None, true) => last,
+            }],
+        ));
+        self.invalidate();
+    }
+
+    fn key_arrow(&mut self, vk: u16) {
+        let forward = matches!(vk, VK_RIGHT | VK_DOWN | VK_NEXT | VK_END);
+        let Some(v) = self.view.as_ref() else {
+            return;
+        };
+        let advance = |i: usize, len: usize, page: usize| match vk {
+            VK_HOME => 0,
+            VK_END => len.saturating_sub(1),
+            VK_PRIOR => i.saturating_sub(page),
+            VK_NEXT => i.saturating_add(page).min(len.saturating_sub(1)),
+            _ if forward => i.saturating_add(1).min(len.saturating_sub(1)),
+            _ => i.saturating_sub(1),
+        };
+        match self.focus {
+            Some(Action::Slider(i)) => {
+                let value = match i {
+                    0 => self.slider_display.value(0, v.settings.target_lufs),
+                    1 => self
+                        .slider_display
+                        .value(1, 20. * f64::from(v.settings.chat_factor).log10()),
+                    _ => f64::from(self.current),
+                };
+                let (lo, hi) = range(i);
+                let step = if i == 0 { 0.1 } else { 1.0 };
+                let value = match vk {
+                    VK_HOME => lo,
+                    VK_END => hi,
+                    _ => (value + if slider_up(vk) { step } else { -step }).clamp(lo, hi),
+                };
+                if i < 2 {
+                    self.set_slider(i, value);
+                } else {
+                    self.current = value as i32;
+                }
+            }
+            Some(Action::Tab(i)) => {
+                let next = (i + if forward { 1 } else { 2 }) % 3;
+                self.set_focus(Some(Action::Tab(next)));
+                self.action(Action::Tab(next));
+            }
+            Some(Action::Rule(group, i)) => {
+                let items = if group == 0 {
+                    &v.settings.game_dirs
+                } else {
+                    &v.settings.exclude_exes
+                };
+                let page = self
+                    .hits
+                    .iter()
+                    .filter(|(_, a)| matches!(a, Action::Rule(g, _) if *g == group))
+                    .count()
+                    .max(1);
+                let i = advance(i, items.len(), page);
+                self.rule[group] = items.get(i).cloned();
+                self.rule_top[group] = self.rule_top[group].clamp(i.saturating_sub(page - 1), i);
+                self.focus = Some(Action::Rule(group, i));
+            }
+            Some(Action::Row(_)) => {
+                let data = entries(v, self.tab);
+                let Some(i) = self
+                    .focus_row
+                    .as_deref()
+                    .and_then(|key| data.iter().position(|r| r.key == key))
+                else {
+                    return;
+                };
+                let from = i;
+                let i = advance(from, data.len(), self.rows);
+                let Some(row) = data.get(i) else {
+                    return;
+                };
+                self.top = self
+                    .top
+                    .clamp(i.saturating_sub(self.rows.saturating_sub(1)), i);
+                self.focus = Some(Action::Row(i));
+                self.focus_row = Some(row.key.clone());
+                if pressed(VK_SHIFT) {
+                    let (j, span) = arrow_range(
+                        from,
+                        i,
+                        data.iter()
+                            .position(|r| Some(&r.key) == self.anchor.as_ref()),
+                    );
+                    self.current = row.volume;
+                    self.anchor = Some(data[j].key.clone());
+                    self.selected = data[span].iter().map(|r| r.key.clone()).collect();
+                } else if !pressed(VK_CONTROL) {
+                    self.current = row.volume;
+                    self.anchor = Some(row.key.clone());
+                    self.selected = vec![row.key.clone()];
+                }
+            }
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    fn keyboard_help(&self) -> String {
+        use Action::*;
+        let detail = self
+            .view
+            .as_ref()
+            .and_then(|v| {
+                let a = self.visible_focus()?;
+                let cfg = &v.settings;
+                let on = |b| if b { "オン" } else { "オフ" };
+                Some(match a {
+                    Row(i) => {
+                        let rows = entries(v, self.tab);
+                        let row = &rows[rendered_row(&self.displayed_rows, &rows, i)?];
+                        let headers: &[&str] = if self.tab == 0 {
+                            &[
+                                "アプリ名",
+                                "状態",
+                                "現在音量",
+                                "記憶音量",
+                                "計測 LUFS",
+                                "調整理由",
+                                "出力デバイス",
+                            ]
+                        } else {
+                            &[
+                                "ゲーム名",
+                                "有効",
+                                "記憶音量",
+                                "計測 LUFS",
+                                "状態",
+                                "調整理由",
+                                "非アクティブ消音",
+                                "最終検出",
+                            ]
+                        };
+                        std::iter::once(selection_help(
+                            self.selected.len(),
+                            Some(self.selected.contains(&row.key)),
+                        ))
+                        .chain(
+                            headers
+                                .iter()
+                                .zip(&row.cells)
+                                .map(|(label, value)| format!("{label}：{value}")),
+                        )
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                    }
+                    Enable | Mute => {
+                        let live = self.tab == 0;
+                        let rows = entries(v, self.tab);
+                        let selected = rows.iter().filter(|row| self.selected.contains(&row.key));
+                        let (count, total) = selection_eligibility(v, live, a, selected.clone());
+                        let label = match (a, selection_target_state(v, live, a, selected)) {
+                            (Enable, Some(true)) => "音量管理を有効にする",
+                            (Enable, Some(false)) => "音量管理を無効にする",
+                            (Mute, Some(true)) => "非アクティブ消音を ON にする",
+                            (Mute, Some(false)) => "非アクティブ消音を OFF にする",
+                            _ => "操作できる項目がありません",
+                        };
+                        format!("{label}（{total} 件選択中、{count} 件が対象）")
+                    }
+                    Rule(group, i) => if group == 0 {
+                        cfg.game_dirs.get(i)?
+                    } else {
+                        cfg.exclude_exes.get(i)?
+                    }
+                    .clone(),
+                    Slider(0) => format!(
+                        "目標音量：{:.1} LUFS",
+                        self.slider_display.value(0, cfg.target_lufs)
+                    ),
+                    Slider(1) => format!(
+                        "雑談モード減衰量：{:+.0} dB",
+                        self.slider_display
+                            .value(1, 20. * f64::from(cfg.chat_factor).log10())
+                    ),
+                    Slider(_) => format!("手動音量：{}%", self.current),
+                    Bind(i) => format!(
+                        "{}ホットキー：{}",
+                        if i == 0 { "雑談" } else { "再計測" },
+                        if self.specs[i].is_empty() {
+                            "なし"
+                        } else {
+                            &self.specs[i]
+                        }
+                    ),
+                    Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
+                    Startup => format!("Windows 起動時に自動起動：{}", on(self.autostart)),
+                    AllowAutoVolumeIncrease => format!(
+                        "自動調整で音量アップを許可：{}",
+                        on(cfg.allow_auto_volume_increase)
+                    ),
+                    HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
+                    AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
+                    Chat => format!("雑談モード：{}", on(v.chat)),
+                    Bypass => format!("バイパス：{}", on(v.bypass)),
+                    Tab(i) => [
+                        "起動中の音声アプリ",
+                        "記憶済みゲーム一覧",
+                        "対象フォルダ・除外設定",
+                    ]
+                    .get(i)?
+                    .to_string(),
+                    DelDir => removal_help("対象フォルダ", self.rule[0].as_deref()),
+                    DelIgnore => removal_help("除外ルール", self.rule[1].as_deref()),
+                    _ => tip(a).into(),
+                })
+            })
+            .filter(|s| !s.is_empty());
+        let help = "Tab / Shift+Tab：移動\n矢印：タブ・一覧・スライダーを操作\nEnter / Space：実行・選択\nShift+F10：ゲーム一覧のメニュー";
+        detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"))
+    }
+
+    fn key(&mut self, vk: u32, help: &mut Option<String>) {
+        if dialogs::active() {
+            return;
+        }
         if let Some(i) = self.capture {
-            if let Some(spec) = hotkey_name(vk) {
-                self.save_key(i, spec);
+            if vk == u32::from(VK_TAB)
+                && !pressed(VK_CONTROL)
+                && !pressed(VK_MENU)
+                && !pressed(VK_LWIN)
+                && !pressed(VK_RWIN)
+            {
+                self.capture = None;
+                self.tab_focus();
+            } else if let Some(spec) = hotkey_name(vk) {
+                if spec.is_empty() || shortcut(&spec).is_some() {
+                    self.save_key(i, spec);
+                } else {
+                    self.notice =
+                        "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。".into();
+                    self.invalidate();
+                }
             }
             return;
         }
+        match vk as u16 {
+            VK_APPS => {
+                self.context(-1);
+                return;
+            }
+            VK_F10 if pressed(VK_SHIFT) => {
+                self.context(-1);
+                return;
+            }
+            VK_F1 => {
+                *help = Some(self.keyboard_help());
+                return;
+            }
+            VK_TAB => {
+                self.tab_focus();
+                return;
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+                self.key_arrow(vk as u16);
+                return;
+            }
+            VK_SPACE | VK_RETURN => {
+                if let Some(a) = self
+                    .visible_focus()
+                    .filter(|a| self.hits.iter().any(|(_, b)| a == b))
+                {
+                    self.action(a);
+                }
+                return;
+            }
+            _ => {}
+        }
         if vk == 65
             && pressed(VK_CONTROL)
-            && let Some(v) = &self.view
+            && !pressed(VK_SHIFT)
+            && !pressed(VK_MENU)
+            && !pressed(VK_LWIN)
+            && !pressed(VK_RWIN)
         {
-            self.selected = entries(v, self.tab).into_iter().map(|r| r.key).collect();
-            self.invalidate();
-        } else if vk == 46 && self.tab == 1 {
-            self.action(Action::Remove)
+            self.select_all_rows();
+        } else if vk == u32::from(VK_DELETE) {
+            if !pressed(VK_CONTROL)
+                && !pressed(VK_MENU)
+                && delete_shortcut(
+                    self.tab,
+                    self.visible_focus(),
+                    self.focus_row.as_deref(),
+                    &self.selected,
+                )
+            {
+                self.action(Action::Remove);
+            }
         } else if vk == 27 {
             self.selected.clear();
             self.anchor = None;
             self.rule = [None, None];
             self.invalidate();
         }
+    }
+    fn select_all_rows(&mut self) {
+        if dialogs::active() {
+            return;
+        }
+        let Some(v) = &self.view else { return };
+        let Some((selected, volume)) =
+            all_rows_selection(v, self.tab, self.focus_row.as_deref().unwrap_or(""))
+        else {
+            return;
+        };
+        self.selected = selected;
+        if let Some(volume) = volume {
+            self.current = volume;
+        }
+        self.invalidate();
     }
     fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
@@ -1188,18 +2538,53 @@ impl Ui {
             }
         }
     }
+    fn confirm_exclusion_scope(&self, paths: &[String], change: ExclusionChange) -> bool {
+        let Some(v) = self.view.as_ref() else {
+            return false;
+        };
+        let affected = other_exclusion_paths(v, paths, change);
+        if affected.is_empty() {
+            return true;
+        }
+        let change = if change != ExclusionChange::AddName {
+            "除外ルールを解除します"
+        } else {
+            "除外します"
+        };
+        let question = format!(
+            "同じ実行ファイル名のため、選択していない以下のパスも{change}。\n\n{}\n\n続けますか？",
+            affected.join("\n")
+        );
+        unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide(&question).as_ptr(),
+                wide("実行ファイル名による除外").as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
     fn action(&mut self, a: Action) {
         use Action::*;
         if a == Exit {
+            self.interactive_exit = !self.suppress_exit_warning
+                && (self.ready || !crate::update_install::is_validated_restart());
             unsafe { PostQuitMessage(0) }
             return;
         }
         if a == Hide {
+            self.cancel_hotkey_capture();
+            if !self.tray {
+                self.tray_icon(true);
+            }
             unsafe {
                 if self.tray {
                     ShowWindow(self.hwnd, SW_HIDE);
                 } else {
-                    PostQuitMessage(0);
+                    self.notice = "通知領域に登録できないため、最小化して動作を続けます。タスクバーから設定を開けます。".into();
+                    self.invalidate();
+                    ShowWindow(self.hwnd, SW_MINIMIZE);
                 }
             }
             return;
@@ -1210,61 +2595,90 @@ impl Ui {
             Startup => {
                 self.startup(!self.autostart);
             }
-            Tips => self.send(Command::SetTooltips(!cfg.show_tooltips)),
+            Tips => self.send(Command::ToggleTooltips),
+            AllowAutoVolumeIncrease => self.send(Command::ToggleAllowAutoVolumeIncrease),
             Check => update::check_async(),
             Install => {
-                let update::Status::Available(latest) = update::status() else {
+                if !self.ready || UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
                     return;
-                };
-                let question = format!(
-                    "新しいバージョン v{latest} が公開されています（現在 v{}）。\n\n今すぐダウンロードして自動更新・再起動しますか？",
-                    env!("CARGO_PKG_VERSION")
-                );
-                let reply = unsafe {
-                    MessageBoxW(
-                        self.hwnd,
-                        wide(&question).as_ptr(),
-                        wide("アップデートがあります").as_ptr(),
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    )
-                };
-                if reply == IDYES && update::status() == update::Status::Available(latest) {
-                    update::install_async(v.armed, self.background);
                 }
+                let Some(offer) = update::offer() else { return };
+                UPDATE_CONFIRM.with(|pending| {
+                    let mut pending = pending.borrow_mut();
+                    if pending.is_none() {
+                        *pending = Some(UpdateConfirm {
+                            owner: self.hwnd,
+                            offer,
+                        });
+                    }
+                });
             }
-            Sample => dialogs::level_setup(self.hwnd, cfg.target_lufs),
-            Guide => dialogs::tutorial(self.hwnd, &self.specs[0], &self.specs[1]),
+            Sample => dialogs::level_setup(
+                self.hwnd,
+                cfg.target_lufs,
+                v.armed && !cfg.level_setup_completed,
+            ),
+            Guide => dialogs::tutorial(
+                self.hwnd,
+                if self.keys[0] { &self.specs[0] } else { "" },
+                if self.keys[1] { &self.specs[1] } else { "" },
+            ),
             Tab(i) => {
                 if i == self.tab {
                     return;
                 }
                 self.hits.clear();
                 self.displayed_rows.clear();
+                self.displayed_rules.iter_mut().for_each(Vec::clear);
                 self.tab = i;
                 self.selected.clear();
                 self.top = 0;
                 self.anchor = None;
-                self.current = if i == 1 { 5 } else { 100 };
+                if matches!(self.focus, Some(Row(_))) {
+                    self.set_focus(Some(Tab(i)));
+                }
+                self.current = manual_default(i);
             }
             Bind(i) => {
                 self.capture = Some(i);
-                self.register();
+                self.invalidate();
             }
             Reset(i) => self.save_key(i, format!("Ctrl+Alt+F{}", 10 + i)),
-            HideIgnored => self.send(Command::SetHideIgnored(!cfg.hide_ignored)),
+            JumpToLive => {
+                self.set_focus(Some(Tab(0)));
+                self.action(Tab(0));
+            }
+            ShowExcluded => self.send(Command::SetHideIgnored(false)),
+            HideIgnored => self.send(Command::ToggleHideIgnored),
             AddDir => dialogs::pick_folder(self.hwnd),
             AddIgnore => dialogs::pick_exe(self.hwnd),
             DelDir => {
-                if let Some(s) = self.rule[0].take() {
-                    self.send(Command::RemoveDir(s))
+                if let Some(s) = visible_rule_selection(
+                    self.rule[0].as_deref(),
+                    &self.displayed_rules[0],
+                    &cfg.game_dirs,
+                ) {
+                    self.send(Command::RemoveDir(s.to_owned()));
+                    self.rule[0] = None;
                 }
             }
             DelIgnore => {
-                if let Some(s) = self.rule[1].take() {
-                    self.send(Command::RemoveIgnore(s))
+                if let Some(s) = visible_rule_selection(
+                    self.rule[1].as_deref(),
+                    &self.displayed_rules[1],
+                    &cfg.exclude_exes,
+                )
+                .map(str::to_owned)
+                    && self.confirm_exclusion_scope(
+                        std::slice::from_ref(&s),
+                        ExclusionChange::RemoveRule,
+                    )
+                {
+                    self.send(Command::RemoveIgnore(s));
+                    self.rule[1] = None;
                 }
             }
-            AutoDirs => self.send(Command::SetAutoDetect(!cfg.auto_detect_dirs)),
+            AutoDirs => self.send(Command::ToggleAutoDetect),
             Steam => self.send(Command::DiscoverSteam),
             Rule(i, j) => {
                 self.rule[i] = if i == 0 {
@@ -1280,7 +2694,6 @@ impl Ui {
                 let data = entries(v, self.tab);
                 if let Some(i) = rendered_row(&self.displayed_rows, &data, i) {
                     let row = &data[i];
-                    self.current = row.volume;
                     if pressed(VK_SHIFT)
                         && let Some(j) = data
                             .iter()
@@ -1301,8 +2714,10 @@ impl Ui {
                             self.selected.push(row.key.clone());
                         }
                     }
-                    if self.selected.is_empty() {
-                        self.anchor = None;
+                    self.current = selected_volume(&data, &self.selected, &row.key)
+                        .unwrap_or_else(|| manual_default(self.tab));
+                    if !self.selected.contains(&row.key) {
+                        self.anchor = self.selected.last().cloned();
                     }
                 }
             }
@@ -1310,52 +2725,134 @@ impl Ui {
             Chat => self.send(Command::ToggleChat),
             Bypass => self.send(Command::ToggleBypass),
             All => self.send(Command::ApplyAll),
+            Remove if self.tab == 1 => {
+                if UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
+                    return;
+                }
+                let data = entries(v, self.tab);
+                let rows = remembered_removals(&data, &self.selected);
+                if rows.is_empty() {
+                    return;
+                }
+                REMOVAL.with(|pending| {
+                    pending.borrow_mut().get_or_insert_with(|| Removal {
+                        owner: self.hwnd,
+                        paths: rows.iter().map(|row| row.path.clone()).collect(),
+                        question: removal_question(&rows),
+                    });
+                });
+            }
             _ => {
                 let mut seen = std::collections::HashSet::new();
                 let data = entries(v, self.tab);
-                let mut sel = data
-                    .iter()
-                    .filter(|r| {
-                        self.selected.contains(&r.key)
-                            && !r.path.is_empty()
-                            && seen.insert(r.path.clone())
-                    })
-                    .peekable();
-                let Some(first) = sel.peek().copied() else {
+                let live = self.tab == 0;
+                if matches!(a, Measure | Undo | Set | Reference) {
+                    let mut selected = data
+                        .iter()
+                        .filter(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, a));
+                    if a == Set && !live {
+                        let count = selected.clone().count();
+                        let total = data
+                            .iter()
+                            .filter(|r| self.selected.contains(&r.key))
+                            .count();
+                        if count > 0 && count < total {
+                            self.notice = format!(
+                                "保存対象は {total} 件中 {count} 件です。無効・除外中のゲームは変更しません。"
+                            );
+                        }
+                    }
+                    if a == Reference {
+                        if let Some(row) = selected
+                            .clone()
+                            .find(|r| Some(&r.key) == self.focus_row.as_ref())
+                            .or_else(|| selected.next())
+                            && let Some(command) = selected_row_command(v, live, row, a, 0.)
+                        {
+                            if !live
+                                && cfg
+                                    .games
+                                    .get(&row.path)
+                                    .is_some_and(|game| game.measured_lufs.is_none())
+                            {
+                                self.notice = "先にゲーム音を計測してください".into();
+                            } else {
+                                self.send(command);
+                            }
+                        }
+                    } else {
+                        let volume = self.current.clamp(0, 100) as f32 / 100.;
+                        for row in selected {
+                            if let Some(command) = selected_row_command(v, live, row, a, volume) {
+                                self.send(command);
+                            }
+                        }
+                    }
+                    self.invalidate();
                     return;
-                };
-                let enable = self.tab == 0 || !first.enabled;
-                let mute = !first.mute;
-                for row in sel {
+                }
+                let selected = data
+                    .iter()
+                    .filter(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, a));
+                let enable = a == Enable
+                    && selection_target_state(v, live, a, selected.clone()) == Some(true);
+                let mute =
+                    a == Mute && selection_target_state(v, live, a, selected.clone()) == Some(true);
+                if (a == Ignore || (a == Enable && enable))
+                    && !self.confirm_exclusion_scope(
+                        &selected.clone().map(|r| r.path.clone()).collect::<Vec<_>>(),
+                        if a == Enable {
+                            ExclusionChange::ReAdd
+                        } else {
+                            ExclusionChange::AddName
+                        },
+                    )
+                {
+                    return;
+                }
+                for row in selected.filter(|r| seen.insert(r.path.clone())) {
                     let p = row.path.clone();
                     self.send(match a {
                         Enable => Command::SetEnabled(p, enable),
                         Mute => Command::SetMuteWhenInactive(p, mute),
-                        Measure => Command::Remeasure(p),
-                        Undo => Command::Undo(p),
-                        Remove => Command::RemoveGame(p),
                         Ignore => Command::AddIgnore(p),
                         Unlock => Command::Unlock(p),
-                        Reference => Command::TargetFromGame(p),
-                        Set => Command::SetVolume(p, self.current.clamp(1, 100) as f32 / 100.),
                         _ => return,
                     });
-                    if a == Reference {
-                        break;
-                    }
                 }
             }
         }
         self.invalidate();
     }
     fn context(&mut self, lp: isize) {
+        if dialogs::active() {
+            return;
+        }
         unsafe {
             let mut p = POINT {
                 x: lp as i16 as i32,
                 y: (lp >> 16) as i16 as i32,
             };
-            let pt = p;
-            ScreenToClient(self.hwnd, &mut p);
+            let pt = if lp == -1 {
+                let Some((r, _)) = self
+                    .hits
+                    .iter()
+                    .find(|(_, a)| Some(*a) == self.visible_focus())
+                else {
+                    return;
+                };
+                p = POINT {
+                    x: r.left + 1,
+                    y: r.top + 1,
+                };
+                let mut screen = p;
+                ClientToScreen(self.hwnd, &mut screen);
+                screen
+            } else {
+                let screen = p;
+                ScreenToClient(self.hwnd, &mut p);
+                screen
+            };
             let Some((_, a @ Action::Row(i))) = self.hit(p.x, p.y) else {
                 return;
             };
@@ -1363,9 +2860,15 @@ impl Ui {
                 return;
             };
             let rows = entries(v, self.tab);
-            let Some(index) = rendered_row(&self.displayed_rows, &rows, i) else {
+            let Some((index, capture_cancelled)) =
+                accept_row_context(&self.displayed_rows, &rows, i, &mut self.capture)
+            else {
                 return;
             };
+            if capture_cancelled {
+                self.invalidate();
+            }
+            self.set_focus(Some(a));
             if !self.selected.contains(&rows[index].key) {
                 self.selected.clear();
                 self.anchor = None;
@@ -1376,24 +2879,53 @@ impl Ui {
                 return;
             }
             use Action::*;
+            let selected = rows.iter().filter(|row| {
+                self.selected.contains(&row.key) && row.actionable && !row.path.is_empty()
+            });
+            let v = self.view.as_ref().expect("armed view");
+            let enable_label = if selection_target_state(v, self.tab == 0, Enable, selected.clone())
+                == Some(true)
+            {
+                "有効にする"
+            } else {
+                "無効にする"
+            };
+            let live = self.tab == 0;
+            let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
+            let mute_label = if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
+                "非アクティブ消音を ON にする"
+            } else {
+                "非アクティブ消音を OFF にする"
+            };
             let items: &[(&str, Action)] = if self.tab == 0 {
                 &[
                     ("再計測", Measure),
                     ("対象に追加", Enable),
                     ("除外", Ignore),
-                    ("非アクティブ消音切替", Mute),
+                    (mute_label, Mute),
                 ]
             } else {
                 &[
-                    ("有効/無効", Enable),
+                    (enable_label, Enable),
                     ("再計測", Measure),
                     ("固定解除", Unlock),
-                    ("非アクティブ消音", Mute),
+                    ("現在の手動音量を保存", Set),
+                    (mute_label, Mute),
                     ("削除", Remove),
                 ]
             };
-            for (i, (label, _)) in items.iter().enumerate() {
-                AppendMenuW(menu, MF_STRING, i + 1, wide(label).as_ptr());
+            let selected = rows
+                .iter()
+                .filter(|r| self.selected.contains(&r.key) && r.actionable);
+            for (i, (label, a)) in items.iter().enumerate() {
+                let (count, total) = selection_eligibility(v, live, *a, selected.clone());
+                let flags = if count == 0 { MF_GRAYED } else { MF_STRING };
+                AppendMenuW(
+                    menu,
+                    flags,
+                    i + 1,
+                    wide(&partial_label(label, count, total)).as_ptr(),
+                );
             }
             let picked = TrackPopupMenu(
                 menu,
@@ -1433,6 +2965,7 @@ impl Ui {
         }
     }
     fn menu(&mut self) {
+        let foreground = foreground_pid();
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -1449,6 +2982,7 @@ impl Ui {
                     (2, v.chat, chat_label.as_str()),
                     (3, v.bypass, "バイパス（一時停止）"),
                     (7, false, "アクティブゲームを再計測"),
+                    (8, false, "起動中の対象ゲームをすべて再計測"),
                     (5, self.autostart, "Windows 起動時に自動起動"),
                 ] {
                     AppendMenuW(
@@ -1489,27 +3023,55 @@ impl Ui {
                 4 => self.action(Action::Exit),
                 5 => self.action(Action::Startup),
                 6 => self.action(menu_action),
-                7 => self.send(Command::RemeasureAll),
+                7 => self.send(Command::RemeasureForeground(foreground)),
+                8 => self.send(Command::RemeasureAll),
                 _ => {}
             }
         }
     }
     fn tick(&mut self) {
-        let mut next = None;
-        loop {
-            match self.rx.try_recv() {
-                Ok(v) => next = Some(v),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    unsafe {
-                        PostQuitMessage(1);
-                    }
-                    return;
+        if let Some(message) = update::take_recovery_notice() {
+            if unsafe { IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 } {
+                let mut icon = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: 1,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: NIIF_WARNING,
+                    ..Default::default()
+                };
+                for (dst, src) in icon
+                    .szInfoTitle
+                    .iter_mut()
+                    .take(63)
+                    .zip("GameVolumeKeeper Rust".encode_utf16())
+                {
+                    *dst = src;
+                }
+                for (dst, src) in icon.szInfo.iter_mut().take(255).zip(message.encode_utf16()) {
+                    *dst = src;
+                }
+                unsafe {
+                    Shell_NotifyIconW(NIM_MODIFY, &icon);
                 }
             }
+            self.recovery_notice = Some(message);
+            self.invalidate();
         }
+        let Ok(next) = newest_view(&self.rx, self.initial_view.take()) else {
+            unsafe { PostQuitMessage(1) };
+            return;
+        };
 
         if let Some(v) = next {
+            if let Some((id, pid, message)) = &v.foreground_feedback
+                && self
+                    .foreground_feedback
+                    .as_ref()
+                    .is_none_or(|(old, _, _, _)| old != id)
+            {
+                self.foreground_feedback = Some((*id, *pid, message.clone(), Instant::now()));
+            }
             let register = self.view.as_ref().is_none_or(|old| old.armed != v.armed);
             if self.view.as_ref().is_none_or(|old| old.status != v.status) && !v.status.is_empty() {
                 self.notice = v.status.clone();
@@ -1524,19 +3086,43 @@ impl Ui {
                 crate::update_install::mark_ready();
                 self.ready = true;
             }
-            if !self.selected.is_empty() {
+            if !self.selected.is_empty() || self.focus_row.is_some() {
                 let rows = entries(&v, self.tab);
+                let count = self.selected.len();
                 self.selected.retain(|k| rows.iter().any(|r| &r.key == k));
-                if self.selected.is_empty()
-                    || self
-                        .anchor
-                        .as_ref()
-                        .is_some_and(|k| !rows.iter().any(|r| &r.key == k))
+                if self.selected.len() != count {
+                    self.current = selected_volume(
+                        &rows,
+                        &self.selected,
+                        self.focus_row.as_deref().unwrap_or(""),
+                    )
+                    .unwrap_or_else(|| manual_default(self.tab));
+                    if self.drag.is_some_and(|(id, _, _)| id == 2) {
+                        self.cancel_drag();
+                        unsafe {
+                            if GetCapture() == self.hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                    }
+                }
+                if self
+                    .anchor
+                    .as_ref()
+                    .is_none_or(|key| !self.selected.contains(key))
                 {
-                    self.anchor = None;
+                    self.anchor = self.selected.last().cloned();
+                }
+                if self
+                    .focus_row
+                    .as_ref()
+                    .is_some_and(|key| !rows.iter().any(|r| &r.key == key))
+                {
+                    self.set_focus(Some(Action::Tab(self.tab)));
                 }
             }
             self.slider_display.acknowledge(v.slider_revision);
+            self.painted_rows_cache = [None, None];
             self.view = Some(v);
             if register {
                 self.register();
@@ -1544,6 +3130,7 @@ impl Ui {
             self.invalidate();
         }
         if update::take_exit_request() {
+            self.suppress_exit_warning = true;
             self.action(Action::Exit);
             return;
         }
@@ -1574,8 +3161,8 @@ impl Ui {
                 Level(n) => {
                     if let Some(n) = n {
                         self.set_slider(0, n);
+                        self.send(Command::CompleteLevelSetup);
                     }
-                    self.send(Command::CompleteLevelSetup);
                     if self
                         .view
                         .as_ref()
@@ -1588,12 +3175,18 @@ impl Ui {
                     self.send(Command::CompleteTutorial);
                 }
                 Close { exit, autostart } => {
-                    if self.startup(autostart) || exit {
+                    if self.startup(autostart) {
                         self.action(if exit { Action::Exit } else { Action::Hide });
                     }
                 }
                 Folder(p) => self.send(Command::AddDir(p)),
-                Exe(p) => self.send(Command::AddIgnore(p)),
+                Exe(p) => {
+                    if self
+                        .confirm_exclusion_scope(std::slice::from_ref(&p), ExclusionChange::AddName)
+                    {
+                        self.send(Command::AddIgnore(p));
+                    }
+                }
             }
             self.invalidate();
         }
@@ -1618,18 +3211,33 @@ impl Ui {
             let fg = GetForegroundWindow();
             let mut pid = 0;
             GetWindowThreadProcessId(fg, &mut pid);
-            let Some(m) = self
+            let measurement = self
                 .view
                 .as_ref()
-                .filter(|v| v.armed && !v.bypass)
+                .filter(|v| v.armed && !v.bypass && v.healthy && v.settings.level_setup_completed)
                 .and_then(|v| v.overlay.as_ref())
-                .filter(|m| m.pid == pid && pid != 0 && !m.exe_path.is_empty())
-            else {
+                .filter(|m| m.pid == pid && pid != 0 && !m.exe_path.is_empty());
+            let feedback = self
+                .foreground_feedback
+                .as_ref()
+                .filter(|(_, target, _, at)| {
+                    pid != 0 && *target == pid && at.elapsed() < Duration::from_millis(2600)
+                });
+            if measurement.is_none()
+                && let Some(previous) = self.popup_trace.take()
+            {
+                overlay_log(
+                    "hide",
+                    &previous,
+                    popup_hide_reason(self.view.as_ref(), &previous, pid),
+                );
+            }
+            if measurement.is_none() && feedback.is_none() {
                 if self.last_popup.take().is_some() {
                     ShowWindow(self.popup, SW_HIDE);
                 }
                 return;
-            };
+            }
             let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1646,15 +3254,51 @@ impl Ui {
             let h = scaled(64, dy as i32);
             let x = info.rcMonitor.left + (mw - w) / 2;
             let y = info.rcMonitor.top + mh / 4 - h / 2;
-            let title = if m.remeasuring {
-                "ゲーム音量を再計測中"
-            } else {
-                "ゲーム音量を計測中"
-            };
-            let message = format!(
-                "GameVolumeKeeper  |  {title}\n{}    {}/{}    目標 {:.1} LUFS",
-                m.name, m.samples, m.total, m.target_lufs
-            );
+            let measurement_message = measurement.map(|m| {
+                let title = if m.remeasuring {
+                    "ゲーム音量を再計測中"
+                } else {
+                    "ゲーム音量を計測中"
+                };
+                let progress = measurement_progress(m);
+                let message = format!(
+                    "GameVolumeKeeper  |  {title}\n{}    {progress}    目標 {:.1} LUFS",
+                    m.name, m.target_lufs
+                );
+                let phase = m.waiting.unwrap_or("measuring");
+                if self.popup_trace.as_ref().is_none_or(|prev| {
+                    prev.pid != m.pid || prev.state != phase || prev.remeasuring != m.remeasuring
+                }) {
+                    let next = PopupTrace {
+                        pid: m.pid,
+                        path: normalize_path(&m.exe_path),
+                        remeasuring: m.remeasuring,
+                        state: phase,
+                    };
+                    if let Some(old) = self
+                        .popup_trace
+                        .as_ref()
+                        .filter(|old| old.pid != next.pid || old.path != next.path)
+                    {
+                        overlay_log("hide", old, "target_changed");
+                    }
+                    overlay_log(
+                        if self.popup_trace.is_some() {
+                            "change"
+                        } else {
+                            "show"
+                        },
+                        &next,
+                        phase,
+                    );
+                    self.popup_trace = Some(next);
+                }
+                message
+            });
+            let message = feedback
+                .map(|(_, _, message, _)| format!("GameVolumeKeeper  |  再計測\n{message}"))
+                .or(measurement_message)
+                .unwrap_or_default();
             let state = (x, y, w, h, message);
             if self.last_popup.as_ref() == Some(&state) {
                 return;
@@ -1687,14 +3331,45 @@ impl Ui {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_QUERYENDSESSION {
+            return 1;
+        }
+        if msg == WM_ENDSESSION {
+            if wp != 0 {
+                let shutdown = SESSION_END.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if state.as_ref().is_some_and(|end| end.hwnd == hwnd) {
+                        state.take()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(end) = shutdown {
+                    STATE.with(|cell| {
+                        if let Ok(mut state) = cell.try_borrow_mut()
+                            && let Some(ui) = state.as_mut()
+                        {
+                            ui.suppress_exit_warning = true;
+                        }
+                    });
+                    if end.tx.send(Command::Shutdown).is_ok() {
+                        let _ = end.finished.recv_timeout(Duration::from_secs(2));
+                    }
+                    PostQuitMessage(2);
+                }
+            }
+            return 0;
+        }
         if msg == WM_ERASEBKGND {
             return 1;
         }
         if msg == WM_GETMINMAXINFO && lp != 0 {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let area = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            let (w, h) = area.as_ref().map_or((i32::MAX, i32::MAX), dims);
             (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                x: scaled(960, dpi),
-                y: scaled(580, dpi),
+                x: scaled(960, dpi).min(w),
+                y: scaled(580, dpi).min(h),
             };
             return 0;
         }
@@ -1703,6 +3378,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
         {
             let r = *(lp as *const RECT);
+            let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            let r = work_area(monitor).map_or(r, |area| working_rect(r, area));
             let (w, h) = dims(&r);
             SetWindowPos(
                 hwnd,
@@ -1715,107 +3392,335 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             );
             return 0;
         }
-        let result = STATE.with(|cell| -> Option<LRESULT> {
-            let mut guard = cell.try_borrow_mut().ok()?;
-            let ui = guard.as_mut()?;
-            if hwnd == ui.popup {
-                return match msg {
-                    WM_NCHITTEST => Some(HTTRANSPARENT as isize),
-                    WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as isize),
-                    WM_PAINT => {
-                        paint(hwnd, |c| {
-                            if let Some((_, _, _, _, message)) = &ui.last_popup {
-                                let (first, second) =
-                                    message.split_once('\n').unwrap_or((message, ""));
-                                c.label(
-                                    c.area(10, 3, c.width - 20, 30),
-                                    first,
-                                    0xffffff,
-                                    true,
-                                    true,
-                                );
-                                c.label(
-                                    c.area(10, 31, c.width - 20, 28),
-                                    second,
-                                    0xffffff,
-                                    false,
-                                    true,
-                                );
+        if msg == WM_KEYDOWN && dialogs::route_guide_key(hwnd, wp, lp) {
+            return 0;
+        }
+        if msg == WM_HOTKEY
+            && let Some(key) = local_hotkey(lp)
+        {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != hwnd && GetAncestor(fg, GA_ROOTOWNER) == hwnd {
+                // Do not turn an owned dialog's keyboard commands into mixer changes.
+                if key == VK_F1 {
+                    SendMessageW(fg, WM_KEYDOWN, usize::from(key), 0);
+                }
+                return 0;
+            }
+        }
+        if msg == WM_GETOBJECT
+            && let Some(result) = crate::accessibility::handle_getobject(hwnd as usize, wp, lp)
+        {
+            return result;
+        }
+        if msg == WM_NCDESTROY {
+            crate::accessibility::close(hwnd as usize);
+        }
+        let dispatch = |help: &mut Option<String>| {
+            STATE.with(|cell| -> Option<LRESULT> {
+                let mut guard = cell.try_borrow_mut().ok()?;
+                let ui = guard.as_mut()?;
+                if hwnd == ui.popup {
+                    return match msg {
+                        WM_NCHITTEST => Some(HTTRANSPARENT as isize),
+                        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as isize),
+                        WM_PAINT => {
+                            paint(hwnd, |c| {
+                                if let Some((_, _, _, _, message)) = &ui.last_popup {
+                                    let (first, second) =
+                                        message.split_once('\n').unwrap_or((message, ""));
+                                    c.label(
+                                        c.area(10, 3, c.width - 20, 30),
+                                        first,
+                                        0xffffff,
+                                        true,
+                                        true,
+                                    );
+                                    c.label(
+                                        c.area(10, 31, c.width - 20, 28),
+                                        second,
+                                        0xffffff,
+                                        false,
+                                        true,
+                                    );
+                                }
+                            });
+                            Some(0)
+                        }
+                        _ => None,
+                    };
+                }
+                if hwnd != ui.hwnd {
+                    return None;
+                }
+                match msg {
+                    WM_PAINT => paint_layout(hwnd, true, |c| {
+                        ui.draw(c);
+                        ui.paint_focus(c);
+                    }),
+                    crate::accessibility::SELECT_MSG | crate::accessibility::FOCUS_MSG => {
+                        ui.publish_tab_accessibility();
+                        if let Ok(tab) = usize::try_from(lp)
+                            && crate::accessibility::request_matches(hwnd as usize, wp, tab)
+                        {
+                            if msg == crate::accessibility::FOCUS_MSG {
+                                if crate::accessibility::focus_request_matches(
+                                    hwnd as usize,
+                                    wp,
+                                    tab,
+                                    GetForegroundWindow() as usize,
+                                    GetFocus() as usize,
+                                ) {
+                                    ui.set_focus(Some(Action::Tab(tab)));
+                                }
+                            } else {
+                                ui.action(Action::Tab(tab));
                             }
-                        });
-                        Some(0)
+                            ui.invalidate();
+                        }
                     }
-                    _ => None,
-                };
-            }
-            if hwnd != ui.hwnd {
-                return None;
-            }
-            match msg {
-                WM_PAINT => paint(hwnd, |c| ui.draw(c)),
-                WM_TIMER => ui.tick(),
-                WM_MOVE => dialogs::follow_guide(),
-                WM_SIZE => ui.invalidate(),
-                WM_MOUSEMOVE => ui.mouse(lp as i16 as i32, (lp >> 16) as i16 as i32),
-                0x02a3 => {
-                    ui.hover = None;
-                    ui.tip_visible = false;
-                    ui.invalidate();
-                }
-                WM_LBUTTONDOWN => ui.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
-                WM_LBUTTONUP => ui.finish_drag(lp as i16 as i32),
-                WM_CAPTURECHANGED | WM_CANCELMODE => {
-                    ui.cancel_drag();
-                    if msg == WM_CANCELMODE && GetCapture() == hwnd {
-                        ReleaseCapture();
+                    WM_TIMER => ui.tick(),
+                    WM_MOVE => dialogs::follow_guide(),
+                    WM_SHOWWINDOW | WM_WINDOWPOSCHANGED => {
+                        ui.publish_tab_accessibility();
+                        return None;
                     }
-                }
-                WM_MOUSEWHEEL => {
-                    let step = -3 * ((wp >> 16) as i16 as isize / 120);
-                    if ui.tab == 2 {
-                        let mut p = POINT {
-                            x: lp as i16 as i32,
-                            y: (lp >> 16) as i16 as i32,
-                        };
-                        ScreenToClient(hwnd, &mut p);
-                        let mut r = RECT::default();
-                        GetClientRect(hwnd, &mut r);
-                        let i = usize::from(p.x >= r.right / 2);
-                        ui.rule_top[i] = ui.rule_top[i].saturating_add_signed(step);
-                    } else {
-                        ui.top = ui.top.saturating_add_signed(step);
+                    WM_SIZE => ui.invalidate(),
+                    WM_MOUSEMOVE => ui.mouse(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    0x02a3 => {
+                        ui.hover = None;
+                        ui.tip_visible = false;
+                        ui.invalidate();
                     }
-                    ui.invalidate();
-                }
-                WM_CONTEXTMENU => ui.context(lp),
-                WM_KEYDOWN => ui.key(wp as u32),
-                WM_SYSKEYDOWN if ui.capture.is_some() => ui.key(wp as u32),
-                WM_KILLFOCUS => {
-                    if ui.capture.take().is_some() {
-                        ui.register();
+                    WM_LBUTTONDOWN => ui.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    WM_LBUTTONUP => ui.finish_drag(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    WM_CAPTURECHANGED | WM_CANCELMODE => {
+                        ui.cancel_drag();
+                        if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                            ReleaseCapture();
+                        }
                     }
-                }
-                WM_CLOSE => {
-                    if !dialogs::active() {
-                        ui.notice.clear();
-                        dialogs::confirm_close(ui.hwnd, ui.autostart);
+                    WM_MOUSEWHEEL if !dialogs::active() => {
+                        let delta = (wp >> 16) as i16;
+                        if ui.tab == 2 {
+                            let mut p = POINT {
+                                x: lp as i16 as i32,
+                                y: (lp >> 16) as i16 as i32,
+                            };
+                            ScreenToClient(hwnd, &mut p);
+                            let mut r = RECT::default();
+                            GetClientRect(hwnd, &mut r);
+                            let i = usize::from(p.x >= r.right / 2);
+                            let step = wheel_rows(&mut ui.wheel_remainder[2 + i], delta);
+                            ui.rule_top[i] = ui.rule_top[i].saturating_add_signed(step);
+                        } else {
+                            let step = wheel_rows(&mut ui.wheel_remainder[ui.tab], delta);
+                            ui.top = ui.top.saturating_add_signed(step);
+                        }
+                        ui.invalidate();
                     }
+                    WM_CONTEXTMENU => ui.context(lp),
+                    WM_KEYDOWN => {
+                        if keydown_allowed(wp as u16, ui.capture.is_some(), lp & (1 << 30) != 0) {
+                            ui.key(wp as u32, help);
+                        }
+                    }
+                    WM_SYSKEYDOWN if ui.capture.is_some() && lp & (1 << 30) == 0 => {
+                        let mods = [
+                            (VK_MENU, MOD_ALT),
+                            (VK_CONTROL, MOD_CONTROL),
+                            (VK_SHIFT, MOD_SHIFT),
+                        ]
+                        .into_iter()
+                        .filter(|(key, _)| pressed(*key))
+                        .fold(0, |mods, (_, flag)| mods | flag)
+                            | if pressed(VK_LWIN) || pressed(VK_RWIN) {
+                                MOD_WIN
+                            } else {
+                                0
+                            };
+                        if native_close(mods, wp as u32) {
+                            ui.cancel_hotkey_capture();
+                            return None;
+                        }
+                        ui.key(wp as u32, help);
+                    }
+                    WM_SETFOCUS => ui.invalidate(),
+                    WM_KILLFOCUS => {
+                        ui.invalidate();
+                        ui.cancel_hotkey_capture();
+                    }
+                    WM_CLOSE => {
+                        if !dialogs::active() {
+                            // Opening the dialog can send a reentrant WM_KILLFOCUS
+                            // while STATE is already borrowed. Restore hotkeys first.
+                            ui.cancel_hotkey_capture();
+                            ui.notice.clear();
+                            dialogs::confirm_close(
+                                ui.hwnd,
+                                ui.autostart,
+                                ui.view.as_ref().is_some_and(|v| v.armed),
+                            );
+                        }
+                    }
+                    WM_HOTKEY if ui.key_ids.contains(&(wp as i32)) => {
+                        let slot = usize::from(ui.key_ids[1] == wp as i32);
+                        if !ui.keys[slot] {
+                            return Some(0);
+                        }
+                        let fg = GetForegroundWindow();
+                        if let Some(i) = ui.capture
+                            && fg == hwnd
+                        {
+                            ui.save_key(i, ui.specs[slot].clone());
+                            return Some(0);
+                        }
+                        if let Some(key) = local_hotkey(lp)
+                            && fg == hwnd
+                        {
+                            match key {
+                                VK_F1 => ui.key(u32::from(key), help),
+                                65 => ui.select_all_rows(),
+                                _ => ui.context(-1),
+                            }
+                        } else if slot == 0 {
+                            ui.action(Action::Chat);
+                        } else {
+                            ui.send(Command::RemeasureForeground(foreground_pid()));
+                        }
+                    }
+                    TRAY_MSG => match lp as u32 {
+                        WM_LBUTTONUP => ui.show(),
+                        WM_RBUTTONUP => ui.menu(),
+                        _ => {}
+                    },
+                    SHOW_MSG => ui.show(),
+                    _ if msg == ui.taskbar_created && msg != 0 => {
+                        ui.tray_icon(true);
+                        if !ui.tray && IsWindowVisible(ui.hwnd) == 0 {
+                            ui.show();
+                        }
+                    }
+                    _ => return None,
                 }
-                WM_HOTKEY if wp == 1 && ui.keys[0] => ui.action(Action::Chat),
-                WM_HOTKEY if wp == 2 && ui.keys[1] => {
-                    let _ = ui.tx.send(Command::RemeasureAll);
+                if matches!(
+                    msg,
+                    WM_PAINT
+                        | WM_TIMER
+                        | WM_MOVE
+                        | WM_SIZE
+                        | WM_SETFOCUS
+                        | WM_KILLFOCUS
+                        | WM_LBUTTONDOWN
+                        | WM_KEYDOWN
+                        | crate::accessibility::SELECT_MSG
+                        | crate::accessibility::FOCUS_MSG
+                ) {
+                    ui.publish_tab_accessibility();
                 }
-                TRAY_MSG => match lp as u32 {
-                    WM_LBUTTONUP => ui.show(),
-                    WM_RBUTTONUP => ui.menu(),
-                    _ => {}
-                },
-                SHOW_MSG => ui.show(),
-                _ if msg == ui.taskbar_created && msg != 0 => ui.tray_icon(true),
-                _ => return None,
-            }
-            Some(0)
+                Some(0)
+            })
+        };
+        let result = after_key_dispatch(dispatch, |message| {
+            MessageBoxW(
+                hwnd,
+                wide(&message).as_ptr(),
+                wide("キーボード操作と現在の項目").as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
         });
+        present_update(
+            |request| {
+                let question = format!(
+                    "新しいバージョン v{} が公開されています（現在 v{}）。\n\n今すぐダウンロードして自動更新・再起動しますか？",
+                    request.offer.version(),
+                    env!("CARGO_PKG_VERSION")
+                );
+                MessageBoxW(
+                    request.owner,
+                    wide(&question).as_ptr(),
+                    wide("アップデートがあります").as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                ) == IDYES
+            },
+            |request| {
+                if IsWindow(request.owner) == 0
+                    || !SESSION_END.with(|end| {
+                        end.borrow()
+                            .as_ref()
+                            .is_some_and(|end| end.hwnd == request.owner)
+                    })
+                {
+                    return;
+                }
+                STATE.with(|cell| {
+                    let Ok(state) = cell.try_borrow() else { return };
+                    let Some(ui) = state.as_ref().filter(|ui| {
+                        ui.hwnd == request.owner
+                            && ui.ready
+                            && !ui.interactive_exit
+                            && !ui.suppress_exit_warning
+                    }) else {
+                        return;
+                    };
+                    let Some(view) = ui.view.as_ref().filter(|view| view.activated) else {
+                        return;
+                    };
+                    let background = IsWindowVisible(ui.hwnd) == 0 || IsIconic(ui.hwnd) != 0;
+                    update::install_async(&request.offer, view.armed, background);
+                });
+            },
+        );
+        present_removal(
+            |request| {
+                MessageBoxW(
+                    request.owner,
+                    wide(&request.question).as_ptr(),
+                    wide("記憶済みゲームの削除").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) == IDYES
+            },
+            |request| {
+                if IsWindow(request.owner) == 0
+                    || !SESSION_END.with(|end| {
+                        end.borrow()
+                            .as_ref()
+                            .is_some_and(|end| end.hwnd == request.owner)
+                    })
+                {
+                    return;
+                }
+                STATE.with(|cell| {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(ui) = state.as_mut().filter(|ui| {
+                        ui.hwnd == request.owner
+                            && ui.ready
+                            && !ui.interactive_exit
+                            && !ui.suppress_exit_warning
+                    }) else {
+                        return;
+                    };
+                    let Ok(next) = newest_view(&ui.rx, ui.initial_view.take()) else {
+                        return;
+                    };
+                    ui.initial_view = next;
+                    let view = ui.initial_view.as_ref().or(ui.view.as_ref());
+                    if view
+                        .is_some_and(|v| removal_still_current(&request, v, ui.tab, &ui.selected))
+                    {
+                        for path in request.paths {
+                            if ui.tx.send(Command::RemoveGame(path)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            },
+        );
+        if STATE.with(|cell| cell.try_borrow_mut().is_ok()) {
+            crate::accessibility::flush_events(hwnd as usize);
+        }
         result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
     }
 }
@@ -1823,11 +3728,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn signal_existing_window() -> bool {
     unsafe {
         let w = FindWindowW(wide(TITLE).as_ptr(), null());
-        !w.is_null() && PostMessageW(w, SHOW_MSG, 0, 0) != 0
+        !w.is_null()
+            && GetPropW(w, wide(PENDING_MODE_PROP).as_ptr()).is_null()
+            && PostMessageW(w, SHOW_MSG, 0, 0) != 0
     }
 }
 
-pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<(), String> {
+pub fn existing_window_armed() -> Option<bool> {
+    unsafe {
+        let hwnd = FindWindowW(wide(TITLE).as_ptr(), null());
+        if hwnd.is_null() || !GetPropW(hwnd, wide(PENDING_MODE_PROP).as_ptr()).is_null() {
+            return None;
+        }
+        match GetPropW(hwnd, wide(MODE_PROP).as_ptr()) as usize {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+fn prepare_then_wait<T>(
+    prepare: impl FnOnce() -> Result<(), String>,
+    wait: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    prepare()?;
+    wait()
+}
+
+pub fn run(
+    rx: Receiver<View>,
+    tx: Sender<Command>,
+    finished: Receiver<()>,
+    background: bool,
+    armed: bool,
+    interactive_exit: &mut bool,
+    suppress_exit_warning: &mut bool,
+) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
@@ -1846,16 +3783,39 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
             }
         }
         let dpi = GetDpiForSystem().max(96) as i32;
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut dx = dpi as u32;
+        let mut dy = dpi as u32;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let (w, h) = (scaled(1016, dx as i32), scaled(714, dy as i32));
+        let bounds = work_area(monitor).map_or_else(
+            || rect(CW_USEDEFAULT, CW_USEDEFAULT, 0, 0),
+            |a| {
+                let (aw, ah) = dims(&a);
+                working_rect(rect(a.left + (aw - w) / 2, a.top + (ah - h) / 2, w, h), a)
+            },
+        );
+        let provisional = crate::update_install::is_provisional();
         let title = wide(TITLE);
         let hwnd = CreateWindowExW(
             0,
             title.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            scaled(1016, dpi),
-            scaled(714, dpi),
+            bounds.left,
+            bounds.top,
+            if bounds.left == CW_USEDEFAULT {
+                w
+            } else {
+                dims(&bounds).0
+            },
+            if bounds.top == CW_USEDEFAULT {
+                h
+            } else {
+                dims(&bounds).1
+            },
             null_mut(),
             null_mut(),
             instance,
@@ -1891,42 +3851,124 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
             DestroyWindow(hwnd);
             return Err(err);
         }
+        let initial_view = prepare_then_wait(
+            || {
+                if provisional && SetPropW(hwnd, wide(PENDING_MODE_PROP).as_ptr(), 1 as _) == 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                if SetPropW(
+                    hwnd,
+                    wide(MODE_PROP).as_ptr(),
+                    if armed { 2 } else { 1 } as _,
+                ) == 0
+                {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                Ok(())
+            },
+            || {
+                if !provisional {
+                    return Ok(None);
+                }
+                // The hidden window fails closed for instance handoffs.
+                // No tray, hotkeys or message dispatch until worker activation.
+                let mut ready = false;
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                        Ok(view) => {
+                            if observe_provisional_view(
+                                &mut ready,
+                                &view,
+                                crate::update_install::mark_ready,
+                            ) {
+                                return Ok(Some(view));
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("Audio worker stopped before activation".into());
+                        }
+                        _ => {}
+                    }
+                    crate::update_install::activation_status()?;
+                }
+            },
+        );
+        let initial_view = match initial_view {
+            Ok(view) => view,
+            Err(e) => {
+                RemovePropW(hwnd, wide(MODE_PROP).as_ptr());
+                RemovePropW(hwnd, wide(PENDING_MODE_PROP).as_ptr());
+                KillTimer(hwnd, 1);
+                DestroyWindow(popup);
+                DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
+        crate::update::check_async();
+        let shutdown_tx = tx.clone();
         let mut ui = Ui {
             hwnd,
             popup,
             rx,
             tx,
             view: None,
+            initial_view,
+            apply_all_pressed: false,
             selected: vec![],
             anchor: None,
             tab: 0,
             rule: [None, None],
             rule_top: [0, 0],
+            displayed_rules: [Vec::new(), Vec::new()],
+            wheel_remainder: [0; 4],
             current: 100,
             drag: None,
+            scrollbar: None,
+            scroll_drag_offset: None,
             slider_display: SliderDisplay::default(),
             displayed_rows: Vec::new(),
+            painted_rows_cache: [None, None],
             capture: None,
             hover: None,
             tip_visible: false,
             autostart: startup::enabled().unwrap_or(false),
             notice: String::new(),
+            recovery_notice: None,
             update_text: String::new(),
             background,
-            ready: false,
+            interactive_exit: false,
+            suppress_exit_warning: false,
+            ready: provisional,
             first: true,
             top: 0,
             rows: 1,
             hits: Vec::new(),
+            accessibility_tab_rects: [None; 3],
+            focus: None,
+            focus_row: None,
             keys: [false; 2],
+            key_ids: [1, 2],
             specs: Default::default(),
             tray: false,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             last_popup: None,
+            foreground_feedback: None,
+            popup_trace: None,
         };
         ui.tray_icon(true);
         let show_on_launch = !background || !ui.tray;
         STATE.with(|c| *c.borrow_mut() = Some(ui));
+        SESSION_END.with(|cell| {
+            *cell.borrow_mut() = Some(SessionEnd {
+                hwnd,
+                tx: shutdown_tx,
+                finished,
+            });
+        });
+        if provisional {
+            RemovePropW(hwnd, wide(PENDING_MODE_PROP).as_ptr());
+        }
+        crate::accessibility::attach(hwnd as usize);
         if show_on_launch {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
@@ -1935,6 +3977,10 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
         let result = loop {
             match GetMessageW(&mut m, null_mut(), 0, 0) {
                 -1 => break Err(std::io::Error::last_os_error().to_string()),
+                0 if m.wParam == 2 => {
+                    *suppress_exit_warning = true;
+                    break Ok(());
+                }
                 0 if m.wParam != 0 => break Err("音量制御スレッドが終了しました。".into()),
                 0 => break Ok(()),
                 _ => {
@@ -1943,17 +3989,22 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
                 }
             }
         };
+        SESSION_END.with(|cell| cell.borrow_mut().take());
         KillTimer(hwnd, 1);
         if let Some(mut ui) = STATE.with(|c| c.borrow_mut().take()) {
+            *interactive_exit = ui.interactive_exit;
+            *suppress_exit_warning |= ui.suppress_exit_warning;
             if ui.tray {
                 ui.tray_icon(false);
             }
             for (i, active) in ui.keys.iter().enumerate() {
                 if *active {
-                    UnregisterHotKey(hwnd, i as i32 + 1);
+                    UnregisterHotKey(hwnd, ui.key_ids[i]);
                 }
             }
         }
+        RemovePropW(hwnd, wide(MODE_PROP).as_ptr());
+        RemovePropW(hwnd, wide(PENDING_MODE_PROP).as_ptr());
         DestroyWindow(popup);
         DestroyWindow(hwnd);
         result
@@ -1963,6 +4014,264 @@ pub fn run(rx: Receiver<View>, tx: Sender<Command>, background: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_key_help_allows_reentrant_state_access() {
+        use super::after_key_dispatch;
+
+        let state = std::cell::RefCell::new(0);
+        let result = after_key_dispatch(
+            |help| {
+                let mut borrowed = state.borrow_mut();
+                *borrowed += 1;
+                *help = Some("help".into());
+                42
+            },
+            |message| {
+                assert_eq!(message, "help");
+                *state.borrow_mut() += 1;
+            },
+        );
+        assert_eq!(result, 42);
+        assert_eq!(*state.borrow(), 2);
+        after_key_dispatch(|_| (), |_| panic!("unexpected help"));
+    }
+    #[test]
+    fn apply_all_only_fires_once_on_captured_release_over_button() {
+        for (mut pressed, captured, hit, expected) in [
+            (true, true, None, false),
+            (true, false, Some(Action::All), false),
+            (false, true, Some(Action::All), false),
+            (true, true, Some(Action::All), true),
+        ] {
+            assert_eq!(
+                finish_apply_all_press(&mut pressed, captured, hit),
+                expected
+            );
+            assert!(!finish_apply_all_press(
+                &mut pressed,
+                true,
+                Some(Action::All)
+            ));
+        }
+    }
+
+    #[test]
+    fn unverified_live_row_cannot_choose_action_or_volume() {
+        let path = normalize_path(r"C:\Games\game.exe");
+        let view = View {
+            sessions: vec![
+                crate::engine::SessionView {
+                    key: "unverified".into(),
+                    exe_path: path.clone(),
+                    identity_verified: false,
+                    volume: 1.0,
+                    ..Default::default()
+                },
+                crate::engine::SessionView {
+                    key: "verified".into(),
+                    exe_path: path,
+                    identity_verified: true,
+                    volume: 0.25,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = entries(&view, 0);
+        let unverified = rows.iter().find(|r| r.key == "unverified").unwrap();
+        let verified = rows.iter().find(|r| r.key == "verified").unwrap();
+        assert_eq!(unverified.cells[1], "読み取り専用");
+        for action in [
+            Action::Enable,
+            Action::Ignore,
+            Action::Mute,
+            Action::Measure,
+            Action::Set,
+            Action::Undo,
+            Action::Reference,
+        ] {
+            assert!(!row_eligible(&view, true, unverified, action));
+        }
+        assert!(row_eligible(&view, true, verified, Action::Enable));
+        assert_eq!(
+            selected_volume(
+                &rows,
+                &["verified".into(), "unverified".into()],
+                "unverified"
+            ),
+            Some(25)
+        );
+    }
+
+    #[test]
+    fn failed_property_preparation_cannot_enter_ready_wait() {
+        let result = prepare_then_wait(
+            || Err("mode property unavailable".to_owned()),
+            || -> Result<(), String> { panic!("cannot signal READY after preparation failed") },
+        );
+        assert_eq!(result, Err("mode property unavailable".to_owned()));
+    }
+
+    #[test]
+    fn provisional_ui_accepts_unhealthy_activation_after_healthy_ready() {
+        let mut ready = false;
+        let mut view = View::default();
+        assert!(!observe_provisional_view(&mut ready, &view, || panic!(
+            "unhealthy READY"
+        )));
+        assert!(!ready);
+        view.healthy = true;
+        let mut marked = false;
+        assert!(!observe_provisional_view(&mut ready, &view, || marked = true));
+        assert!(ready && marked);
+        view.healthy = false;
+        assert!(!observe_provisional_view(&mut ready, &view, || panic!(
+            "repeated READY"
+        )));
+        view.activated = true;
+        assert!(observe_provisional_view(&mut ready, &view, || panic!(
+            "repeated READY"
+        )));
+    }
+
+    #[test]
+    fn update_confirmation_releases_ui_borrow_and_dispatches_once() {
+        UPDATE_CONFIRM.with(|pending| {
+            *pending.borrow_mut() = Some(UpdateConfirm {
+                owner: null_mut(),
+                offer: update::Offer::new("1.0.0"),
+            });
+        });
+        STATE.with(|state| {
+            let _borrow = state.borrow_mut();
+            present_update(|_| panic!("modal under UI borrow"), |_| unreachable!());
+        });
+        let resolves = Cell::new(0);
+        present_update(
+            |_| {
+                assert!(STATE.with(|state| state.try_borrow_mut().is_ok()));
+                assert!(UPDATE_MODAL.with(Cell::get));
+                present_update(|_| panic!("duplicate modal"), |_| unreachable!());
+                true
+            },
+            |_| resolves.set(resolves.get() + 1),
+        );
+        present_update(|_| unreachable!(), |_| unreachable!());
+        assert_eq!(resolves.get(), 1);
+        assert!(!UPDATE_MODAL.with(Cell::get));
+    }
+
+    #[test]
+    fn post_commit_keeps_healthy_view_without_duplicate_publication() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let view = View {
+            healthy: true,
+            armed: true,
+            ..View::default()
+        };
+        assert_eq!(newest_view(&rx, Some(view.clone())), Ok(Some(view.clone())));
+        let later = View {
+            status: "new".into(),
+            ..view.clone()
+        };
+        tx.send(later.clone()).unwrap();
+        assert_eq!(newest_view(&rx, Some(view)), Ok(Some(later)));
+        assert_eq!(newest_view(&rx, None), Ok(None));
+    }
+
+    #[test]
+    fn hotkey_changes_stage_registration_before_replacing_working_bindings() {
+        let chat = "Ctrl+Alt+F10";
+        let measure = "Ctrl+Alt+F11";
+        let unexpected = |_, _| panic!("must not attempt registration");
+        for (old, other, candidate) in [
+            (chat, measure, "Alt+Control+f11"),
+            (measure, chat, "Alt+Ctrl+f10"),
+            (measure, chat, chat),
+            (chat, measure, "F12"),
+            (measure, chat, "f12"),
+        ] {
+            assert!(plan_hotkey_change(old, other, candidate, true, true, unexpected).is_err());
+            assert!(plan_hotkey_change(old, other, candidate, false, false, unexpected).is_err());
+        }
+        assert!(plan_hotkey_change(chat, measure, "F8", true, true, |_, _| false).is_err());
+        assert_eq!(
+            plan_hotkey_change(chat, measure, "F8", true, true, |m, v| {
+                (m, v) == (MOD_NOREPEAT, u32::from(VK_F8))
+            }),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            plan_hotkey_change(chat, measure, "", true, true, unexpected),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            plan_hotkey_change(chat, measure, "Alt+Ctrl+F10", true, true, unexpected),
+            Ok(None)
+        );
+        assert_eq!(
+            plan_hotkey_change(chat, measure, "F8", false, false, unexpected),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn high_precision_wheel_accumulates_per_list_and_cancels_opposite_deltas() {
+        let mut lists = [0; 4];
+        for _ in 0..3 {
+            assert_eq!(wheel_rows(&mut lists[0], 30), 0);
+        }
+        assert_eq!(wheel_rows(&mut lists[2], -30), 0);
+        assert_eq!(wheel_rows(&mut lists[0], 30), -3);
+        assert_eq!(wheel_rows(&mut lists[2], 30), 0);
+        assert_eq!(lists, [0; 4]);
+        assert_eq!(wheel_rows(&mut lists[2], -240), 6);
+    }
+
+    #[test]
+    fn capture_requires_fresh_keypress() {
+        for key in [VK_RETURN, VK_SPACE] {
+            assert!(keydown_allowed(key, false, false));
+            assert!(!keydown_allowed(key, true, true));
+            assert!(keydown_allowed(key, true, false));
+        }
+        assert!(keydown_allowed(VK_DOWN, false, true));
+    }
+
+    #[test]
+    fn shift_arrow_range_starts_at_pre_move_focus_and_preserves_anchor() {
+        assert_eq!(arrow_range(0, 1, None), (0, 0..=1));
+        assert_eq!(arrow_range(1, 2, Some(0)), (0, 0..=2));
+        assert_eq!(arrow_range(2, 1, Some(0)), (0, 0..=1));
+        assert_eq!(arrow_range(3, 2, None), (3, 2..=3));
+    }
+
+    #[test]
+    fn overlay_hide_diagnostics_distinguish_focus_from_completion() {
+        let trace = PopupTrace {
+            pid: 123,
+            path: "test.exe".into(),
+            remeasuring: true,
+            state: "measuring",
+        };
+        let mut v = View {
+            armed: true,
+            healthy: true,
+            ..View::default()
+        };
+        v.reasons.insert(trace.path.clone(), "再計測完了".into());
+        assert_eq!(
+            popup_hide_reason(Some(&v), &trace, 42),
+            "foreground_changed"
+        );
+        assert_eq!(
+            popup_hide_reason(Some(&v), &trace, 123),
+            "measurement_complete"
+        );
+        v.bypass = true;
+        assert_eq!(popup_hide_reason(Some(&v), &trace, 123), "control_disabled");
+    }
     #[test]
     fn update_click_uses_displayed_action() {
         use update::Status::*;
@@ -1979,7 +4288,7 @@ mod tests {
             shortcut("Ctrl+Alt+F10"),
             Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, 0x79))
         );
-        assert_eq!(shortcut("shift + A"), Some((MOD_NOREPEAT | MOD_SHIFT, 65)));
+        assert_eq!(shortcut("shift + A"), None);
         for s in ["", "None", "ctrl", "F25", "ctrl+f1+a"] {
             assert!(shortcut(s).is_none());
         }
@@ -2002,6 +4311,7 @@ mod tests {
     #[test]
     fn painted_row_keeps_its_identity_after_refresh() {
         let row = |key: &str| Entry {
+            actionable: true,
             key: key.into(),
             path: key.into(),
             volume: 20,
@@ -2015,6 +4325,514 @@ mod tests {
         assert_eq!(rendered_row(&displayed, &updated[..2], 0), None);
         assert_eq!(rendered_row(&displayed, &updated, 1), Some(1));
     }
+    #[test]
+    fn moving_to_a_context_row_leaves_hotkey_capture() {
+        let displayed = [(0, "stale".into()), (1, "current".into())];
+        let rows = [Entry {
+            actionable: true,
+            key: "current".into(),
+            path: "current.exe".into(),
+            volume: 20,
+            enabled: true,
+            mute: false,
+            cells: Vec::new(),
+        }];
+        let mut capture = Some(1);
+        assert_eq!(accept_row_context(&displayed, &rows, 0, &mut capture), None);
+        assert_eq!(capture, Some(1));
+        assert_eq!(
+            accept_row_context(&displayed, &rows, 1, &mut capture),
+            Some((0, true))
+        );
+        assert_eq!(capture, None);
+        assert_eq!(
+            accept_row_context(&displayed, &rows, 1, &mut capture),
+            Some((0, false))
+        );
+    }
+
+    #[test]
+    fn row_focus_and_slider_follow_stable_keys() {
+        let rows = [
+            Entry {
+                actionable: true,
+                key: "b".into(),
+                path: "b".into(),
+                volume: 100,
+                enabled: true,
+                mute: false,
+                cells: Vec::new(),
+            },
+            Entry {
+                actionable: true,
+                key: "a".into(),
+                path: "a".into(),
+                volume: 20,
+                enabled: true,
+                mute: false,
+                cells: Vec::new(),
+            },
+        ];
+        let mut selection = vec!["a".into(), "b".into()];
+        assert_eq!(selected_volume(&rows, &selection, "b"), Some(100));
+        selection.pop();
+        assert_eq!(selected_volume(&rows, &selection, "b"), Some(20));
+        assert_eq!(selected_volume(&rows, &[], "b"), None);
+        let painted = [(0, "b".into()), (1, "a".into())];
+        assert_eq!(painted_index(&painted, "a"), Some(1));
+        assert_eq!(painted_index(&painted[..1], "a"), None);
+    }
+
+    #[test]
+    fn single_offscreen_selection_stays_visible_in_footer() {
+        let selected = vec!["first".to_string()];
+        let included = [(0, "first".into()), (1, "second".into())];
+        assert_eq!(selection_label(&selected, &included), None);
+        assert_eq!(
+            selection_label(&selected, &included[1..]).as_deref(),
+            Some("画面外 1件")
+        );
+    }
+
+    #[test]
+    fn rule_removal_requires_a_current_painted_selection() {
+        for entries in [["C:/Games", "D:/Games"], ["game.exe", "second.exe"]] {
+            let current = entries.map(str::to_owned);
+            let selected = Some(entries[0]);
+            assert_eq!(
+                visible_rule_selection(selected, &current[..1], &current),
+                selected
+            );
+            assert_eq!(
+                visible_rule_selection(selected, &current[1..], &current),
+                None
+            );
+            assert_eq!(
+                visible_rule_selection(selected, &current[..1], &current[1..]),
+                None
+            );
+            assert_eq!(visible_rule_selection(None, &current, &current), None);
+        }
+    }
+
+    #[test]
+    fn rule_removal_help_names_the_action_and_selection() {
+        assert_eq!(
+            removal_help("対象フォルダ", Some(r"C:\Games")),
+            r"対象フォルダを削除：C:\Games"
+        );
+        assert_eq!(removal_help("除外ルール", None), "除外ルールを削除：未選択");
+        assert!(!tip(Action::Steam).is_empty());
+    }
+
+    #[test]
+    fn exclusion_scope_lists_other_paths_once_and_respects_full_path_rules() {
+        let a = normalize_path(r"C:\A\Foo.exe");
+        let b = normalize_path(r"D:\B\Foo.exe");
+        let mut v = View::default();
+        for (i, path) in [&a, &a, &b, &b].iter().enumerate() {
+            v.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                key: i.to_string(),
+                exe_path: path.to_string(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            other_exclusion_paths(&v, std::slice::from_ref(&a), ExclusionChange::AddName),
+            vec![b.clone()]
+        );
+        assert!(
+            other_exclusion_paths(&v, &[a.clone(), b.clone()], ExclusionChange::AddName).is_empty()
+        );
+        assert!(
+            other_exclusion_paths(&v, std::slice::from_ref(&a), ExclusionChange::ReAdd).is_empty()
+        );
+        v.settings.exclude_exes.push("foo.exe".into());
+        assert_eq!(
+            other_exclusion_paths(&v, std::slice::from_ref(&a), ExclusionChange::ReAdd),
+            vec![b.clone()]
+        );
+        v.settings.exclude_exes.push(a.clone());
+        assert!(
+            other_exclusion_paths(&v, std::slice::from_ref(&a), ExclusionChange::RemoveRule)
+                .is_empty()
+        );
+        assert_eq!(
+            other_exclusion_paths(&v, &["foo.exe".into()], ExclusionChange::RemoveRule),
+            vec![b.clone()]
+        );
+        v.settings.exclude_exes.push(b);
+        assert!(other_exclusion_paths(&v, &[a], ExclusionChange::ReAdd).is_empty());
+    }
+
+    #[test]
+    fn live_operations_address_the_selected_device_session() {
+        let path = normalize_path(r"C:\Games\Foo.exe");
+        let mut v = View {
+            armed: true,
+            healthy: true,
+            can_undo: vec![path.clone()],
+            can_undo_sessions: vec!["second".into()],
+            ..Default::default()
+        };
+        v.settings.level_setup_completed = true;
+        v.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
+            key: "first".into(),
+            exe_path: path.clone(),
+            active: true,
+            enabled: true,
+            ..Default::default()
+        });
+        v.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
+            key: "second".into(),
+            exe_path: path.clone(),
+            active: true,
+            enabled: true,
+            ..Default::default()
+        });
+        let rows = entries(&v, 0);
+        let second = rows
+            .iter()
+            .find(|row| row.key == "second")
+            .expect("second device");
+        let first = rows
+            .iter()
+            .find(|row| row.key == "first")
+            .expect("first device");
+        assert!(
+            matches!(selected_row_command(&v, true, second, Action::Measure, 0.), Some(Command::RemeasureSession(key)) if key == "second")
+        );
+        assert!(
+            matches!(selected_row_command(&v, true, second, Action::Reference, 0.), Some(Command::TargetFromSession(key)) if key == "second")
+        );
+        assert!(
+            matches!(selected_row_command(&v, true, second, Action::Undo, 0.), Some(Command::UndoSession(key)) if key == "second")
+        );
+        assert!(selected_row_command(&v, true, first, Action::Undo, 0.).is_none());
+        assert!(
+            matches!(selected_row_command(&v, true, second, Action::Set, 0.25), Some(Command::SetSessionVolume(key, value)) if key == "second" && value == 0.25)
+        );
+        assert!(
+            matches!(selected_row_command(&v, false, second, Action::Measure, 0.), Some(Command::Remeasure(p)) if p == path)
+        );
+        v.sessions[1].active = false;
+        v.sessions[1].remeasure_block = Some("再計測できる対象ゲームの音声がありません");
+        assert!(selected_row_command(&v, true, second, Action::Measure, 0.).is_none());
+        assert!(selected_row_command(&v, false, second, Action::Measure, 0.).is_some());
+    }
+
+    #[test]
+    fn scrollbar_maps_all_rows_and_keeps_drag_offset() {
+        let bar = ScrollBar {
+            track: rect(100, 50, 15, 120),
+            thumb: rect(100, 90, 15, 20),
+            max_top: 40,
+        };
+        assert_eq!(bar.top_for(60, 10), 0);
+        assert_eq!(bar.top_for(110, 10), 20);
+        assert_eq!(bar.top_for(160, 10), 40);
+        assert_eq!(bar.top_for(170, 10), 40);
+    }
+
+    #[test]
+    fn local_hotkey_recognizes_only_exact_help_and_context_bindings() {
+        let payload = |mods: u32, vk: u16| ((u32::from(vk) << 16) | mods) as LPARAM;
+        assert_eq!(local_hotkey(payload(0, VK_F1)), Some(VK_F1));
+        assert_eq!(local_hotkey(payload(MOD_SHIFT, VK_F10)), Some(VK_F10));
+        assert_eq!(local_hotkey(payload(MOD_CONTROL, VK_F1)), None);
+        assert_eq!(local_hotkey(payload(MOD_CONTROL | MOD_SHIFT, VK_F10)), None);
+        assert_eq!(local_hotkey(payload(MOD_CONTROL, 65)), Some(65));
+        assert_eq!(
+            local_hotkey(payload(MOD_CONTROL | MOD_NOREPEAT, 65)),
+            Some(65)
+        );
+        assert_eq!(local_hotkey(payload(MOD_CONTROL | MOD_ALT, 65)), None);
+        assert_eq!(local_hotkey(payload(MOD_CONTROL | MOD_SHIFT, 65)), None);
+    }
+
+    #[test]
+    fn select_all_uses_session_keys_live_and_game_keys_when_remembered() {
+        let mut v = View::default();
+        let path = normalize_path(r"C:\Games\Example.exe");
+        v.settings.games.insert(path.clone(), Default::default());
+        for key in ["first-device", "second-device"] {
+            v.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                key: key.into(),
+                exe_path: path.clone(),
+                ..Default::default()
+            });
+        }
+        let (live, _) = all_rows_selection(&v, 0, "").unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().any(|key| key == "first-device"));
+        assert!(live.iter().any(|key| key == "second-device"));
+        assert_eq!(all_rows_selection(&v, 1, "").unwrap().0, vec![path]);
+        assert!(all_rows_selection(&v, 2, "").is_none());
+    }
+
+    #[test]
+    fn global_hotkeys_do_not_consume_unmodified_typing_keys() {
+        for key in ["Tab", "Enter", "Space", "A", "2", "Left", "Delete"] {
+            assert!(shortcut(key).is_none(), "{key}");
+        }
+        for key in ["Shift+A", "Shift+1", "Shift+Space", "Shift+Tab"] {
+            assert!(shortcut(key).is_none(), "{key}");
+        }
+        assert!(shortcut("Shift+F11").is_some());
+        assert_eq!(shortcut("F11"), Some((MOD_NOREPEAT, 122)));
+        assert!(shortcut("Ctrl+Alt+F11").is_some());
+        assert_eq!(shortcut("F12"), None);
+        assert_eq!(
+            shortcut("Ctrl+F12"),
+            Some((MOD_NOREPEAT | MOD_CONTROL, 123))
+        );
+        assert_eq!(shortcut("Shift+F12"), Some((MOD_NOREPEAT | MOD_SHIFT, 123)));
+        assert!(shortcut("Ctrl+Tab").is_some());
+        assert!(shortcut("Alt+F4").is_none());
+        assert!(shortcut("Ctrl+Alt+F4").is_some());
+    }
+
+    #[test]
+    fn selection_help_and_targets_distinguish_focus_from_actions() {
+        let v = View::default();
+        let enabled = sample_game("on.exe", true, true);
+        let disabled = sample_game("off.exe", false, false);
+        assert_eq!(
+            selection_target_state(&v, true, Action::Enable, [&enabled].into_iter()),
+            Some(true)
+        );
+        assert_eq!(
+            selection_target_state(&v, false, Action::Enable, [&enabled].into_iter()),
+            Some(false)
+        );
+        assert_eq!(
+            selection_target_state(&v, false, Action::Enable, [&enabled, &disabled].into_iter()),
+            Some(true)
+        );
+        assert_eq!(
+            selection_target_state(&v, true, Action::Mute, [&enabled].into_iter()),
+            None
+        );
+        assert_eq!(
+            selection_target_state(&v, false, Action::Mute, [&enabled, &disabled].into_iter()),
+            Some(true)
+        );
+        assert_eq!(
+            selection_help(2, Some(false)),
+            "フォーカス行：未選択（2 件選択中）"
+        );
+    }
+
+    #[test]
+    fn live_mute_direction_excludes_apps_not_registered_as_games() {
+        let mut v = View::default();
+        v.settings.level_setup_completed = true;
+        let registered = sample_game("registered.exe", true, true);
+        let unregistered = sample_game("unregistered.exe", false, false);
+        v.settings
+            .games
+            .insert(registered.path.clone(), Default::default());
+        let eligible = [&registered, &unregistered]
+            .into_iter()
+            .filter(|r| row_eligible(&v, true, r, Action::Mute));
+        assert!(!toggle_on(eligible, |r| r.mute));
+        assert!(!row_eligible(&v, true, &unregistered, Action::Mute));
+        assert!(!row_eligible(&v, true, &unregistered, Action::Set));
+        assert!(row_eligible(&v, true, &unregistered, Action::Enable));
+    }
+
+    #[test]
+    fn slider_arrows_follow_the_level_setup_convention() {
+        assert!(slider_up(VK_RIGHT));
+        assert!(slider_up(VK_UP));
+        assert!(!slider_up(VK_LEFT));
+        assert!(!slider_up(VK_DOWN));
+    }
+
+    #[test]
+    fn remembered_volume_save_only_dispatches_to_eligible_games() {
+        let mut v = View::default();
+        let enabled = sample_game("enabled.exe", true, false);
+        let disabled = sample_game("disabled.exe", false, false);
+        let excluded = sample_game("excluded.exe", true, false);
+        v.settings.exclude_exes.push(excluded.path.clone());
+        let rows = [&enabled, &disabled, &excluded];
+        assert_eq!(
+            selection_eligibility(&v, false, Action::Set, rows.into_iter()),
+            (1, 3)
+        );
+        assert_eq!(partial_label("save", 1, 3), "save 1/3");
+        assert!(selected_row_command(&v, false, &enabled, Action::Set, 0.5).is_some());
+        assert!(selected_row_command(&v, false, &disabled, Action::Set, 0.5).is_none());
+        assert!(selected_row_command(&v, false, &excluded, Action::Set, 0.5).is_none());
+        v.bypass = true;
+        assert!(selected_row_command(&v, false, &enabled, Action::Set, 0.5).is_none());
+    }
+
+    fn sample_game(key: &str, enabled: bool, mute: bool) -> Entry {
+        Entry {
+            actionable: true,
+            key: key.into(),
+            path: key.into(),
+            enabled,
+            mute,
+            volume: 20,
+            cells: vec![key.into()],
+        }
+    }
+
+    #[test]
+    fn delete_shortcut_requires_visible_selected_remembered_row() {
+        let selected = vec!["first".to_string(), "second".to_string()];
+        assert!(delete_shortcut(
+            1,
+            Some(Action::Row(0)),
+            Some("first"),
+            &selected
+        ));
+        assert!(!delete_shortcut(
+            0,
+            Some(Action::Row(0)),
+            Some("first"),
+            &selected
+        ));
+        assert!(!delete_shortcut(
+            1,
+            Some(Action::Slider(0)),
+            Some("first"),
+            &selected
+        ));
+        assert!(!delete_shortcut(1, None, Some("first"), &selected));
+        assert!(!delete_shortcut(
+            1,
+            Some(Action::Row(0)),
+            Some("unselected"),
+            &selected
+        ));
+    }
+
+    #[test]
+    fn remembered_removal_names_targets_and_cancel_sends_nothing() {
+        let rows = [
+            sample_game("First", true, false),
+            sample_game("Second", false, false),
+            sample_game("Third", true, true),
+        ];
+        let selected = vec!["Second".into(), "Third".into(), "Missing".into()];
+        let pending = remembered_removals(&rows, &selected);
+        let question = removal_question(&pending);
+        assert!(
+            question.contains("2 件") && question.contains("Second") && question.contains("Third")
+        );
+        assert!(!question.contains("First") && !question.contains("Missing"));
+    }
+
+    #[test]
+    fn removal_prompt_releases_state_and_never_resolves_cancel() {
+        REMOVAL.with(|pending| {
+            *pending.borrow_mut() = Some(Removal {
+                owner: null_mut(),
+                paths: vec!["game.exe".into()],
+                question: "test".into(),
+            });
+        });
+        present_removal(
+            |request| {
+                assert_eq!(request.question, "test");
+                STATE.with(|s| assert!(s.try_borrow_mut().is_ok()));
+                assert!(REMOVAL_MODAL.with(Cell::get));
+                present_removal(
+                    |_| panic!("duplicate prompt"),
+                    |_| panic!("duplicate resolve"),
+                );
+                false
+            },
+            |_| panic!("cancelled removal"),
+        );
+        assert!(!REMOVAL_MODAL.with(Cell::get));
+    }
+
+    #[test]
+    fn nested_removal_dispatch_preserves_pending_request_until_state_is_released() {
+        REMOVAL.with(|pending| {
+            *pending.borrow_mut() = Some(Removal {
+                owner: null_mut(),
+                paths: vec!["game.exe".into()],
+                question: "test".into(),
+            });
+        });
+        STATE.with(|state| {
+            let _outer = state.borrow_mut();
+            present_removal(
+                |_| panic!("presented while STATE was borrowed"),
+                |_| panic!("resolved while STATE was borrowed"),
+            );
+            assert!(REMOVAL.with(|pending| pending.borrow().is_some()));
+        });
+        let shown = Cell::new(false);
+        present_removal(
+            |_| {
+                shown.set(true);
+                false
+            },
+            |_| panic!("cancelled removal"),
+        );
+        assert!(shown.get());
+        assert!(REMOVAL.with(|pending| pending.borrow().is_none()));
+    }
+
+    #[test]
+    fn accepted_removal_requires_original_paths_and_an_armed_view() {
+        let request = Removal {
+            owner: null_mut(),
+            paths: vec!["a.exe".into()],
+            question: String::new(),
+        };
+        let selection = ["a.exe".into()];
+        let mut view = View {
+            activated: true,
+            armed: true,
+            ..View::default()
+        };
+        view.settings
+            .games
+            .insert("a.exe".into(), Default::default());
+        assert!(removal_still_current(&request, &view, 1, &selection));
+        assert!(!removal_still_current(&request, &view, 0, &selection));
+        assert!(!removal_still_current(
+            &request,
+            &view,
+            1,
+            &["b.exe".into()]
+        ));
+        view.armed = false;
+        assert!(!removal_still_current(&request, &view, 1, &selection));
+        view.armed = true;
+        view.activated = false;
+        assert!(!removal_still_current(&request, &view, 1, &selection));
+        view.activated = true;
+        view.settings.games.clear();
+        assert!(!removal_still_current(&request, &view, 1, &selection));
+    }
+
+    #[test]
+    fn mixed_toggles_do_not_depend_on_selection_order() {
+        let a = sample_game("A", true, false);
+        let b = sample_game("B", false, true);
+        for rows in [[&a, &b], [&b, &a]] {
+            assert!(toggle_on(rows.into_iter(), |r| r.enabled));
+            assert!(toggle_on(rows.into_iter(), |r| r.mute));
+        }
+        assert!(!toggle_on([&a, &a].into_iter(), |r| r.enabled));
+        assert!(toggle_on([&b, &b].into_iter(), |r| r.enabled));
+        assert!(!toggle_on([&b, &b].into_iter(), |r| r.mute));
+        assert!(toggle_on([&a, &a].into_iter(), |r| r.mute));
+    }
+
     #[test]
     fn hit_boxes_share_edges_not_clicks() {
         assert!(!inside(&rect(5, 5, 10, 10), 15, 10));
@@ -2034,6 +4852,7 @@ mod tests {
             },
         );
         v.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
             key: "1".into(),
             exe_path: path.clone(),
             volume: 0.375,
@@ -2052,6 +4871,102 @@ mod tests {
         assert_eq!(remembered[0].key, path);
         assert_eq!(remembered[0].volume, 20);
         assert_eq!(remembered[0].cells.len(), 8);
+    }
+
+    #[test]
+    fn live_rows_show_only_their_own_session_override_reason() {
+        let mut v = View::default();
+        let path = normalize_path(r"C:\Games\Example.exe");
+        v.settings.games.insert(
+            path.clone(),
+            crate::config::GameSettings {
+                enabled: true,
+                fixed_volume: Some(0.2),
+                ..Default::default()
+            },
+        );
+        v.reasons.insert(path.clone(), "ゲームの記憶音量".into());
+        for (key, session_fixed) in [("fixed", true), ("sibling", false)] {
+            v.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                key: key.into(),
+                exe_path: path.clone(),
+                active: true,
+                enabled: true,
+                session_fixed,
+                session_reason: session_fixed.then(|| "選択したセッションだけ変更".into()),
+                ..Default::default()
+            });
+        }
+        let rows = entries(&v, 0);
+        let fixed = rows.iter().find(|r| r.key == "fixed").unwrap();
+        let sibling = rows.iter().find(|r| r.key == "sibling").unwrap();
+        assert_eq!(fixed.cells[1], "個別固定");
+        assert_eq!(fixed.cells[5], "選択したセッションだけ変更");
+        assert_eq!(sibling.cells[1], "自動固定");
+        assert!(sibling.cells[5].is_empty());
+        assert_eq!(fixed.cells[3], "20%");
+        assert_eq!(sibling.cells[3], "20%");
+        assert_eq!(entries(&v, 1)[0].cells[5], "ゲームの記憶音量");
+
+        v.measurement_session_keys
+            .insert(path.clone(), "sibling".into());
+        v.progress.insert(path.clone(), 12);
+        v.overlay = Some(crate::engine::OverlayView {
+            exe_path: path,
+            samples: 12,
+            total: 60,
+            remeasuring: true,
+            ..Default::default()
+        });
+        let rows = entries(&v, 0);
+        assert_eq!(rows[0].cells[1], "個別固定");
+        assert!(rows[1].cells[1].starts_with("再計測中"));
+        assert!(entries(&v, 1)[0].cells[4].starts_with("再計測中"));
+        v.overlay = None;
+        let rows = entries(&v, 0);
+        assert_eq!(rows[0].cells[1], "個別固定");
+        assert!(rows[1].cells[1].contains("12/"));
+        assert!(entries(&v, 1)[0].cells[4].contains("12/"));
+    }
+
+    #[test]
+    fn compact_layout_fits_a_200_percent_work_area() {
+        let bounds = working_rect(rect(40, 40, 2032, 1428), rect(0, 0, 1920, 1032));
+        assert_eq!(dims(&bounds), (1920, 1032));
+        let dpi = canvas_dpi(192, 1904, 975);
+        assert!(dpi < 192);
+        assert!(1904 * 96 / dpi >= COMPACT_WIDTH);
+        assert!(975 * 96 / dpi >= COMPACT_HEIGHT);
+        assert_eq!(canvas_dpi(96, 1000, 650), 96);
+    }
+
+    #[test]
+    fn remeasure_rejects_paused_unconfigured_or_inactive_targets() {
+        let mut v = View {
+            armed: true,
+            healthy: true,
+            ..Default::default()
+        };
+        let path = normalize_path(r"C:\Games\Example.exe");
+        v.settings.level_setup_completed = true;
+        v.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
+            enabled: true,
+            active: true,
+            exe_path: path.clone(),
+            ..Default::default()
+        });
+        assert!(can_measure(&v, &path, None));
+        v.bypass = true;
+        assert!(!can_measure(&v, &path, None));
+        v.bypass = false;
+        v.settings.level_setup_completed = false;
+        assert!(!can_measure(&v, &path, None));
+        v.settings.level_setup_completed = true;
+        v.game_remeasure_block
+            .insert(path.clone(), "再計測できる対象ゲームの音声がありません");
+        assert!(!can_measure(&v, &path, None));
     }
 
     #[test]

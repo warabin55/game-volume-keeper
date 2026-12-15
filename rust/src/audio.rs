@@ -1,7 +1,7 @@
 //! Core Audio sessions. Construct and drop on the same MTA worker; only
 //! transfer plain snapshots to the UI.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     marker::PhantomData,
     path::Path,
     ptr,
@@ -11,7 +11,7 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{CloseHandle, FILETIME},
+        Foundation::{CloseHandle, S_OK},
         Media::Audio::{
             AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
             IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
@@ -23,13 +23,13 @@ use windows::{
                 CoUninitialize, STGM_READ, StructuredStorage::PropVariantToStringAlloc,
             },
             Threading::{
-                GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
             },
         },
         UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsIconic},
     },
-    core::{Interface, PWSTR, Result as WinResult},
+    core::{HRESULT, IUnknown, Interface, PWSTR, Result as WinResult},
 };
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,87 @@ pub struct AudioSession {
     pub active: bool,
 }
 
+impl AudioSession {
+    pub fn can_control(&self) -> bool {
+        !self.device_id.is_empty() && !self.session_id.is_empty() && !self.instance_id.is_empty()
+    }
+
+    fn make_read_only(&mut self, row: usize) {
+        // The row number can be reused by another endpoint or process after a
+        // partial scan. Keep that row from replacing the old output hint.
+        self.key = format!(
+            "unverified-row|{}:{}|{}|{row}",
+            self.device_id.len(),
+            self.device_id,
+            self.pid
+        );
+        self.instance_id.clear();
+    }
+}
+
+fn has_single_process_owner(status: HRESULT) -> WinResult<bool> {
+    status.ok()?;
+    // AUDCLNT_S_NO_SINGLE_PROCESS supplies the creator PID, not exclusive ownership.
+    Ok(status == S_OK)
+}
+
+struct SessionRows<T> {
+    sessions: Vec<AudioSession>,
+    exact: HashMap<String, usize>,
+    ambiguous: HashSet<String>,
+    handles: HashMap<String, T>,
+}
+
+impl<T> SessionRows<T> {
+    fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+            exact: HashMap::new(),
+            ambiguous: HashSet::new(),
+            handles: HashMap::new(),
+        }
+    }
+
+    /// False means the endpoint has observations whose identity we cannot prove.
+    fn push(
+        &mut self,
+        mut session: AudioSession,
+        mixer: T,
+        same_mixer: impl FnOnce(&T, &T) -> bool,
+    ) -> bool {
+        let row = self.sessions.len();
+        if !session.can_control() || self.ambiguous.contains(&session.key) {
+            session.make_read_only(row);
+            self.sessions.push(session);
+            return false;
+        }
+        if let Some(&other) = self.exact.get(&session.key) {
+            if self
+                .handles
+                .get(&session.key)
+                .is_some_and(|prior| same_mixer(prior, &mixer))
+            {
+                if session.active {
+                    self.handles.insert(session.key.clone(), mixer);
+                    self.sessions[other] = session;
+                }
+                return true;
+            }
+            self.handles.remove(&session.key);
+            self.exact.remove(&session.key);
+            self.ambiguous.insert(session.key.clone());
+            self.sessions[other].make_read_only(other);
+            session.make_read_only(row);
+            self.sessions.push(session);
+            return false;
+        }
+        self.exact.insert(session.key.clone(), row);
+        self.handles.insert(session.key.clone(), mixer);
+        self.sessions.push(session);
+        true
+    }
+}
+
 struct Apartment(PhantomData<Rc<()>>);
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -61,15 +142,11 @@ struct Device {
     manager: IAudioSessionManager2,
 }
 
-struct Process {
-    path: String,
-    created: u64,
-}
-
 pub struct AudioBackend {
     handles: HashMap<String, ISimpleAudioVolume>,
     devices: Vec<Device>,
-    refreshed: Option<Instant>,
+    refresh: EndpointRefresh,
+    pub(crate) capture_uncertainty: HashSet<Option<u32>>,
     // Fields drop in declaration order: release COM interfaces first.
     _apartment: Apartment,
 }
@@ -108,7 +185,7 @@ impl Device {
         }
     }
 
-    fn enumerate() -> Result<Vec<Self>, String> {
+    fn enumerate() -> Result<(Vec<Self>, Option<String>), String> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(win_error)?;
@@ -124,36 +201,41 @@ impl Device {
                     Err(err) => last_error = Some(err),
                 }
             }
-            if devices.is_empty()
-                && let Some(err) = last_error
-            {
-                return Err(win_error(err));
-            }
-            Ok(devices)
+            Ok((devices, last_error.map(win_error)))
         }
     }
 
     fn snapshot(
         &self,
         ctl: IAudioSessionControl2,
-        processes: &mut HashMap<u32, Option<Process>>,
+        processes: &mut HashMap<u32, Option<String>>,
+        capture_uncertainty: &mut Option<Option<u32>>,
     ) -> WinResult<Option<(AudioSession, ISimpleAudioVolume)>> {
         unsafe {
-            let pid = ctl.GetProcessId()?;
+            let mut pid = 0;
+            let pid_status =
+                (Interface::vtable(&ctl).GetProcessId)(Interface::as_raw(&ctl), &mut pid);
+            let single_process = has_single_process_owner(pid_status)?;
             if pid == 0 || pid == std::process::id() {
                 return Ok(None);
             }
+            if single_process {
+                *capture_uncertainty = Some(Some(pid));
+            }
             let state = ctl.GetState()?;
+            if state != AudioSessionStateActive {
+                *capture_uncertainty = None;
+            }
             if state == AudioSessionStateExpired {
                 return Ok(None);
             }
-            let Some(process) = processes
+            let path = processes
                 .entry(pid)
                 .or_insert_with(|| resolve(pid))
                 .as_ref()
-            else {
-                return Ok(None);
-            };
+                .ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+                })?;
             let mixer: ISimpleAudioVolume = ctl.cast()?;
             let volume = mixer.GetMasterVolume()?;
             let muted = mixer.GetMute()?.as_bool();
@@ -161,23 +243,28 @@ impl Device {
                 .GetDisplayName()
                 .map(|s| take_string(s))
                 .unwrap_or_default();
-            let display_name = display_name(label.trim(), &process.path);
+            let display_name = display_name(label.trim(), path);
             let session_id = ctl
                 .GetSessionIdentifier()
                 .map(|s| take_string(s))
                 .unwrap_or_default();
-            let mut instance_id = ctl
-                .GetSessionInstanceIdentifier()
-                .map(|s| take_string(s))
-                .unwrap_or_default();
-            if instance_id.is_empty() && !session_id.is_empty() && process.created != 0 {
-                instance_id = format!("process:{pid}:{}", process.created);
-            }
+            let instance_id = if single_process {
+                ctl.GetSessionInstanceIdentifier()
+                    .map(|s| take_string(s))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             Ok(Some((
                 AudioSession {
-                    key: format!("{}|{pid}", self.id),
+                    key: format!(
+                        "session|{}:{}|{pid}|{}:{instance_id}|{session_id}",
+                        self.id.len(),
+                        self.id,
+                        instance_id.len()
+                    ),
                     pid,
-                    exe_path: process.path.clone(),
+                    exe_path: path.clone(),
                     display_name,
                     device_id: self.id.clone(),
                     device_name: self.name.clone(),
@@ -209,7 +296,7 @@ fn display_name(label: &str, path: &str) -> String {
     }
 }
 
-fn resolve(pid: u32) -> Option<Process> {
+fn resolve(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -223,30 +310,87 @@ fn resolve(pid: u32) -> Option<Process> {
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         );
-        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-        let times = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
         let _ = CloseHandle(handle);
         result.ok()?;
         if len == 0 {
             return None;
         }
-        let path = String::from_utf16(&buf[..len as usize])
-            .ok()?
-            .to_lowercase();
-        let created = if times.is_ok() {
-            ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64
-        } else {
-            0
-        };
-        Some(Process { path, created })
+        Some(
+            String::from_utf16(&buf[..len as usize])
+                .ok()?
+                .to_lowercase(),
+        )
     }
+}
+
+/// Equality for mixer observations and intents: zero is never a quiet positive value.
+pub(crate) fn same_mixer_volume(a: f32, b: f32) -> bool {
+    (a == 0.) == (b == 0.) && (a - b).abs() < 0.0001
 }
 
 fn volume_target(value: f32) -> Result<f32, String> {
     if value.is_finite() {
-        Ok(value.clamp(0.005, 1.0))
+        Ok(value.clamp(0., 1.0))
     } else {
         Err("Non-finite volume".into())
+    }
+}
+
+const ENDPOINT_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const ENDPOINT_RETRY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct EndpointRefresh {
+    next: Option<Instant>,
+    last_error: Option<String>,
+    authoritative: bool,
+}
+
+impl EndpointRefresh {
+    /// Continue scanning live managers on a refresh error, but do not attest
+    /// session absence until we can refresh the endpoint catalog again.
+    fn update<T, K: PartialEq>(
+        &mut self,
+        devices: &mut Vec<T>,
+        clock: impl Fn() -> Instant,
+        key: impl Fn(&T) -> K,
+        enumerate: impl FnOnce() -> Result<(Vec<T>, Option<String>), String>,
+    ) -> Result<bool, String> {
+        if self.next.is_none_or(|t| clock() >= t) {
+            match enumerate() {
+                Ok((fresh, None)) => {
+                    *devices = fresh;
+                    self.last_error = None;
+                    self.authoritative = true;
+                    self.next = Some(clock() + ENDPOINT_REFRESH_INTERVAL);
+                }
+                Ok((fresh, Some(e))) => {
+                    // Fresh observations replace matching managers; a partial
+                    // catalog cannot prove that unobserved endpoints vanished.
+                    devices.retain(|old| !fresh.iter().any(|new| key(old) == key(new)));
+                    devices.extend(fresh);
+                    self.last_error = Some(e);
+                    self.authoritative = false;
+                    self.next = Some(clock() + ENDPOINT_RETRY);
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                    self.authoritative = false;
+                    self.next = Some(clock() + ENDPOINT_RETRY);
+                }
+            }
+        }
+        match &self.last_error {
+            Some(e) if devices.is_empty() => Err(e.clone()),
+            Some(_) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    fn retry_soon(&mut self, now: Instant) {
+        self.authoritative = false;
+        let next = now + ENDPOINT_RETRY;
+        self.next = Some(self.next.map_or(next, |current| current.min(next)));
     }
 }
 
@@ -260,25 +404,54 @@ impl AudioBackend {
         Ok(Self {
             handles: HashMap::new(),
             devices: Vec::new(),
-            refreshed: None,
+            refresh: EndpointRefresh::default(),
+            capture_uncertainty: HashSet::new(),
             _apartment: Apartment(PhantomData),
         })
     }
 
+    #[cfg(test)]
     pub fn scan(&mut self) -> Result<Vec<AudioSession>, String> {
-        self.handles.clear();
-        if self.devices.is_empty()
-            || self
-                .refreshed
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-        {
-            self.devices = Device::enumerate()?;
-            self.refreshed = Some(Instant::now());
+        self.scan_with_coverage().map(|(sessions, _)| sessions)
+    }
+
+    /// Active device catalog from the last complete refresh. Unlike per-device
+    /// session coverage, this can prove an endpoint is not currently active.
+    pub(crate) fn authoritative_active_endpoint_ids(
+        &self,
+    ) -> Option<std::collections::HashSet<String>> {
+        self.refresh.authoritative.then(|| {
+            self.devices
+                .iter()
+                .map(|device| device.id.clone())
+                .collect()
+        })
+    }
+
+    pub fn scan_fresh_with_coverage(
+        &mut self,
+    ) -> Result<(Vec<AudioSession>, std::collections::HashSet<String>), String> {
+        if self.refresh.last_error.is_none() {
+            self.refresh.next = None;
         }
-        let mut sessions = Vec::<AudioSession>::new();
-        let mut by_key = HashMap::<String, usize>::new();
+        self.scan_with_coverage()
+    }
+
+    pub fn scan_with_coverage(
+        &mut self,
+    ) -> Result<(Vec<AudioSession>, std::collections::HashSet<String>), String> {
+        self.handles.clear();
+        self.capture_uncertainty.clear();
+        let catalog_complete = self.refresh.update(
+            &mut self.devices,
+            Instant::now,
+            |device| device.id.clone(),
+            Device::enumerate,
+        )?;
+        let mut rows = SessionRows::new();
         let mut processes = HashMap::new();
         let mut failures = 0;
+        let mut complete_devices = std::collections::HashSet::new();
         for device in &self.devices {
             let enumeration = unsafe {
                 device
@@ -290,7 +463,8 @@ impl AudioBackend {
                 Ok(pair) => pair,
                 Err(err) => {
                     // A disconnected endpoint must not break other devices.
-                    self.refreshed = None;
+                    self.refresh.retry_soon(Instant::now());
+                    self.capture_uncertainty.insert(None);
                     failures += 1;
                     if failures == self.devices.len() {
                         return Err(win_error(err));
@@ -298,30 +472,37 @@ impl AudioBackend {
                     continue;
                 }
             };
+            let mut complete = true;
             for index in 0..count {
                 // Sessions can disappear between GetCount and any property read.
                 let control = unsafe { enumerator.GetSession(index).and_then(|s| s.cast()) };
-                let Ok(Some((snapshot, mixer))) =
-                    control.and_then(|ctl| device.snapshot(ctl, &mut processes))
-                else {
-                    continue;
-                };
-                // Preserve the original per-device/process key. Never let
-                // an inactive duplicate replace a live mixer handle.
-                if let Some(&slot) = by_key.get(&snapshot.key) {
-                    if !snapshot.active {
+                let mut uncertainty = Some(None);
+                let (snapshot, mixer) = match control
+                    .and_then(|ctl| device.snapshot(ctl, &mut processes, &mut uncertainty))
+                {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        if let Some(pid) = uncertainty {
+                            self.capture_uncertainty.insert(pid);
+                        }
+                        complete = false;
                         continue;
                     }
-                    self.handles.insert(snapshot.key.clone(), mixer);
-                    sessions[slot] = snapshot;
-                } else {
-                    by_key.insert(snapshot.key.clone(), sessions.len());
-                    self.handles.insert(snapshot.key.clone(), mixer);
-                    sessions.push(snapshot);
+                };
+                if snapshot.active && uncertainty == Some(None) {
+                    self.capture_uncertainty.insert(None);
                 }
+                complete &= rows.push(snapshot, mixer, |a, b| {
+                    matches!((a.cast::<IUnknown>(), b.cast::<IUnknown>()), (Ok(a), Ok(b)) if a == b)
+                });
+            }
+            if catalog_complete && complete {
+                complete_devices.insert(device.id.clone());
             }
         }
-        Ok(sessions)
+        self.handles = rows.handles;
+        Ok((rows.sessions, complete_devices))
     }
 
     fn mixer(&self, key: &str) -> Result<&ISimpleAudioVolume, String> {
@@ -330,12 +511,15 @@ impl AudioBackend {
             .ok_or_else(|| "Audio session no longer available".into())
     }
 
-    pub fn set_volume(&self, key: &str, value: f32) -> Result<(), String> {
+    pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), String> {
         let target = volume_target(value)?;
         let mixer = self.mixer(key)?;
         unsafe {
             let current = mixer.GetMasterVolume().map_err(win_error)?;
-            if (current - target).abs() >= 0.0001 {
+            if !same_mixer_volume(current, expected) {
+                return Err("Windows 音量ミキサーが更新されたため変更を見送りました".into());
+            }
+            if !same_mixer_volume(current, target) {
                 mixer
                     .SetMasterVolume(target, ptr::null())
                     .map_err(win_error)?;
@@ -364,7 +548,7 @@ impl AudioBackend {
             }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let path = resolve(pid).map(|p| p.path).unwrap_or_default();
+            let path = resolve(pid).unwrap_or_default();
             (pid, path, IsIconic(hwnd).as_bool())
         }
     }
@@ -372,14 +556,290 @@ impl AudioBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unverified_row_reuse_does_not_alias_another_output_or_process() {
+        let observe = |device_id: &str, pid| {
+            let mut rows = SessionRows::<u32>::new();
+            let mut observation = row("absent", false);
+            observation.device_id = device_id.into();
+            observation.pid = pid;
+            assert!(!rows.push(observation, 0, PartialEq::eq));
+            assert!(rows.handles.is_empty());
+            assert!(!rows.sessions[0].can_control());
+            rows.sessions.pop().unwrap().key
+        };
+        let original = observe("device:1", 123);
+        assert_ne!(original, observe("device:1", 456));
+        assert_ne!(original, observe("device:2", 123));
+    }
+
+    #[test]
+    #[ignore = "read-only WASAPI benchmark; run manually on Windows"]
+    fn warm_wasapi_scan_latency() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        const N: usize = 20;
+        let mut backend = super::AudioBackend::new().expect("initialize WASAPI");
+        let _ = backend.scan().expect("prime endpoint cache");
+        let mut samples = Vec::with_capacity(N);
+        let (mut min_sessions, mut max_sessions) = (usize::MAX, 0);
+        for _ in 0..N {
+            thread::sleep(Duration::from_millis(850));
+            let now = Instant::now();
+            let sessions = backend.scan().expect("enumerate audio sessions");
+            samples.push(now.elapsed());
+            min_sessions = min_sessions.min(sessions.len());
+            max_sessions = max_sessions.max(sessions.len());
+        }
+        samples.sort_unstable();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        let median = (ms(samples[N / 2 - 1]) + ms(samples[N / 2])) / 2.;
+        let p95 = ms(samples[(N * 95).div_ceil(100) - 1]);
+        println!(
+            "WASAPI warm scans n={N} sessions={min_sessions}..{max_sessions} median={median:.2}ms p95={p95:.2}ms max={:.2}ms",
+            ms(samples[N - 1])
+        );
+    }
     use super::*;
+
+    #[test]
+    fn cached_managers_survive_refresh_failure_with_incomplete_coverage_and_backoff() {
+        let base = Instant::now();
+        let mut devices = Vec::new();
+        let mut refresh = EndpointRefresh::default();
+        assert!(!refresh.authoritative);
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || base,
+                |d| *d,
+                || Ok((vec!["speakers"], None))
+            ),
+            Ok(true)
+        );
+        let just_before = base + ENDPOINT_REFRESH_INTERVAL - Duration::from_millis(1);
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || just_before,
+                |d| *d,
+                || panic!("cache still valid")
+            ),
+            Ok(true)
+        );
+        assert!(refresh.authoritative);
+
+        let due = base + ENDPOINT_REFRESH_INTERVAL;
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || due,
+                |d| *d,
+                || Err("temporary error".into())
+            ),
+            Ok(false)
+        );
+        assert_eq!(devices, ["speakers"]);
+        assert!(!refresh.authoritative);
+        refresh.retry_soon(due + Duration::from_millis(200));
+        assert_eq!(refresh.next, Some(due + ENDPOINT_RETRY));
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || due + Duration::from_millis(500),
+                |d| *d,
+                || panic!("retry too early")
+            ),
+            Ok(false)
+        );
+
+        let retry = due + ENDPOINT_RETRY;
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || retry,
+                |d| *d,
+                || Ok((vec!["speakers", "new-headset"], None))
+            ),
+            Ok(true)
+        );
+        assert_eq!(devices, ["speakers", "new-headset"]);
+        assert!(refresh.authoritative);
+        assert_eq!(refresh.next, Some(retry + ENDPOINT_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn partial_catalog_keeps_missing_managers_until_complete_refresh() {
+        let base = Instant::now();
+        let mut devices = vec![("A", 1), ("B", 1)];
+        let mut refresh = EndpointRefresh::default();
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || base,
+                |d| d.0,
+                || { Ok((vec![("A", 2), ("C", 1)], Some("B unavailable".into()))) }
+            ),
+            Ok(false)
+        );
+        assert_eq!(devices, [("B", 1), ("A", 2), ("C", 1)]);
+        assert!(!refresh.authoritative);
+        assert_eq!(refresh.next, Some(base + ENDPOINT_RETRY));
+        assert_eq!(
+            refresh.update(
+                &mut devices,
+                || base + ENDPOINT_RETRY,
+                |d| d.0,
+                || { Ok((vec![("A", 3), ("C", 2)], None)) }
+            ),
+            Ok(true)
+        );
+        assert_eq!(devices, [("A", 3), ("C", 2)]);
+        assert!(refresh.authoritative);
+        refresh.retry_soon(base + ENDPOINT_RETRY);
+        assert!(!refresh.authoritative);
+    }
+
+    #[test]
+    fn failed_cold_refresh_is_distinct_from_a_valid_empty_catalog() {
+        let now = Instant::now();
+        let mut devices = Vec::<u8>::new();
+        let mut refresh = EndpointRefresh::default();
+        assert_eq!(
+            refresh.update(&mut devices, || now, |d| *d, || Err("unavailable".into())),
+            Err("unavailable".into())
+        );
+        assert_eq!(
+            refresh.update(&mut devices, || now, |d| *d, || panic!("retry too early")),
+            Err("unavailable".into())
+        );
+        let retry = now + ENDPOINT_RETRY;
+        assert_eq!(
+            refresh.update(&mut devices, || retry, |d| *d, || Ok((vec![], None))),
+            Ok(true)
+        );
+        assert_eq!(
+            refresh.update(&mut devices, || retry, |d| *d, || panic!("empty but valid")),
+            Ok(true)
+        );
+        assert!(refresh.authoritative);
+    }
+
+    fn row(key: &str, native: bool) -> AudioSession {
+        AudioSession {
+            key: key.into(),
+            pid: 123,
+            exe_path: "game.exe".into(),
+            display_name: "Game".into(),
+            device_id: "device".into(),
+            device_name: "Headphones".into(),
+            session_id: "group".into(),
+            instance_id: if native {
+                "instance".into()
+            } else {
+                String::new()
+            },
+            volume: 0.5,
+            muted: false,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn only_s_ok_process_identity_can_register_mixer_handles() {
+        use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+
+        // Not exported by windows 0.62.2; AUDCLNT_SUCCESS(0x00d).
+        const AUDCLNT_S_NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000d);
+        let mut rows = SessionRows::<u32>::new();
+        for (key, status, expected) in [
+            ("single", S_OK, true),
+            ("shared", AUDCLNT_S_NO_SINGLE_PROCESS, false),
+            ("unknown", S_FALSE, false),
+        ] {
+            let session = row(key, has_single_process_owner(status).unwrap());
+            assert_eq!(rows.push(session, 1, PartialEq::eq), expected);
+            let observation = rows.sessions.last().unwrap();
+            assert_eq!(observation.pid, 123);
+            assert_eq!(observation.can_control(), expected);
+            assert_eq!(rows.handles.contains_key(key), expected);
+        }
+        assert!(has_single_process_owner(E_FAIL).is_err());
+    }
+
+    #[test]
+    fn unverified_and_colliding_native_instances_are_display_only() {
+        let mut rows = SessionRows::<u32>::new();
+        assert!(!rows.push(row("absent", false), 0, PartialEq::eq));
+        assert!(rows.push(row("native", true), 1, PartialEq::eq));
+        assert!(rows.push(row("native", true), 1, PartialEq::eq));
+        assert_eq!(rows.sessions.len(), 2);
+        assert_eq!(rows.handles["native"], 1);
+        assert!(!rows.push(row("native", true), 2, PartialEq::eq));
+        assert!(!rows.push(row("native", true), 3, PartialEq::eq));
+        assert!(rows.push(row("other", true), 4, PartialEq::eq));
+        assert_eq!(rows.sessions.len(), 5);
+        assert_eq!(rows.handles.len(), 1);
+        assert_eq!(rows.handles["other"], 4);
+        let display_only: HashSet<_> = rows
+            .sessions
+            .iter()
+            .filter(|s| !s.can_control())
+            .map(|s| &s.key)
+            .collect();
+        assert_eq!(display_only.len(), 4);
+    }
+
+    #[test]
+    #[ignore = "read-only WASAPI benchmark; run manually on Windows"]
+    fn wasapi_compare_cached_and_refreshed_endpoints() {
+        use std::thread;
+        const N: usize = 20;
+        let mut backend = AudioBackend::new().expect("initialize WASAPI");
+        let _ = backend.scan().expect("prime endpoint cache");
+        let mut samples = [Vec::with_capacity(N), Vec::with_capacity(N)];
+        let mut session_range = [(usize::MAX, 0); 2];
+
+        for _ in 0..N {
+            thread::sleep(Duration::from_millis(850));
+            for (index, timings) in samples.iter_mut().enumerate() {
+                if index == 1 {
+                    // Time exactly the periodic refresh path without changing audio topology.
+                    backend.refresh.next = None;
+                }
+                let start = Instant::now();
+                let (sessions, _) = backend
+                    .scan_with_coverage()
+                    .expect("enumerate audio sessions");
+                timings.push(start.elapsed());
+                let (min, max) = &mut session_range[index];
+                *min = (*min).min(sessions.len());
+                *max = (*max).max(sessions.len());
+            }
+        }
+
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        for (index, timings) in samples.iter_mut().enumerate() {
+            timings.sort_unstable();
+            let label = ["cached", "endpoint refresh"][index];
+            let (min, max) = session_range[index];
+            let median = (ms(timings[N / 2 - 1]) + ms(timings[N / 2])) / 2.;
+            let p95 = ms(timings[(N * 95).div_ceil(100) - 1]);
+            println!(
+                "WASAPI {label} n={N} sessions={min}..{max} median={median:.2}ms p95={p95:.2}ms max={:.2}ms",
+                ms(timings[N - 1])
+            );
+        }
+    }
 
     #[test]
     fn volume_rejects_invalid_scalars_and_bounds_finite_values() {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(volume_target(invalid).is_err());
         }
-        assert_eq!(volume_target(0.0), Ok(0.005));
+        assert_eq!(volume_target(0.0), Ok(0.0));
         assert_eq!(volume_target(0.65), Ok(0.65));
         assert_eq!(volume_target(1.2), Ok(1.0));
     }
@@ -396,8 +856,7 @@ mod tests {
     fn process_resolution_is_read_only() {
         assert!(resolve(0).is_none());
         let own = resolve(std::process::id()).expect("resolve test executable");
-        assert!(own.path.ends_with(".exe"));
-        assert_ne!(own.created, 0);
+        assert!(own.ends_with(".exe"));
     }
 
     #[test]

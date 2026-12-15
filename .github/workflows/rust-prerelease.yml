@@ -23,11 +23,15 @@ jobs:
           $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE) { throw "Cannot read crate version" }
           $version = ($meta.packages | Where-Object name -eq 'game-volume-keeper-rust').version
-          if ($env:GITHUB_REF_NAME -ne "rust-v$version" -or $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$') {
+          if (![string]::Equals($env:GITHUB_REF_NAME, "rust-v$version", [System.StringComparison]::Ordinal) -or $version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$') {
             throw "Only matching Rust alpha tags may publish"
           }
       - name: Test
         run: cargo test --locked
+      - name: Test isolated update and rollback
+        run: cargo test --locked update_install::tests::isolated_update_and_rollback -- --ignored --exact
+      - name: Test expired UI update
+        run: cargo test --locked update_install::tests::expired_ui_update_does_not_quit_or_replace_executable -- --ignored --exact
       - name: Build
         run: cargo build --release --locked
       - name: Package the verified name
@@ -44,4 +48,4 @@ jobs:
       - name: Publish only-to-Rust prerelease channel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create $env:GITHUB_REF_NAME out/GameVolumeKeeper-Rust.exe out/GameVolumeKeeper-Rust.exe.sha256 --verify-tag --prerelease --latest=false --title $env:GITHUB_REF_NAME --notes "Rust development preview. This is not the Python production release."
+        run: gh release create $env:GITHUB_REF_NAME out/GameVolumeKeeper-Rust.exe out/GameVolumeKeeper-Rust.exe.sha256 --verify-tag --prerelease --latest=false --title $env:GITHUB_REF_NAME --notes "Rust development preview. This is not the Python production release. Older Rust builds without update commit support (including older alpha.2 builds) require a one-time manual upgrade. Exit the Rust app, back up its executable and settings, verify the official Rust download against the published SHA-256 checksum, then replace the executable in the same folder under the same filename. Restart with the same --preview or --armed option as appropriate. The old in-app updater will roll back rather than apply this upgrade. Leave Python and its settings unchanged."

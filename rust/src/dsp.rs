@@ -3,7 +3,6 @@
 //! the Python overlap-FFT implementation, this needs no 200 ms PCM buffer.
 
 pub const ABSOLUTE_GATE: f64 = -70.0;
-const MIN_AUTO_VOLUME: f32 = 0.01;
 
 #[derive(Debug)]
 struct Filter {
@@ -184,8 +183,8 @@ pub fn integrated_lufs(levels: &[f64]) -> Option<f64> {
     Some(10. * mean(&mut powers.filter(|p| *p > gate))?.log10())
 }
 
-pub fn gain_for_target(measured: f64, target: f64) -> f32 {
-    (10f64.powf((target - measured).min(0.) / 20.) as f32).max(MIN_AUTO_VOLUME)
+pub fn gain_for_target(measured: f64, target: f64, floor: f32) -> f32 {
+    (10f64.powf((target - measured).min(0.) / 20.) as f32).max(floor.max(0.01))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -201,6 +200,7 @@ pub struct SessionCalibrator {
     floor: f32,
     levels: Vec<f64>,
     loud_run: Vec<f64>,
+    quiet_run: Vec<f64>,
     guarded: bool,
 }
 
@@ -209,9 +209,10 @@ impl SessionCalibrator {
         Self {
             target,
             required: measure_samples.max(10),
-            floor: min_volume.clamp(MIN_AUTO_VOLUME, 1.),
+            floor: min_volume.max(0.01),
             levels: Vec::new(),
             loud_run: Vec::new(),
+            quiet_run: Vec::new(),
             guarded: false,
         }
     }
@@ -223,18 +224,20 @@ impl SessionCalibrator {
     fn result(&self, levels: &[f64]) -> Option<CalibrationResult> {
         let measured_lufs = integrated_lufs(levels)?;
         Some(CalibrationResult {
-            volume: gain_for_target(measured_lufs, self.target).max(self.floor),
+            volume: gain_for_target(measured_lufs, self.target, self.floor),
             measured_lufs,
         })
     }
 
     /// Returns (temporary guard volume, completed calibration). A guard
-    /// never changes the baseline; monitoring can only lower it.
+    /// never changes the baseline. Opt-in monitoring considers an increase
+    /// only after 10 seconds of sustained, non-silent sound below target.
     pub fn feed(
         &mut self,
         lufs: f64,
         volume: f32,
         monitoring: bool,
+        allow_increase: bool,
     ) -> (Option<f32>, Option<CalibrationResult>) {
         let audible = lufs
             + if volume > 1e-6 {
@@ -252,7 +255,23 @@ impl SessionCalibrator {
             if self.loud_run.len() >= 30 {
                 let result = self.result(&self.loud_run).filter(|r| r.volume < volume);
                 self.loud_run.clear();
+                self.quiet_run.clear();
                 return (None, result);
+            }
+            if allow_increase
+                && lufs.is_finite()
+                && lufs > ABSOLUTE_GATE
+                && audible < self.target - 6.
+                && volume < 1.
+            {
+                self.quiet_run.push(lufs);
+                if self.quiet_run.len() >= 100 {
+                    let result = self.result(&self.quiet_run).filter(|r| r.volume > volume);
+                    self.quiet_run.clear();
+                    return (None, result);
+                }
+            } else {
+                self.quiet_run.clear();
             }
         } else if lufs.is_finite() && lufs > ABSOLUTE_GATE {
             if self.levels.len() < self.required {
@@ -276,6 +295,19 @@ impl SessionCalibrator {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn typed_floor_drives_gain_and_stream_calibration() {
+        for floor in [0.005, 0.2] {
+            assert_eq!(gain_for_target(0., -60., floor), floor.max(0.01));
+            let mut cal = SessionCalibrator::new(-60., 10, floor);
+            let mut result = None;
+            for _ in 0..10 {
+                result = cal.feed(0., 1., false, false).1;
+            }
+            assert_eq!(result.unwrap().volume, floor.max(0.01));
+        }
+    }
 
     #[test]
     fn python_reference_across_fragmented_packets() {
@@ -346,27 +378,48 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_increases_only_after_sustained_quiet_audio() {
+        let mut cal = SessionCalibrator::new(-45., 60, 0.01);
+        for _ in 0..120 {
+            assert_eq!(cal.feed(-43., 0.2, true, false), (None, None));
+        }
+        for _ in 0..99 {
+            assert_eq!(cal.feed(-43., 0.2, true, true), (None, None));
+        }
+        assert_eq!(cal.feed(f64::NEG_INFINITY, 0.2, true, true), (None, None));
+        for _ in 0..99 {
+            assert_eq!(cal.feed(-43., 0.2, true, true), (None, None));
+        }
+        let candidate = cal.feed(-43., 0.2, true, true).1.unwrap();
+        assert!((candidate.volume - 0.7943).abs() < 0.001);
+        for _ in 0..150 {
+            assert_eq!(cal.feed(f64::NEG_INFINITY, 0.2, true, true), (None, None));
+            assert_eq!(cal.feed(-80., 0.2, true, true), (None, None));
+        }
+    }
+
+    #[test]
     fn guard_then_monitor() {
-        assert_eq!(gain_for_target(5., -60.), 0.01);
-        assert_eq!(gain_for_target(-50., -34.5), 1.);
+        assert_eq!(gain_for_target(5., -60., 0.01), 0.01);
+        assert_eq!(gain_for_target(-50., -34.5, 0.01), 1.);
         let mut cal = SessionCalibrator::new(-30., 10, 0.005);
         for level in [-70., -12., -12.] {
-            assert_eq!(cal.feed(level, 1., false), (None, None));
+            assert_eq!(cal.feed(level, 1., false, false), (None, None));
         }
         assert_eq!(cal.sample_count(), 2);
-        let guard = cal.feed(-12., 1., false).0.unwrap();
+        let guard = cal.feed(-12., 1., false, false).0.unwrap();
         assert!((guard - 0.707946).abs() < 1e-6);
         for _ in 0..6 {
-            assert_eq!(cal.feed(-12., guard, false), (None, None));
+            assert_eq!(cal.feed(-12., guard, false, false), (None, None));
         }
-        let base = cal.feed(-12., guard, false).1.unwrap().volume;
+        let base = cal.feed(-12., guard, false, false).1.unwrap().volume;
         for level in [-6.; 29].into_iter().chain([-12.]).chain([-6.; 29]) {
-            assert_eq!(cal.feed(level, base, true), (None, None));
+            assert_eq!(cal.feed(level, base, true, false), (None, None));
         }
-        let lower = cal.feed(-6., base, true).1.unwrap();
+        let lower = cal.feed(-6., base, true, false).1.unwrap();
         assert!((lower.volume - 10f32.powf(-24. / 20.)).abs() < 1e-6);
         for _ in 0..60 {
-            assert_eq!(cal.feed(-40., lower.volume, true), (None, None));
+            assert_eq!(cal.feed(-40., lower.volume, true, false), (None, None));
         }
     }
 }

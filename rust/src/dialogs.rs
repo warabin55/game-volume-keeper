@@ -1,7 +1,7 @@
 //! Owned, modeless onboarding windows. The main loop continues receiving
 //! mixer snapshots and the controller commits changes only after confirmation.
 use crate::{
-    preview::Preview,
+    preview::{MAX_AUDITION_LUFS, Playback, Preview},
     ui::{Canvas, paint},
 };
 use std::{
@@ -27,8 +27,10 @@ const DIM: u32 = 0xc2afaa;
 const BLUE: u32 = 0xde6734;
 const LIGHT: u32 = 0xffb388;
 const PANEL: u32 = 0x453c36;
-const TITLES: [&str; 6] = [
+const GUIDE_STEPS: usize = 7;
+const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
+    "自動で音量を上げるか選ぶ",
     "会話中は雑談モードに",
     "ゲーム音を再計測する",
     "裏画面のゲームだけ消音する",
@@ -36,21 +38,22 @@ const TITLES: [&str; 6] = [
     "× で閉じ方を選ぶ",
 ];
 
-fn steps(chat: &str, remeasure: &str) -> [String; 6] {
+fn steps(chat: &str, remeasure: &str) -> [String; GUIDE_STEPS] {
     let chat = if chat.is_empty() {
         "（雑談ホットキーは無効）".into()
     } else {
         format!("または {chat}")
     };
     let remeasure = if remeasure.is_empty() {
-        "再計測ホットキーは基本設定で指定できます。".into()
+        String::new()
     } else {
-        format!("{remeasure} なら起動中の対象ゲームをまとめて再計測できます。")
+        format!("{remeasure} なら操作中の対象ゲームを再計測できます。")
     };
     [
-    "ゲームの音が鳴ると自動で計測し、目標音量を超えた分だけ下げます。小さな音はそのままです。調整した音量はゲームごとに記憶します。".into(),
+    "「目標音量 (LUFS)」でゲーム音の基準を選びます。「初期音量設定」から試聴できます。通常は目標を超える音だけ下げ、ゲームごとに記憶します。".into(),
+    "「自動調整で音量アップを許可」は初期値OFFです。ONにすると、無音は除き、小さい音が続いたときに少しずつ上げます。上限は100%です。".into(),
     format!("「雑談モード」ボタン{chat}で、ゲーム音を一時的に下げます。もう一度押すと元の音量に戻ります。"),
-    format!("ゲーム内の音量を変えたら、一覧からアプリを選んで「再計測」を押します。{remeasure}再計測すると手動固定も解除されます。"),
+    format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。手動固定は再計測するまで維持されます。{remeasure}"),
     "ゲームを選んで「非アクティブ消音切替」を押します。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
     "別ドライブの Steam ライブラリも自動検出します。移動や追加後は「Steam フォルダを再検出」を押します。ほかのゲームは「フォルダ追加」で登録できます。".into(),
     "「トレイに最小化」で音量調整を続けるか、「アプリを終了」で停止します。どちらの場合も、次回の Windows 起動時に自動起動するかを選べます。".into(),
@@ -58,24 +61,69 @@ fn steps(chat: &str, remeasure: &str) -> [String; 6] {
 }
 
 pub enum DialogResult {
+    // None means defer; only a confirmed value completes initial setup.
     Level(Option<f64>),
     Tutorial,
     Close { exit: bool, autostart: bool },
     Folder(String),
     Exe(String),
 }
+const MIN_TENTHS: i32 = -600;
+const MAX_TENTHS: i32 = (MAX_AUDITION_LUFS * 10.) as i32;
+
+struct LevelTarget {
+    // Keep the exact saved target until the user actually moves the audition slider.
+    desired: f64,
+    audition_tenths: i32,
+}
+impl LevelTarget {
+    fn new(desired: f64) -> Self {
+        Self {
+            desired,
+            audition_tenths: ((desired * 10.).round() as i32).clamp(MIN_TENTHS, MAX_TENTHS),
+        }
+    }
+
+    fn audition(&self) -> f32 {
+        self.audition_tenths as f32 / 10.
+    }
+
+    fn adjust(&mut self, tenths: i32) {
+        let tenths = tenths.clamp(MIN_TENTHS, MAX_TENTHS);
+        if self.audition_tenths != tenths {
+            self.audition_tenths = tenths;
+            self.desired = tenths as f64 / 10.;
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.desired > f64::from(MAX_AUDITION_LUFS) {
+            format!(
+                "目標 {:.1} LUFS（試聴は最大 {:.1} LUFS）",
+                self.desired, MAX_AUDITION_LUFS
+            )
+        } else {
+            format!("{:.1} LUFS", self.desired)
+        }
+    }
+}
+
 enum Page {
     Level {
-        tenths: i32,
+        target: LevelTarget,
         preview: Preview,
         status: &'static str,
         drag: bool,
+        awaiting_initial_setup: bool,
     },
     Guide {
         step: usize,
-        text: [String; 6],
+        text: [String; GUIDE_STEPS],
     },
-    Close(bool),
+    Close {
+        autostart: bool,
+        can_autostart: bool,
+    },
 }
 struct Window {
     parent: HWND,
@@ -89,7 +137,7 @@ type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
     static WINDOW:RefCell<Option<Window>>=const{RefCell::new(None)};
     static RESULT:Cell<Option<DialogResult>>=const{Cell::new(None)};
-    static ANCHORS:Cell<[RECT;6]>=Cell::new([RECT::default();6]);
+    static ANCHORS:Cell<[RECT;GUIDE_STEPS]>=Cell::new([RECT::default();GUIDE_STEPS]);
     static PICKER:RefCell<Option<Picker>>=const{RefCell::new(None)};
 }
 
@@ -108,16 +156,40 @@ pub fn active() -> bool {
     WINDOW.with(|w| w.try_borrow().map_or(true, |v| v.is_some()))
         || PICKER.with_borrow(Option::is_some)
 }
-pub fn level_setup(parent: HWND, target: f64) {
+pub fn route_guide_key(parent: HWND, key: WPARAM, flags: LPARAM) -> bool {
+    if !matches!(
+        key as u16,
+        VK_TAB | VK_RETURN | VK_SPACE | VK_ESCAPE | VK_F1
+    ) {
+        return false;
+    }
+    let guide = WINDOW.with(|w| {
+        let state = w.try_borrow().ok()?;
+        let window = state.as_ref()?;
+        (window.parent == parent && matches!(window.page, Page::Guide { .. }))
+            .then_some(window.hwnd)
+    });
+    if let Some(guide) = guide {
+        unsafe {
+            SetFocus(guide);
+            SendMessageW(guide, WM_KEYDOWN, key, flags);
+        }
+        true
+    } else {
+        false
+    }
+}
+pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
     open(
         parent,
         "目標音量の初期設定",
         266,
         Page::Level {
-            tenths: (target.clamp(-60., -15.) * 10.).round() as i32,
+            target: LevelTarget::new(target),
             preview: Preview::new(),
             status: "試聴はボタンを押したときだけ鳴ります。",
             drag: false,
+            awaiting_initial_setup,
         },
     );
 }
@@ -132,20 +204,32 @@ pub fn tutorial(parent: HWND, chat: &str, remeasure: &str) {
         },
     );
 }
-pub fn confirm_close(parent: HWND, autostart: bool) {
-    open(parent, "GameVolumeKeeper", 190, Page::Close(autostart));
+pub fn confirm_close(parent: HWND, autostart: bool, can_autostart: bool) {
+    open(
+        parent,
+        "GameVolumeKeeper",
+        190,
+        Page::Close {
+            autostart,
+            can_autostart,
+        },
+    );
 }
+fn guide_tab(step: usize) -> Option<usize> {
+    match step {
+        0 | 1 | 3 | 4 => Some(0),
+        5 => Some(2),
+        _ => None,
+    }
+}
+
 pub fn tutorial_tab() -> Option<usize> {
     WINDOW.with(|w| match &w.try_borrow().ok()?.as_ref()?.page {
-        Page::Guide { step, .. } => match step {
-            0 | 2 | 3 => Some(0),
-            4 => Some(2),
-            _ => None,
-        },
+        Page::Guide { step, .. } => guide_tab(*step),
         _ => None,
     })
 }
-pub fn anchors(areas: &[RECT; 6]) {
+pub fn anchors(areas: &[RECT; GUIDE_STEPS]) {
     ANCHORS.set(*areas);
     follow_guide();
 }
@@ -272,7 +356,9 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
 }
 
 fn slider(x: i32) -> i32 {
-    -600 + ((x - 28).clamp(0, WIDTH - 56) * 450 + (WIDTH - 56) / 2) / (WIDTH - 56)
+    MIN_TENTHS
+        + ((x - 28).clamp(0, WIDTH - 56) * (MAX_TENTHS - MIN_TENTHS) + (WIDTH - 56) / 2)
+            / (WIDTH - 56)
 }
 fn caption(c: &Canvas, text: &str) {
     c.label(c.area(22, 14, WIDTH - 44, 28), text, FG, true, false);
@@ -305,27 +391,37 @@ impl Window {
                     22,
                     180,
                     125,
-                    if preview.is_playing() {
-                        "サンプルを停止"
-                    } else {
-                        "サンプルを再生"
+                    match preview.playback() {
+                        Playback::Starting | Playback::Playing => "サンプルを停止",
+                        Playback::Stopping => "停止処理中",
+                        Playback::Idle => "サンプルを再生",
                     },
                     PANEL,
                 ),
                 (242, 180, 88, "後で設定", PANEL),
                 (340, 180, 106, "この値を使う", BLUE),
             ],
-            Page::Guide { step, .. } => vec![
-                (
-                    300,
-                    145 + self.guide_offset(),
-                    78,
-                    if *step == 5 { "完了" } else { "次へ" },
-                    GUIDE_BLUE,
-                ),
-                (211, 145 + self.guide_offset(), 79, "スキップ", PANEL),
-            ],
-            Page::Close(_) => vec![
+            Page::Guide { step, .. } => {
+                let mut buttons = vec![
+                    (
+                        300,
+                        145 + self.guide_offset(),
+                        78,
+                        if *step + 1 == GUIDE_STEPS {
+                            "完了"
+                        } else {
+                            "次へ"
+                        },
+                        GUIDE_BLUE,
+                    ),
+                    (211, 145 + self.guide_offset(), 79, "スキップ", PANEL),
+                ];
+                if *step > 0 {
+                    buttons.push((122, 145 + self.guide_offset(), 79, "戻る", PANEL));
+                }
+                buttons
+            }
+            Page::Close { .. } => vec![
                 (22, 132, 132, "トレイに最小化", BLUE),
                 (164, 132, 118, "アプリを終了", 0x5244a7),
                 (340, 132, 106, "キャンセル", PANEL),
@@ -333,7 +429,15 @@ impl Window {
         }
     }
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        if matches!(self.page, Page::Close(_)) && (20..420).contains(&x) && (83..117).contains(&y) {
+        if matches!(
+            self.page,
+            Page::Close {
+                can_autostart: true,
+                ..
+            }
+        ) && (20..420).contains(&x)
+            && (83..117).contains(&y)
+        {
             return Some(3);
         }
         self.buttons().iter().position(|&(left, top, w, ..)| {
@@ -435,20 +539,31 @@ impl Window {
 
     fn draw(&self, c: &Canvas) {
         match &self.page {
-            Page::Level { tenths, status, .. } => {
+            Page::Level {
+                target,
+                status,
+                awaiting_initial_setup,
+                ..
+            } => {
                 caption(c, "試聴して目標音量を決める");
                 body(
                     c,
-                    "普段使うヘッドホンやスピーカーで試聴してください。\nBGMと効果音のサンプルを聴いて、ちょうどよい音量を選べます。",
+                    if *awaiting_initial_setup {
+                        "サンプルは Windows の既定の出力で鳴ります。\n値を確定するまではゲーム音量を自動調整しません。"
+                    } else {
+                        "サンプルは Windows の既定の出力で鳴ります。\n普段使うヘッドホンやスピーカーを既定にして試聴してください。"
+                    },
                 );
                 c.label(
                     c.area(22, 102, 390, 26),
-                    &format!("{:.1} LUFS", *tenths as f64 / 10.),
+                    &target.label(),
                     LIGHT,
                     true,
                     false,
                 );
-                let x = 28 + ((*tenths + 600) * (WIDTH - 56) + 225) / 450;
+                let span = MAX_TENTHS - MIN_TENTHS;
+                let x =
+                    28 + ((target.audition_tenths - MIN_TENTHS) * (WIDTH - 56) + span / 2) / span;
                 c.fill(c.area(28, 146, WIDTH - 56, 5), PANEL, 2);
                 c.fill(c.area(28, 146, x - 28, 5), BLUE, 2);
                 c.fill(c.area(x - 8, 140, 16, 16), LIGHT, 8);
@@ -477,25 +592,43 @@ impl Window {
                 );
                 c.label(
                     c.area(22, offset + 145, 100, 32),
-                    &format!("{} / 6", step + 1),
+                    &format!("{} / {GUIDE_STEPS}", step + 1),
                     LIGHT,
                     true,
                     false,
                 );
             }
-            Page::Close(auto) => {
+            Page::Close {
+                autostart: auto,
+                can_autostart,
+            } => {
                 caption(c, "設定画面を閉じますか？");
-                body(c, "トレイに最小化すると、ゲームの音量調整を続けます。");
+                body(
+                    c,
+                    if *can_autostart {
+                        "トレイに最小化すると、ゲームの音量調整を続けます。"
+                    } else {
+                        "プレビューではゲームの音量を変更しません。"
+                    },
+                );
                 if self.focus == 3 {
                     c.fill(c.area(20, 89, 23, 23), LIGHT, 6);
                 }
-                c.fill(c.area(22, 91, 19, 19), if *auto { BLUE } else { PANEL }, 4);
+                c.fill(
+                    c.area(22, 91, 19, 19),
+                    if *auto && *can_autostart { BLUE } else { PANEL },
+                    4,
+                );
                 if *auto {
                     c.label(c.area(22, 91, 19, 19), "✓", FG, true, true);
                 }
                 c.label(
                     c.area(50, 83, 392, 34),
-                    "Windows 起動時に自動起動（次回自動起動）",
+                    if *can_autostart {
+                        "Windows 起動時に自動起動（次回自動起動）"
+                    } else {
+                        "Windows 起動時に自動起動（制御モードで変更可能）"
+                    },
                     FG,
                     false,
                     false,
@@ -515,49 +648,100 @@ impl Window {
 enum Effect {
     None,
     Idle,
+    Help(String),
     Finish(Option<DialogResult>),
 }
 impl Window {
+    fn help_text(&self) -> String {
+        let (detail, extra) = match &self.page {
+            Page::Level { target, status, .. } => (
+                format!("目標音量の初期設定\n目標：{}\n{status}", target.label()),
+                "\n矢印キー：目標音量を調整",
+            ),
+            Page::Guide { step, text } => (
+                format!(
+                    "チュートリアル {} / {GUIDE_STEPS}\n{}\n{}",
+                    step + 1,
+                    TITLES[*step],
+                    text[*step]
+                ),
+                "",
+            ),
+            Page::Close { autostart, .. } => {
+                let value = if *autostart { "オン" } else { "オフ" };
+                (
+                    format!("設定画面を閉じますか？\nWindows 起動時に自動起動：{value}"),
+                    "",
+                )
+            }
+        };
+        let selected = self
+            .buttons()
+            .get(self.focus)
+            .map_or("Windows 起動時に自動起動", |button| button.3);
+        format!(
+            "{detail}\n\n現在の項目：{selected}\nTab / Shift+Tab：移動\nEnter / Space：実行\nEsc：閉じる{extra}"
+        )
+    }
+
     fn cancel(&self) -> Effect {
         Effect::Finish(match self.page {
             Page::Level { .. } => Some(DialogResult::Level(None)),
             Page::Guide { .. } => Some(DialogResult::Tutorial),
-            Page::Close(_) => None,
+            Page::Close { .. } => None,
         })
     }
     fn activate(&mut self, i: usize) -> Effect {
         match &mut self.page {
             Page::Level {
-                tenths,
+                target,
                 preview,
                 status,
                 ..
             } => match i {
-                0 => {
-                    if preview.is_playing() {
+                0 => match preview.playback() {
+                    Playback::Starting | Playback::Playing => {
                         preview.stop();
-                        *status = "停止しました。";
-                    } else if preview.play(*tenths as f32 / 10.).is_ok() {
-                        *status = "ループ再生中。スライダーで音量を調整できます。";
-                        unsafe {
-                            SetTimer(self.hwnd, 1, 125, None);
-                        }
-                    } else {
-                        *status = "再生できませんでした。Windowsの出力先を確認してください。";
+                        *status = "停止処理中…";
                     }
-                }
+                    Playback::Stopping => {}
+                    Playback::Idle => match preview.play(target.audition()) {
+                        Ok(()) => {
+                            *status = "再生を準備中…";
+                            unsafe { SetTimer(self.hwnd, 1, 125, None) };
+                        }
+                        Err(_) => {
+                            *status =
+                                "再生を開始できませんでした。少し待ってから再試行してください。";
+                        }
+                    },
+                },
                 1 => return self.cancel(),
-                _ => return Effect::Finish(Some(DialogResult::Level(Some(*tenths as f64 / 10.)))),
+                _ => return Effect::Finish(Some(DialogResult::Level(Some(target.desired)))),
             },
             Page::Guide { step, .. } => {
-                if i == 1 || *step + 1 == TITLES.len() {
-                    return self.cancel();
+                match i {
+                    0 if *step + 1 < GUIDE_STEPS => *step += 1,
+                    0 | 1 => return self.cancel(),
+                    2 if *step > 0 => {
+                        *step -= 1;
+                        if *step == 0 {
+                            // Back is not focusable on the first step.
+                            self.focus = 0;
+                        }
+                    }
+                    _ => return Effect::None,
                 }
-                *step += 1;
                 self.move_guide();
             }
-            Page::Close(auto) => {
+            Page::Close {
+                autostart: auto,
+                can_autostart,
+            } => {
                 if i == 3 {
+                    if !*can_autostart {
+                        return Effect::None;
+                    }
                     *auto = !*auto;
                     return Effect::None;
                 }
@@ -587,24 +771,41 @@ impl Window {
                     preview, status, ..
                 } = &mut self.page
                 {
-                    if preview.is_playing() {
-                        return Some(Effect::Idle);
-                    }
-                    unsafe {
-                        KillTimer(self.hwnd, 1);
-                    }
-                    if status.starts_with("ループ") {
-                        *status = "再生できませんでした。Windowsの出力先を確認してください。";
+                    match preview.playback() {
+                        Playback::Starting | Playback::Stopping => return Some(Effect::Idle),
+                        Playback::Playing => {
+                            let playing = "ループ再生中。スライダーで音量を調整できます。";
+                            if *status == playing {
+                                return Some(Effect::Idle);
+                            }
+                            *status = playing;
+                        }
+                        Playback::Idle => {
+                            unsafe { KillTimer(self.hwnd, 1) };
+                            *status = if *status == "停止処理中…" {
+                                "停止しました。"
+                            } else {
+                                "再生できませんでした。Windowsの出力先を確認してください。"
+                            };
+                        }
                     }
                 }
             }
             WM_KEYDOWN => match wp as u16 {
                 VK_ESCAPE => return Some(self.cancel()),
+                VK_F1 if lp & (1 << 30) == 0 => return Some(Effect::Help(self.help_text())),
                 VK_RETURN | VK_SPACE if lp & (1 << 30) == 0 => {
                     return Some(self.activate(self.focus));
                 }
                 VK_TAB => {
-                    let n = self.buttons().len() + usize::from(matches!(self.page, Page::Close(_)));
+                    let n = self.buttons().len()
+                        + usize::from(matches!(
+                            self.page,
+                            Page::Close {
+                                can_autostart: true,
+                                ..
+                            }
+                        ));
                     let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
                     self.focus = (self.focus + if back { n - 1 } else { 1 }) % n;
                 }
@@ -615,11 +816,11 @@ impl Window {
                         1
                     };
                     if let Page::Level {
-                        tenths, preview, ..
+                        target, preview, ..
                     } = &mut self.page
                     {
-                        *tenths = (*tenths + delta).clamp(-600, -150);
-                        preview.set_volume(*tenths as f32 / 10.);
+                        target.adjust(target.audition_tenths + delta);
+                        preview.set_volume(target.audition());
                     }
                 }
                 _ => return None,
@@ -634,7 +835,7 @@ impl Window {
                 }
                 if let Page::Level {
                     drag,
-                    tenths,
+                    target,
                     preview,
                     ..
                 } = &mut self.page
@@ -645,20 +846,20 @@ impl Window {
                     unsafe {
                         SetCapture(self.hwnd);
                     }
-                    *tenths = slider(x);
-                    preview.set_volume(*tenths as f32 / 10.);
+                    target.adjust(slider(x));
+                    preview.set_volume(target.audition());
                 }
             }
             WM_MOUSEMOVE | WM_LBUTTONUP => {
                 if let Page::Level {
                     drag: true,
-                    tenths,
+                    target,
                     preview,
                     ..
                 } = &mut self.page
                 {
-                    *tenths = slider(x);
-                    preview.set_volume(*tenths as f32 / 10.);
+                    target.adjust(slider(x));
+                    preview.set_volume(target.audition());
                     if msg == WM_LBUTTONUP {
                         if let Page::Level { drag, .. } = &mut self.page {
                             *drag = false;
@@ -726,6 +927,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             Some((window.parent, effect))
         });
         match effect {
+            Some((_, Effect::Help(message))) => {
+                MessageBoxW(
+                    hwnd,
+                    wide(&message).as_ptr(),
+                    wide("キーボード操作と現在の項目").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                0
+            }
             Some((parent, Effect::Finish(result))) => {
                 WINDOW.with_borrow_mut(|w| w.take());
                 RESULT.set(result);
@@ -818,6 +1028,30 @@ fn choose(parent: usize, folder: bool) -> windows::core::Result<DialogResult> {
 mod tests {
     use super::*;
     #[test]
+    fn startup_checkbox_is_editable_only_in_control_mode() {
+        for can_autostart in [false, true] {
+            let mut window = Window {
+                parent: null_mut(),
+                hwnd: null_mut(),
+                focus: 0,
+                pressed: None,
+                balloon: Cell::new(None),
+                page: Page::Close {
+                    autostart: true,
+                    can_autostart,
+                },
+            };
+            assert_eq!(window.hit(30, 95), can_autostart.then_some(3));
+            assert!(matches!(window.activate(3), Effect::None));
+            assert!(matches!(
+                window.activate(0),
+                Effect::Finish(Some(DialogResult::Close { exit: false, autostart }))
+                    if autostart != can_autostart
+            ));
+        }
+    }
+
+    #[test]
     fn slider_bounds_and_steps() {
         assert_eq!(slider(-100), -600);
         assert_eq!(slider(WIDTH / 2), -375);
@@ -827,10 +1061,81 @@ mod tests {
     #[test]
     fn tutorial_hotkeys_and_monitor_bounds() {
         let text = steps("Ctrl+Alt+F10", "Ctrl+Alt+F11");
-        assert!(text[1].contains("または Ctrl+Alt+F10"));
-        assert!(text[2].contains("Ctrl+Alt+F11 なら"));
-        assert!(steps("", "")[1].contains("雑談ホットキーは無効"));
+        assert!(text[2].contains("または Ctrl+Alt+F10"));
+        assert!(text[3].contains("Ctrl+Alt+F11 なら"));
+        let unavailable = steps("", "");
+        assert!(unavailable[2].contains("雑談ホットキーは無効"));
+        assert!(!unavailable[3].contains("ホットキー"));
         assert_eq!(clamp_pos(-2200, -1920, -480), -1920);
+    }
+    #[test]
+    fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
+        let text = steps("", "");
+        assert_eq!(text.len(), 7);
+        assert!(text[0].contains("目標を超える音だけ下げ"));
+        assert!(!text[0].contains("音量アップを許可"));
+        assert!(text[1].contains("「自動調整で音量アップを許可」は初期値OFF"));
+        assert!(text[1].contains("上限は100%"));
+        assert!(text[3].contains("以前より上がることもあります"));
+        assert!(text[3].contains("手動固定は再計測するまで維持"));
+        assert_eq!(
+            (0..GUIDE_STEPS).map(guide_tab).collect::<Vec<_>>(),
+            [Some(0), Some(0), None, Some(0), Some(0), Some(2), None],
+        );
+    }
+
+    #[test]
+    fn close_help_reports_autostart_and_focus() {
+        let mut w = Window {
+            parent: null_mut(),
+            hwnd: null_mut(),
+            focus: 3,
+            pressed: None,
+            balloon: Cell::new(None),
+            page: Page::Close {
+                autostart: false,
+                can_autostart: true,
+            },
+        };
+        assert!(
+            w.help_text()
+                .contains("現在の項目：Windows 起動時に自動起動")
+        );
+        assert!(w.help_text().contains("自動起動：オフ"));
+        assert!(matches!(w.activate(3), Effect::None));
+        w.focus = 1;
+        assert!(w.help_text().contains("現在の項目：アプリを終了"));
+        assert!(w.help_text().contains("自動起動：オン"));
+    }
+
+    #[test]
+    fn guide_can_go_back_without_finishing() {
+        let mut w = Window {
+            parent: null_mut(),
+            hwnd: null_mut(),
+            focus: 0,
+            pressed: None,
+            balloon: Cell::new(None),
+            page: Page::Guide {
+                step: 0,
+                text: steps("", ""),
+            },
+        };
+        assert_eq!(w.buttons().len(), 2);
+        assert!(matches!(w.activate(2), Effect::None));
+        assert!(matches!(w.activate(0), Effect::None));
+        assert_eq!(w.buttons()[2].3, "戻る");
+        w.focus = 2;
+        assert!(matches!(w.activate(2), Effect::None));
+        assert!(matches!(w.page, Page::Guide { step: 0, .. }));
+        assert_eq!(w.focus, 0);
+        if let Page::Guide { step, .. } = &mut w.page {
+            *step = GUIDE_STEPS - 1;
+        }
+        assert_eq!(w.buttons()[0].3, "完了");
+        assert!(w.help_text().contains("現在の項目：完了"));
+        assert!(matches!(w.activate(2), Effect::None));
+        assert!(matches!(w.page, Page::Guide { step, .. } if step == GUIDE_STEPS - 2));
     }
     #[test]
     fn guide_points_toward_target_on_either_side() {
@@ -866,6 +1171,42 @@ mod tests {
         assert_eq!(placement(edge, area, 400, 203, 14), (-400, 12, 386, true));
     }
     #[test]
+    fn audition_ceiling_does_not_change_confirmed_target_without_adjustment() {
+        let mut target = LevelTarget::new(-10.125);
+        assert_eq!(target.audition(), -15.);
+        assert!(target.label().contains("試聴は最大 -15.0"));
+        target.adjust(MAX_TENTHS); // No movement at the right edge.
+        assert_eq!(target.desired, -10.125);
+        let mut w = Window {
+            parent: null_mut(),
+            hwnd: null_mut(),
+            focus: 2,
+            pressed: None,
+            balloon: Cell::new(None),
+            page: Page::Level {
+                target,
+                preview: Preview::new(),
+                status: "",
+                drag: false,
+                awaiting_initial_setup: false,
+            },
+        };
+        assert!(matches!(
+            w.activate(2),
+            Effect::Finish(Some(DialogResult::Level(Some(v)))) if v == -10.125
+        ));
+        if let Page::Level { target, .. } = &mut w.page {
+            target.adjust(-205);
+            assert_eq!(target.audition(), -20.5);
+        }
+        assert!(w.help_text().contains("-20.5 LUFS"));
+        assert!(w.help_text().contains("現在の項目：この値を使う"));
+        assert!(matches!(
+            w.activate(2),
+            Effect::Finish(Some(DialogResult::Level(Some(v)))) if v == -20.5
+        ));
+    }
+    #[test]
     fn level_needs_explicit_confirmation() {
         let mut w = Window {
             parent: null_mut(),
@@ -874,10 +1215,11 @@ mod tests {
             pressed: None,
             balloon: Cell::new(None),
             page: Page::Level {
-                tenths: -345,
+                target: LevelTarget::new(-345. / 10.),
                 preview: Preview::new(),
                 status: "",
                 drag: false,
+                awaiting_initial_setup: true,
             },
         };
         assert_eq!(w.hit(40, 190), Some(0));

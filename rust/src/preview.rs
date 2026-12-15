@@ -5,11 +5,12 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+pub const MAX_AUDITION_LUFS: f32 = -15.;
 
 const RATE: usize = 48_000;
 const FRAMES: usize = RATE * 32 / 5;
@@ -167,7 +168,7 @@ impl Scene {
 
     fn gain(&self, target: f32) -> f64 {
         let target = if target.is_finite() {
-            target.clamp(-60., -15.)
+            target.clamp(-60., MAX_AUDITION_LUFS)
         } else {
             -34.5
         };
@@ -200,7 +201,34 @@ impl Renderer {
 #[derive(Default)]
 struct Control {
     stop: AtomicBool,
+    ready: AtomicBool,
     target: AtomicU32,
+}
+
+// A cancelled device open/reset may still be in progress. Keep one worker
+// across dialog lifetimes so a stalled driver cannot pile up audio threads.
+static PLAYBACK_RESERVED: AtomicBool = AtomicBool::new(false);
+struct PlaybackSlot;
+impl PlaybackSlot {
+    fn reserve() -> Option<Self> {
+        PLAYBACK_RESERVED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for PlaybackSlot {
+    fn drop(&mut self) {
+        PLAYBACK_RESERVED.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Playback {
+    Idle,
+    Starting,
+    Playing,
+    Stopping,
 }
 
 #[derive(Default)]
@@ -218,43 +246,47 @@ impl Preview {
             .target
             .store(volume.to_bits(), Ordering::Relaxed);
     }
-    pub fn is_playing(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    pub fn playback(&self) -> Playback {
+        if self.worker.as_ref().is_none_or(|w| w.is_finished()) {
+            Playback::Idle
+        } else if self.control.stop.load(Ordering::Relaxed) {
+            Playback::Stopping
+        } else if self.control.ready.load(Ordering::Relaxed) {
+            Playback::Playing
+        } else {
+            Playback::Starting
+        }
     }
     pub fn stop(&mut self) {
         self.control.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = &self.worker {
             worker.thread().unpark();
-            let _ = worker.join();
         }
     }
     pub fn play(&mut self, volume: f32) -> Result<(), String> {
-        self.set_volume(volume);
-        if self.is_playing() {
-            return Ok(());
+        if self.playback() != Playback::Idle {
+            return Err("Preview worker is still active".into());
         }
-        self.stop();
-        self.control.stop.store(false, Ordering::Relaxed);
-        let control = self.control.clone();
-        let (ready, rx) = mpsc::channel();
+        let slot = PlaybackSlot::reserve().ok_or("Previous preview is still stopping")?;
+        let control = Arc::new(Control::default());
+        control.target.store(volume.to_bits(), Ordering::Relaxed);
+        self.control = control.clone();
         self.worker = Some(
             thread::Builder::new()
                 .name("gvk-preview".into())
-                .spawn(move || match winmm::Output::open() {
-                    Ok(mut output) => {
-                        if ready.send(Ok(())).is_ok()
-                            && let Err(err) = output.run(&control)
-                        {
-                            eprintln!("{err}");
-                        }
+                .spawn(move || {
+                    let _slot = slot;
+                    if control.stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    Err(err) => {
-                        let _ = ready.send(Err(err));
+                    let result = winmm::Output::open().and_then(|mut output| output.run(&control));
+                    if let Err(err) = result {
+                        eprintln!("{err}");
                     }
                 })
                 .map_err(|err| err.to_string())?,
         );
-        rx.recv().map_err(|err| err.to_string())?
+        Ok(())
     }
 }
 impl Drop for Preview {
@@ -347,6 +379,9 @@ mod winmm {
             })
         }
         pub(super) fn run(&mut self, c: &Control) -> Result<(), String> {
+            if c.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let scene = Scene::reference();
             let mut render = Renderer::default();
             let mut last = Instant::now();
@@ -400,6 +435,7 @@ mod winmm {
                     }
                     *slot = NonNull::new(raw);
                     check("waveOutWrite", waveOutWrite(self.handle, h, SIZE))?;
+                    c.ready.store(true, Ordering::Relaxed);
                 }
                 index = (index + 1) % self.queued.len();
                 last = Instant::now();
@@ -431,6 +467,31 @@ mod winmm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop_does_not_join_a_worker_waiting_on_device_cleanup() {
+        let slot = PlaybackSlot::reserve().expect("free preview slot");
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _slot = slot;
+            let _ = finish_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let mut preview = Preview {
+            control: Arc::new(Control::default()),
+            worker: Some(worker),
+        };
+        assert!(preview.playback() == Playback::Starting);
+        preview.control.ready.store(true, Ordering::Relaxed);
+        assert!(preview.playback() == Playback::Playing);
+        preview.stop();
+        assert!(preview.playback() == Playback::Stopping);
+        assert!(PlaybackSlot::reserve().is_none());
+        let worker = preview.worker.take().unwrap();
+        drop(preview);
+        finish_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(PlaybackSlot::reserve().is_some());
+    }
+
     #[test]
     fn python_scene_reference() {
         let scene = Scene::reference();

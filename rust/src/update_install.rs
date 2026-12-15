@@ -13,14 +13,19 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{self, Child, Command},
-    ptr, thread,
+    ptr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FILETIME, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
@@ -33,7 +38,8 @@ use windows_sys::Win32::{
         Threading::{
             CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess,
             GetProcessTimes, OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+            WaitForSingleObject,
         },
     },
 };
@@ -41,9 +47,53 @@ use windows_sys::Win32::{
 const HELPER: &str = "--gvk-rust-update-helper";
 const PLAN: &str = "GVK_RUST_INSTALL_PLAN";
 const READY: &str = "GVK_RUST_INSTALL_READY";
+const COMMIT: &str = "GVK_RUST_INSTALL_COMMIT";
+pub const PROVISIONAL_ARG: &str = "--provisional-update";
 const CLEAN_ACK: &str = "GVK_RUST_INSTALL_CLEAN_ACK";
 const CLEAN: &str = "GVK_RUST_INSTALL_CLEAN";
+const RECOVERY_NOTICE: &str = "GVK_RUST_INSTALL_RECOVERY";
 const PAUSE: Duration = Duration::from_millis(150);
+static VALIDATED_RESTART: AtomicBool = AtomicBool::new(false);
+static ACTIVATION: Mutex<Option<Activation>> = Mutex::new(None);
+struct Activation {
+    event: OwnedHandle,
+    helper: OwnedHandle,
+    deadline: Instant,
+    outcome: Option<Result<(), String>>,
+}
+
+pub fn is_provisional() -> bool {
+    ACTIVATION.lock().unwrap().is_some()
+}
+
+pub fn activation_status() -> Result<bool, String> {
+    let mut lock = ACTIVATION.lock().unwrap();
+    let Some(gate) = lock.as_mut() else {
+        return Ok(true);
+    };
+    gate.poll()
+}
+
+impl Activation {
+    fn poll(&mut self) -> Result<bool, String> {
+        if let Some(result) = &self.outcome {
+            return result.clone().map(|()| true);
+        }
+        // COMMIT wins if the helper has already exited after signalling it.
+        let handles = [self.event.as_raw_handle(), self.helper.as_raw_handle()];
+        let result = match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0) } {
+            WAIT_OBJECT_0 => Ok(()),
+            x if x == WAIT_OBJECT_0 + 1 => Err("Update helper exited without committing".into()),
+            WAIT_TIMEOUT if Instant::now() < self.deadline => return Ok(false),
+            WAIT_TIMEOUT => Err("Update activation timed out".into()),
+            _ => Err(io::Error::last_os_error().to_string()),
+        };
+        self.outcome = Some(result.clone());
+        result.map(|()| true)
+    }
+}
+
+static PENDING_RECOVERY_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Plan {
@@ -51,6 +101,8 @@ struct Plan {
     created: u64,
     token: String,
     digest: String,
+    quit: String,
+    quit_ack: String,
     armed: bool,
     background: bool,
 }
@@ -162,15 +214,33 @@ impl Paths {
     }
 
     fn replace(&self, from: &Path, expected: &str, incoming: &str) -> io::Result<()> {
-        ensure(
-            (from == self.next || from == self.old) && local_file(&self.target)? == self.target,
-            "Install target changed",
-        )?;
-        verify(&self.target, expected)?;
-        verify(from, incoming)?;
-        // MoveFileExW(REPLACE_EXISTING) in std: no delete/unlink interval.
+        self.replace_with(from, expected, incoming, |source, target| {
+            fs::rename(source, target)
+        })
+    }
+
+    fn replace_with(
+        &self,
+        from: &Path,
+        expected: &str,
+        incoming: &str,
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // The helper holds the same-app reservation across update and rollback.
+        // Revalidate both inputs after a sharing violation; Windows' rename is
+        // not a compare-and-swap against arbitrary external writers.
         for attempt in 0..20 {
-            match fs::rename(from, &self.target) {
+            let inputs = || {
+                ensure(
+                    (from == self.next || from == self.old)
+                        && local_file(&self.target)? == self.target,
+                    "Install target changed",
+                )?;
+                verify(&self.target, expected)?;
+                verify(from, incoming)
+            };
+            inputs().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            match rename(from, &self.target) {
                 Ok(()) => return Ok(()),
                 Err(e) if attempt == 19 || !matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                     return Err(e);
@@ -241,8 +311,61 @@ fn event_name(token: &str) -> io::Result<Vec<u16>> {
         .collect())
 }
 
+// The reservation follows the canonical installed path, not the staged helper
+// name or the per-process acknowledgement nonce.
+fn reservation_name(path: &Path) -> io::Result<Vec<u16>> {
+    let path = local_file(path)?;
+    ensure(rust_name(&path), "Invalid update reservation path")?;
+    let digest = Sha256::digest(path.to_string_lossy().to_uppercase().as_bytes());
+    Ok(
+        format!(r"Local\GameVolumeKeeperRust.update.install.{digest:x}")
+            .encode_utf16()
+            .chain([0])
+            .collect(),
+    )
+}
+
+fn reserve(path: &Path) -> io::Result<OwnedHandle> {
+    create_named_event(&reservation_name(path)?)
+}
+
+fn named_event_exists(name: &[u16]) -> io::Result<bool> {
+    let raw = unsafe { OpenEventW(0x0010_0000, 0, name.as_ptr()) }; // SYNCHRONIZE
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    drop(owned(raw)?);
+    Ok(true)
+}
+
+pub fn is_validated_restart() -> bool {
+    VALIDATED_RESTART.load(Ordering::Relaxed)
+}
+
+pub fn competing_launch() -> io::Result<bool> {
+    if is_validated_restart() {
+        return Ok(false);
+    }
+    let exe = env::current_exe()?;
+    if !rust_name(&exe) {
+        return Ok(false);
+    }
+    // A normal launch outside an eligible install path cannot be updated.
+    let Ok(name) = reservation_name(&exe) else {
+        return Ok(false);
+    };
+    named_event_exists(&name)
+}
+
 fn event(token: &str) -> io::Result<OwnedHandle> {
-    let name = event_name(token)?;
+    create_named_event(&event_name(token)?)
+}
+
+fn create_named_event(name: &[u16]) -> io::Result<OwnedHandle> {
     unsafe {
         let handle = CreateEventW(ptr::null(), 1, 0, name.as_ptr());
         let collision = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -263,23 +386,22 @@ fn signal(token: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn await_ready(child: &mut Child, ev: &OwnedHandle, timeout: Duration) -> io::Result<()> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        ensure(
-            child.try_wait()?.is_none(),
-            "Update process exited before readiness",
-        )?;
-        match unsafe { WaitForSingleObject(ev.as_raw_handle(), 100) } {
-            WAIT_OBJECT_0 => return Ok(()),
-            WAIT_TIMEOUT => continue,
-            _ => return Err(io::Error::last_os_error()),
+fn await_ready(child: &Child, ev: &OwnedHandle, timeout: Duration) -> io::Result<()> {
+    // If both are signalled, the first handle wins. A child that sent its
+    // cleanup ACK and then exited still sent that ACK; startup is checked separately.
+    let handles = [ev.as_raw_handle(), child.as_raw_handle()];
+    let wait_ms = timeout.as_millis().min((u32::MAX - 1).into()) as u32;
+    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) } {
+        WAIT_OBJECT_0 => Ok(()),
+        x if x == WAIT_OBJECT_0 + 1 => {
+            Err(io::Error::other("Process exited before acknowledgement"))
         }
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Acknowledgement timed out",
+        )),
+        _ => Err(io::Error::last_os_error()),
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Update readiness timed out",
-    ))
 }
 
 fn command(path: &Path) -> Command {
@@ -289,8 +411,12 @@ fn command(path: &Path) -> Command {
     cmd.current_dir(path.parent().expect("absolute path"))
         .env_remove(PLAN)
         .env_remove(READY)
+        .env_remove(COMMIT)
         .env_remove(CLEAN)
-        .env_remove(CLEAN_ACK);
+        .env_remove(CLEAN_ACK)
+        .env_remove(RECOVERY_NOTICE);
+    #[cfg(test)]
+    cmd.env_remove("GVK_RUST_TEST_RESTART_ARGS");
     cmd
 }
 
@@ -299,11 +425,40 @@ pub fn install(
     sha256_hex: &str,
     armed: bool,
     background: bool,
-) -> Result<(), String> {
+) -> Result<PendingExit, String> {
     stage(bytes, sha256_hex, armed, background).map_err(|e| e.to_string())
 }
 
-fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::Result<()> {
+pub struct PendingExit {
+    child: Child,
+    quit: String,
+    _request: OwnedHandle,
+    ack: OwnedHandle,
+    helper: PathBuf,
+}
+
+impl PendingExit {
+    pub fn request(mut self) -> io::Result<()> {
+        let result = (|| {
+            ensure(
+                self.child.try_wait()?.is_none(),
+                "Update helper already stopped",
+            )?;
+            signal(&self.quit)?;
+            await_ready(&self.child, &self.ack, Duration::from_secs(1))?;
+            ensure(
+                self.child.try_wait()?.is_none(),
+                "Update helper already stopped",
+            )
+        })();
+        if result.is_err() && self.child.try_wait().ok().flatten().is_some() {
+            let _ = fs::remove_file(&self.helper);
+        }
+        result
+    }
+}
+
+fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::Result<PendingExit> {
     ensure(
         !bytes.is_empty()
             && valid_hex(digest, 64)
@@ -314,31 +469,41 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
         pid: process::id(),
         created: created(unsafe { GetCurrentProcess() })?,
         token: nonce()?,
+        quit: nonce()?,
+        quit_ack: nonce()?,
         digest: digest.to_owned(),
         armed,
         background,
     };
     let paths = Paths::new(local_file(&env::current_exe()?)?, &plan.token)?;
     let ready = event(&plan.token)?;
+    let request = event(&plan.quit)?;
+    let ack = event(&plan.quit_ack)?;
     let mut original = File::open(&paths.target)?;
     write_new(&paths.next, &mut bytes)?;
     if let Err(e) = write_new(&paths.helper, &mut original) {
         let _ = fs::remove_file(&paths.next);
         return Err(e);
     }
-    let launch = || -> io::Result<()> {
+    let launch = || -> io::Result<PendingExit> {
         verify(&paths.helper, &hash_file(&paths.target)?)?;
         let mut cmd = command(&paths.helper);
         #[cfg(not(test))]
         cmd.arg(HELPER);
         let mut child = cmd.env(PLAN, serde_json::to_string(&plan)?).spawn()?;
-        if let Err(e) = await_ready(&mut child, &ready, Duration::from_secs(15)) {
+        if let Err(e) = await_ready(&child, &ready, Duration::from_secs(15)) {
             // The helper has not been allowed to replace us; we are still alive.
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
         }
-        Ok(())
+        Ok(PendingExit {
+            child,
+            quit: plan.quit,
+            _request: request,
+            ack,
+            helper: paths.helper.clone(),
+        })
     };
     let result = launch();
     if result.is_err() {
@@ -348,43 +513,67 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
     result
 }
 
-fn start(paths: &Paths, plan: &Plan, digest: &str, token: Option<&str>) -> io::Result<Child> {
+fn restart_command(
+    paths: &Paths,
+    plan: &Plan,
+    digest: &str,
+    ready: &str,
+    recovery: Option<(&str, &str)>,
+) -> io::Result<Command> {
     verify(&paths.target, digest)?;
     let mut cmd = command(&paths.target);
-    cmd.env(CLEAN, &plan.token);
-    if let Some(token) = token {
-        cmd.env(READY, token);
+    cmd.env(CLEAN, &plan.token).env(READY, ready);
+    if let Some((cleanup_ack, notice)) = recovery {
+        cmd.env(CLEAN_ACK, cleanup_ack).env(RECOVERY_NOTICE, notice);
+    }
+    let mut args = vec![if plan.armed { "--armed" } else { "--preview" }];
+    if plan.background {
+        args.push("--background");
+    }
+    if recovery.is_none() {
+        args.push(PROVISIONAL_ARG);
     }
     #[cfg(not(test))]
-    {
-        if plan.armed {
-            cmd.arg("--armed");
-        }
-        if plan.background {
-            cmd.arg("--background");
-        }
+    cmd.args(args);
+    // libtest owns argv; carry the exact flags through the isolated child instead.
+    #[cfg(test)]
+    cmd.env("GVK_RUST_TEST_RESTART_ARGS", args.join(" "));
+    Ok(cmd)
+}
+
+fn await_startup(child: &Child, ready: &OwnedHandle) -> io::Result<()> {
+    await_ready(child, ready, Duration::from_secs(30))
+        .map_err(|e| io::Error::new(e.kind(), format!("Startup readiness: {e}")))?;
+    match unsafe { WaitForSingleObject(child.as_raw_handle(), 1500) } {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => match wait_for_exit(child.as_raw_handle(), 0)? {
+            0 => Ok(()),
+            code => Err(io::Error::other(format!(
+                "Process exited immediately after startup (exit code: {code})"
+            ))),
+        },
+        _ => Err(io::Error::last_os_error()),
     }
-    if token.is_none() {
-        // A rollback has no startup-ready event. Keep the helper alive until
-        // its restored child has opened the exact process handle for cleanup.
-        let ack = nonce()?;
-        let ev = event(&ack)?;
-        let mut child = cmd.env(CLEAN_ACK, ack).spawn()?;
-        await_ready(&mut child, &ev, Duration::from_secs(10))?;
-        return Ok(child);
-    }
-    cmd.spawn()
 }
 
 fn confirm(paths: &Paths, plan: &Plan) -> io::Result<()> {
     let token = nonce()?;
     let ev = event(&token)?;
-    let mut child = start(paths, plan, &plan.digest, Some(&token))?;
-    let result = await_ready(&mut child, &ev, Duration::from_secs(30)).and_then(|_| {
+    let commit_token = nonce()?;
+    let commit = event(&commit_token)?;
+    let mut cmd = restart_command(paths, plan, &plan.digest, &token, None)?;
+    cmd.env(COMMIT, &commit_token);
+    let mut child = cmd.spawn()?;
+    let result = await_startup(&child, &ev).and_then(|()| {
         ensure(
-            unsafe { WaitForSingleObject(child.as_raw_handle(), 1500) } == WAIT_TIMEOUT,
-            "Updated executable exited immediately after startup",
-        )
+            child.try_wait()?.is_none(),
+            "Candidate stopped before commit",
+        )?;
+        if unsafe { SetEvent(commit.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // No check capable of triggering rollback may follow successful COMMIT.
+        Ok(())
     });
     if result.is_err() && child.try_wait()?.is_none() {
         // Child owns a process HANDLE, not a recycled PID.
@@ -394,7 +583,70 @@ fn confirm(paths: &Paths, plan: &Plan) -> io::Result<()> {
     result
 }
 
-fn helper() -> io::Result<()> {
+fn wait_for_exit(handle: HANDLE, timeout_ms: u32) -> io::Result<u32> {
+    match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Original process is still running",
+            ));
+        }
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(code)
+}
+
+fn resume_old(
+    paths: &Paths,
+    plan: &Plan,
+    old_digest: &str,
+    notice: &str,
+    relayed: &mut bool,
+) -> io::Result<()> {
+    let restart = || -> io::Result<()> {
+        let cleanup_token = nonce()?;
+        let cleanup_ack = event(&cleanup_token)?;
+        let startup_token = nonce()?;
+        let startup_ack = event(&startup_token)?;
+        let child = restart_command(
+            paths,
+            plan,
+            old_digest,
+            &startup_token,
+            Some((&cleanup_token, notice)),
+        )?
+        .spawn()?;
+        await_ready(&child, &cleanup_ack, Duration::from_secs(10)).map_err(|e| {
+            io::Error::new(e.kind(), format!("Updater cleanup acknowledgement: {e}"))
+        })?;
+        // The recovered child is the only copy of the old app. Do not kill it
+        // if slow; leave the restored executable on disk and report uncertainty.
+        await_startup(&child, &startup_ack)
+    };
+    restart().map_err(|e| {
+        io::Error::other(format!(
+            "{notice}
+旧版の起動を確認できませんでした: {e}"
+        ))
+    })?;
+    *relayed = true;
+    Ok(())
+}
+
+fn approval_timeout() -> u32 {
+    #[cfg(test)]
+    if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_some() {
+        return 100;
+    }
+    45000
+}
+
+fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
     let plan: Plan = serde_json::from_str(&env::var(PLAN).map_err(io::Error::other)?)?;
     ensure(
         actual_parent()? == plan.pid && valid_hex(&plan.digest, 64),
@@ -409,43 +661,81 @@ fn helper() -> io::Result<()> {
             && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT,
         "Updater does not match original process",
     )?;
+    let _reservation = reserve(&paths.target)?;
     let old_digest = hash_file(&paths.target)?;
     verify(&paths.helper, &old_digest)?;
     verify(&paths.next, &plan.digest)?;
     let mut source = File::open(&paths.target)?;
     write_new(&paths.old, &mut source)?;
     drop(source);
-    let prepare = || -> io::Result<()> {
-        verify(&paths.old, &old_digest)?;
-        signal(&plan.token)?;
-        let mut code = 1;
-        ensure(
-            unsafe { WaitForSingleObject(handle, 45000) } == WAIT_OBJECT_0
-                && unsafe { GetExitCodeProcess(handle, &mut code) } != 0
-                && code == 0,
-            "Original process did not exit cleanly",
-        )
-    };
-    if let Err(e) = prepare() {
+    if let Err(e) = verify(&paths.old, &old_digest).and_then(|()| signal(&plan.token)) {
         let _ = fs::remove_file(&paths.old);
         let _ = fs::remove_file(&paths.next);
         return Err(e);
     }
+    // Once the UI returns from a modal it must obtain a fresh acknowledgement,
+    // rather than shutting down on a stale request.
+    let approval = (|| {
+        let request =
+            owned(unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, event_name(&plan.quit)?.as_ptr()) })?;
+        let handles = [handle, request.as_raw_handle()];
+        ensure(
+            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, approval_timeout()) }
+                == WAIT_OBJECT_0 + 1,
+            "Original app did not request update shutdown in time",
+        )?;
+        signal(&plan.quit_ack)
+    })();
+    if let Err(e) = approval {
+        let _ = fs::remove_file(&paths.old);
+        let _ = fs::remove_file(&paths.next);
+        return Err(e);
+    }
+    *handoff = true;
+    let exit = wait_for_exit(handle, 45000);
     drop(parent);
+    match exit {
+        Ok(0) => {}
+        Ok(code) => {
+            // The exact original process has exited. Its EXE was never replaced.
+            let notice = format!(
+                "更新を中止しました。旧版の終了処理が正常に完了しませんでした（終了コード: {code}）。EXE は変更していません。"
+            );
+            let _ = fs::remove_file(&paths.next);
+            resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
+            let _ = fs::remove_file(&paths.old);
+            return Err(io::Error::other(notice));
+        }
+        Err(e) => {
+            // On timeout or a failed wait, never start a competing instance.
+            let _ = fs::remove_file(&paths.old);
+            let _ = fs::remove_file(&paths.next);
+            return Err(e);
+        }
+    }
     if let Err(e) = paths.replace(&paths.next, &old_digest, &plan.digest) {
         // Relaunch only if the original, unmodified executable is still there.
-        start(&paths, &plan, &old_digest, None)?;
-        let _ = fs::remove_file(&paths.next);
-        let _ = fs::remove_file(&paths.old);
+        let notice = format!(
+            "更新できませんでした。置換候補とバックアップを残しました: {e}\nバックアップ: {}",
+            paths.old.display()
+        );
+        // Changed or unverifiable inputs are not a safe basis for relaunch.
+        if e.kind() != io::ErrorKind::InvalidData {
+            resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
+        }
         return Err(e);
     }
     match confirm(&paths, &plan) {
-        Ok(()) => fs::remove_file(&paths.old).map_err(|e| {
-            io::Error::other(format!(
-                "Updated; retained backup {}: {e}",
-                paths.old.display()
-            ))
-        }),
+        Ok(()) => {
+            // The update succeeded even if Windows temporarily locks the backup.
+            *relayed = true;
+            fs::remove_file(&paths.old).map_err(|e| {
+                io::Error::other(format!(
+                    "Updated; retained backup {}: {e}",
+                    paths.old.display()
+                ))
+            })
+        }
         Err(failure) => {
             paths
                 .replace(&paths.old, &plan.digest, &old_digest)
@@ -455,7 +745,8 @@ fn helper() -> io::Result<()> {
                         paths.old.display()
                     ))
                 })?;
-            start(&paths, &plan, &old_digest, None)?;
+            let notice = format!("新版を起動できなかったため、旧版に戻しました: {failure}");
+            resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
             Err(io::Error::other(format!(
                 "Restored previous Rust executable: {failure}"
             )))
@@ -486,22 +777,138 @@ fn cleanup_after_restart(token: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StartContext {
+    Normal,
+    Helper,
+    Candidate,
+    Recovery,
+}
+
+const CONTEXT_VARS: [&str; 6] = [PLAN, CLEAN, READY, COMMIT, CLEAN_ACK, RECOVERY_NOTICE];
+
+fn start_context(args: &[OsString], vars: u8) -> Result<StartContext, String> {
+    let helper = args.iter().any(|a| a == HELPER);
+    let provisional = args.iter().any(|a| a == PROVISIONAL_ARG);
+    if vars == 0 && !helper && !provisional {
+        return Ok(StartContext::Normal);
+    }
+    if vars == 1 && args.len() == 1 && helper {
+        return Ok(StartContext::Helper);
+    }
+    if vars == 0b000110 && !helper && !provisional {
+        return Err("Updater does not support provisional activation; install manually".into());
+    }
+    let count = |flag: &str| {
+        args.iter()
+            .filter(|arg| arg.as_os_str() == OsStr::new(flag))
+            .count()
+    };
+    let mode = count("--armed") + count("--preview");
+    let background = count("--background");
+    let candidate_arg = count(PROVISIONAL_ARG);
+    if mode == 1 && background <= 1 && args.len() == mode + background + candidate_arg {
+        match (vars, candidate_arg) {
+            (0b001110, 1) => return Ok(StartContext::Candidate),
+            (0b110110, 0) => return Ok(StartContext::Recovery),
+            _ => {}
+        }
+    }
+    Err("Invalid updater startup context".into())
+}
+
+static VALIDATED_READY: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+
+fn prepare_restart(context: StartContext) -> io::Result<()> {
+    let token = env::var(CLEAN).map_err(io::Error::other)?;
+    let ready = event_name(&env::var(READY).map_err(io::Error::other)?)?;
+    let ready = unsafe { owned(OpenEventW(EVENT_MODIFY_STATE, 0, ready.as_ptr()))? };
+    let (helper, image) = parent()?;
+    let paths = Paths::new(local_file(&env::current_exe()?)?, &token)?;
+    ensure(image == paths.helper, "Unrelated updater process")?;
+    ensure(
+        unsafe { WaitForSingleObject(helper.as_raw_handle(), 0) } == WAIT_TIMEOUT,
+        "Updater parent is not running",
+    )?;
+
+    match context {
+        StartContext::Candidate => {
+            let name = event_name(&env::var(COMMIT).map_err(io::Error::other)?)?;
+            let event = unsafe { owned(OpenEventW(PROCESS_SYNCHRONIZE, 0, name.as_ptr()))? };
+            cleanup_after_restart(&token)?;
+            *ACTIVATION.lock().unwrap() = Some(Activation {
+                event,
+                helper,
+                deadline: Instant::now() + Duration::from_secs(40),
+                outcome: None,
+            });
+        }
+        StartContext::Recovery => {
+            let ack = env::var(CLEAN_ACK).map_err(io::Error::other)?;
+            let notice = env::var(RECOVERY_NOTICE).map_err(io::Error::other)?;
+            ensure(!notice.is_empty(), "Missing updater recovery notice")?;
+            // Open before scheduling cleanup, then signal only once preparation succeeded.
+            let name = event_name(&ack)?;
+            let ack = unsafe { owned(OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()))? };
+            cleanup_after_restart(&token)?;
+            if unsafe { SetEvent(ack.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            *PENDING_RECOVERY_NOTICE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(notice);
+        }
+        _ => unreachable!("not an update restart"),
+    }
+    *VALIDATED_READY.lock().unwrap() = Some(ready);
+    VALIDATED_RESTART.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn dispatch(args: &[OsString]) -> Option<Result<(), String>> {
-    if args.len() == 1 && args[0] == HELPER {
-        return Some(helper().map_err(|e| e.to_string()));
+    let vars = CONTEXT_VARS
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, name)| {
+            mask | (u8::from(env::var_os(name).is_some()) << index)
+        });
+    let context = match start_context(args, vars) {
+        Ok(StartContext::Normal) => return None,
+        Ok(context) => context,
+        Err(e) => return Some(Err(e)),
+    };
+    if context == StartContext::Helper {
+        let mut handoff = false;
+        let mut relayed = false;
+        let result = helper(&mut handoff, &mut relayed);
+        #[cfg(not(test))]
+        if let Err(e) = &result
+            && handoff
+            && !relayed
+        {
+            crate::app::warning(&format!(
+                "GameVolumeKeeper の更新を完了できませんでした。
+{e}"
+            ));
+        }
+        return Some(result.map_err(|e| e.to_string()));
     }
-    if let Ok(token) = env::var(CLEAN)
-        && cleanup_after_restart(&token).is_ok()
-        && let Ok(ack) = env::var(CLEAN_ACK)
-    {
-        let _ = signal(&ack);
+    match prepare_restart(context) {
+        Ok(()) => None,
+        Err(e) => Some(Err(e.to_string())),
     }
-    None
 }
 
 pub fn mark_ready() {
-    if let Ok(token) = env::var(READY) {
-        let _ = signal(&token);
+    let ready = VALIDATED_READY.lock().unwrap().take();
+    if let Some(ready) = ready
+        && unsafe { SetEvent(ready.as_raw_handle()) } != 0
+        && let Some(notice) = PENDING_RECOVERY_NOTICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    {
+        crate::update::record_recovery_notice(notice);
     }
 }
 
@@ -520,6 +927,41 @@ fn fixture_test_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn restart_context_accepts_only_exact_environment_and_argv() {
+        use StartContext::*;
+        type ExpectedCases = &'static [(&'static [&'static str], &'static [(u8, StartContext)])];
+        let modes: ExpectedCases = &[
+            (&[], &[(0, Normal)]),
+            (&["--version"], &[(0, Normal)]),
+            (&[HELPER], &[(1, Helper)]),
+            (&["--armed"], &[(0, Normal), (0b110110, Recovery)]),
+            (
+                &["--preview", "--background"],
+                &[(0, Normal), (0b110110, Recovery)],
+            ),
+            (
+                &["--armed", "--background", PROVISIONAL_ARG],
+                &[(0b001110, Candidate)],
+            ),
+            (&["--armed", "--preview", PROVISIONAL_ARG], &[]),
+            (&[PROVISIONAL_ARG], &[]),
+        ];
+        for (args, accepted) in modes {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            for vars in 0..64 {
+                let expected = accepted.iter().find(|(mask, _)| *mask == vars);
+                let actual = start_context(&args, vars);
+                assert_eq!(
+                    actual.ok().as_ref(),
+                    expected.map(|(_, value)| value),
+                    "{args:?} vars={vars:06b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn reject_unrelated_images_and_untrusted_inputs() {
@@ -555,15 +997,111 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn blocked_replacement_rechecks_target_and_source() {
+        for (rollback, change_source) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let dir = temp();
+            let target = dir.join("GameVolumeKeeper-Rust.exe");
+            fs::write(&target, b"current").unwrap();
+            let paths = Paths::new(local_file(&target).unwrap(), &nonce().unwrap()).unwrap();
+            let from = if rollback { &paths.old } else { &paths.next };
+            fs::write(from, b"incoming").unwrap();
+            let current = hash_file(&target).unwrap();
+            let incoming = hash_file(from).unwrap();
+            let mut attempts = 0;
+            let result = paths.replace_with(from, &current, &incoming, |source, target| {
+                attempts += 1;
+                if attempts == 1 {
+                    fs::write(if change_source { source } else { target }, b"third party")?;
+                    return Err(io::Error::from_raw_os_error(32));
+                }
+                fs::rename(source, target)
+            });
+            let actual = (
+                result.is_err(),
+                attempts,
+                fs::read(&target).unwrap(),
+                fs::read(from).ok(),
+            );
+            fs::remove_file(&target).unwrap();
+            if from.exists() {
+                fs::remove_file(from).unwrap();
+            }
+            fs::remove_dir(dir).unwrap();
+            assert_eq!(
+                actual,
+                (
+                    true,
+                    1,
+                    if change_source {
+                        b"current".to_vec()
+                    } else {
+                        b"third party".to_vec()
+                    },
+                    Some(if change_source {
+                        b"third party".to_vec()
+                    } else {
+                        b"incoming".to_vec()
+                    })
+                )
+            );
+        }
+    }
+
     fn temp() -> PathBuf {
         let dir = env::temp_dir().join(format!("gvk-update-test-{}", nonce().unwrap()));
         fs::create_dir(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
 
-    // This test alone is invoked by a temporary copy of the test executable.
     #[test]
-    #[ignore = "child entry point for isolated_update_and_rollback"]
+    fn rejects_restart_from_legacy_helper_before_ready() {
+        let dir = temp();
+        let target = dir.join("GameVolumeKeeper-Rust.exe");
+        let token = nonce().unwrap();
+        let paths = Paths::new(target.clone(), &token).unwrap();
+        let source = env::current_exe().unwrap();
+        fs::copy(&source, &target).unwrap();
+        fs::copy(&source, &paths.helper).unwrap();
+        let mut helper = command(&paths.helper);
+        helper
+            .env("GVK_RUST_TEST_ROOT", &dir)
+            .env("GVK_RUST_TEST_LEGACY_HELPER", &token);
+        assert!(helper.status().unwrap().success());
+
+        // The actual test parent is not the nonce-bound helper image.
+        // A real READY event alone must not allow a failed legacy handoff
+        // to continue as a normal armed launch.
+        let ready = nonce().unwrap();
+        let ready_event = event(&ready).unwrap();
+        assert!(
+            command(&target)
+                .env("GVK_RUST_TEST_ROOT", &dir)
+                .env("GVK_RUST_TEST_LEGACY_RESTART", "1")
+                .env(CLEAN, &token)
+                .env(READY, &ready)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(ready_event.as_raw_handle(), 0) },
+            WAIT_TIMEOUT
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Fixture entry point; this is invoked only from the temporary test copy.
+    fn publish_fixture_done(dir: &Path, result: &str) {
+        let staged = dir.join("done.pending");
+        write_new(&staged, &mut result.as_bytes()).unwrap();
+        fs::rename(staged, dir.join("done")).unwrap();
+    }
+
+    #[test]
+    #[ignore = "child entry point for isolated updater tests"]
     fn fixture_process() {
         let Ok(root) = env::var("GVK_RUST_TEST_ROOT") else {
             return;
@@ -581,9 +1119,59 @@ mod tests {
         );
         let exe = local_file(&env::current_exe().unwrap()).unwrap();
         assert_eq!(exe.parent().unwrap(), dir);
+        if let Ok(token) = env::var("GVK_RUST_TEST_LEGACY_HELPER") {
+            let ready = nonce().unwrap();
+            let event = event(&ready).unwrap();
+            let mut cmd = command(&dir.join("GameVolumeKeeper-Rust.exe"));
+            cmd.env_remove("GVK_RUST_TEST_LEGACY_HELPER")
+                .env("GVK_RUST_TEST_LEGACY_RESTART", "1")
+                .env(CLEAN, token)
+                .env(READY, ready);
+            assert!(cmd.status().unwrap().success());
+            assert_eq!(
+                unsafe { WaitForSingleObject(event.as_raw_handle(), 0) },
+                WAIT_TIMEOUT
+            );
+            return;
+        }
+        if env::var_os("GVK_RUST_TEST_LEGACY_RESTART").is_some() {
+            assert!(
+                dispatch(&["--armed".into()])
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("Updater does not support provisional activation")
+            );
+            assert!(!is_validated_restart());
+            assert!(!is_provisional());
+            mark_ready(); // Even an accidental call cannot acknowledge a rejected launch.
+            return;
+        }
+        if let Ok(code) = env::var("GVK_RUST_TEST_STARTUP_EXIT") {
+            if env::var_os("GVK_RUST_TEST_STARTUP_SIGNALS").is_some() {
+                signal(&env::var(READY).unwrap()).unwrap();
+            }
+            process::exit(code.parse().unwrap());
+        }
         if env::var_os(PLAN).is_some() {
+            if env::var_os("GVK_RUST_TEST_RECOVERY_EXIT").is_some() {
+                // Invoke helper directly so we can verify the production
+                // fallback warning remains enabled after the recovery dies.
+                let mut handoff = false;
+                let mut relayed = false;
+                let err = helper(&mut handoff, &mut relayed).unwrap_err().to_string();
+                assert!(handoff && !relayed, "{err}");
+                assert!(
+                    err.contains("Startup readiness: Process exited before acknowledgement"),
+                    "{err}"
+                );
+                fs::write(dir.join("helper-verified"), []).unwrap();
+                publish_fixture_done(&dir, "recovery exited before ready");
+                return;
+            }
             let result = dispatch(&[HELPER.into()]).unwrap();
-            if env::var_os("GVK_RUST_TEST_FAIL").is_some() {
+            if env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some() {
+                assert!(result.unwrap_err().contains("終了コード: 17"));
+            } else if env::var_os("GVK_RUST_TEST_FAIL").is_some() {
                 assert!(
                     result
                         .unwrap_err()
@@ -592,48 +1180,217 @@ mod tests {
             } else {
                 result.unwrap();
             }
-        } else if env::var_os(CLEAN).is_some() {
+            if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_none() {
+                fs::write(dir.join("helper-verified"), []).unwrap();
+            }
+        } else if env::var_os("GVK_RUST_TEST_COMPETITOR").is_some() {
+            // Even a nonce matching the active reservation's parent does not
+            // authenticate a restart from the wrong parent process.
             assert!(dispatch(&[]).is_none());
-            let updated = env::var_os(READY).is_some();
+            assert!(competing_launch().unwrap());
+        } else if env::var_os(CLEAN).is_some() {
+            let restart_args: Vec<OsString> = env::var("GVK_RUST_TEST_RESTART_ARGS")
+                .unwrap()
+                .split_ascii_whitespace()
+                .map(OsString::from)
+                .collect();
+            let candidate = env::var_os(CLEAN_ACK).is_none();
+            let armed_background = env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some();
+            crate::app::assert_restart_flags(
+                &restart_args,
+                armed_background,
+                armed_background,
+                candidate,
+            );
+            assert!(dispatch(&restart_args).is_none());
+            assert!(!competing_launch().unwrap());
+            assert!(env::var_os(READY).is_some());
+            let updated = env::var_os(CLEAN_ACK).is_none();
+            assert!(crate::update::take_recovery_notice().is_none());
             if updated && env::var_os("GVK_RUST_TEST_FAIL").is_some() {
                 return;
             }
+            if !updated && env::var_os("GVK_RUST_TEST_RECOVERY_EXIT").is_some() {
+                // Dispatch already sent CLEAN_ACK, but the UI has not signalled READY.
+                assert!(PENDING_RECOVERY_NOTICE.lock().unwrap().is_some());
+                process::exit(23);
+            }
             mark_ready();
+            if updated {
+                assert!(is_provisional());
+                let started = Instant::now();
+                while !activation_status().unwrap() {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    thread::sleep(PAUSE);
+                }
+            }
+            let notice = crate::update::take_recovery_notice();
+            if updated {
+                assert!(notice.is_none());
+            } else if env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some() {
+                assert!(notice.unwrap().contains("終了コード: 17"));
+            } else {
+                assert!(notice.unwrap().contains("旧版に戻しました"));
+            }
             let paths = Paths::new(exe, &env::var(CLEAN).unwrap()).unwrap();
             let started = Instant::now();
             while paths.helper.exists() && started.elapsed() < Duration::from_secs(15) {
                 thread::sleep(PAUSE);
             }
             assert!(!paths.helper.exists() && !paths.old.exists() && !paths.next.exists());
-            fs::write(dir.join("done"), if updated { "new" } else { "old" }).unwrap();
+            publish_fixture_done(&dir, if updated { "new" } else { "old" });
         } else {
-            let mut bytes = fs::read(exe).unwrap();
+            let mut bytes = fs::read(&exe).unwrap();
             bytes.extend_from_slice(b"fixture-payload");
-            install(
+            let mut pending = install(
                 &bytes,
                 &format!("{:x}", Sha256::digest(&bytes)),
-                false,
-                false,
+                env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some(),
+                env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some(),
             )
             .unwrap();
+            if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_some() {
+                assert!(!pending.child.wait().unwrap().success());
+                assert!(pending.request().is_err());
+                assert!(!competing_launch().unwrap());
+                publish_fixture_done(&dir, "remained running");
+                return;
+            }
+            assert!(competing_launch().unwrap());
+            let mut competing = command(&exe);
+            competing.env("GVK_RUST_TEST_COMPETITOR", "1");
+            assert!(competing.status().unwrap().success());
+            pending.request().unwrap();
+            if env::var_os("GVK_RUST_TEST_DIRTY_EXIT").is_some() {
+                process::exit(17);
+            }
         }
     }
 
     #[test]
     #[ignore = "spawns isolated test executables in fresh temporary directories"]
+    fn expired_ui_update_does_not_quit_or_replace_executable() {
+        let dir = temp();
+        let target = dir.join("game-volume-keeper-rust.exe");
+        fs::copy(env::current_exe().unwrap(), &target).unwrap();
+        let old = hash_file(&target).unwrap();
+        let mut cmd = command(&target);
+        assert!(
+            cmd.env("GVK_RUST_TEST_ROOT", &dir)
+                .env("GVK_RUST_TEST_DELAY_EXIT", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("done")).unwrap(),
+            "remained running"
+        );
+        assert_eq!(hash_file(&target).unwrap(), old);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provisional_activation_is_terminal_and_commit_wins_helper_exit() {
+        for (timed_out, commit_first) in [(true, false), (false, false), (false, true)] {
+            let token = nonce().unwrap();
+            let helper_token = nonce().unwrap();
+            let mut gate = Activation {
+                event: event(&token).unwrap(),
+                helper: event(&helper_token).unwrap(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                outcome: None,
+            };
+            assert!(!gate.poll().unwrap()); // READY alone never grants control.
+            if timed_out {
+                gate.deadline = Instant::now();
+            } else {
+                if commit_first {
+                    signal(&token).unwrap();
+                }
+                signal(&helper_token).unwrap();
+            }
+            assert_eq!(gate.poll().ok(), commit_first.then_some(true));
+            signal(&token).unwrap(); // A late COMMIT cannot reverse an observed failure.
+            assert_eq!(gate.poll().ok(), commit_first.then_some(true));
+        }
+    }
+
+    #[test]
+    fn startup_accepts_only_clean_exit_after_ready() {
+        let dir = temp();
+        let target = dir.join("game-volume-keeper-rust.exe");
+        fs::copy(env::current_exe().unwrap(), &target).unwrap();
+        for (signals, code, expected_error) in [
+            (true, 0, None),
+            (true, 23, Some("exit code: 23")),
+            (false, 0, Some("before acknowledgement")),
+        ] {
+            let token = nonce().unwrap();
+            let ready = event(&token).unwrap();
+            let mut cmd = command(&target);
+            cmd.env("GVK_RUST_TEST_ROOT", &dir)
+                .env("GVK_RUST_TEST_STARTUP_EXIT", code.to_string())
+                .env(READY, token);
+            if signals {
+                cmd.env("GVK_RUST_TEST_STARTUP_SIGNALS", "1");
+            } else {
+                cmd.env_remove("GVK_RUST_TEST_STARTUP_SIGNALS");
+            }
+            let mut child = cmd.spawn().unwrap();
+            let result = await_startup(&child, &ready);
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+            if let Some(message) = expected_error {
+                assert!(result.unwrap_err().to_string().contains(message));
+            } else {
+                result.unwrap();
+            }
+        }
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_on_live_original_does_not_report_an_exit_code() {
+        let live = unsafe { GetCurrentProcess() };
+        assert_eq!(
+            wait_for_exit(live, 0).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    #[ignore = "spawns isolated test executables in fresh temporary directories"]
     fn isolated_update_and_rollback() {
-        for failure in [false, true] {
+        for (failure, dirty_exit, recovery_exit) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
             let dir = temp();
             let target = dir.join("game-volume-keeper-rust.exe");
             fs::copy(env::current_exe().unwrap(), &target).unwrap();
             let old = hash_file(&target).unwrap();
             let mut cmd = command(&target);
             cmd.env("GVK_RUST_TEST_ROOT", &dir)
-                .env_remove("GVK_RUST_TEST_FAIL");
+                .env_remove("GVK_RUST_TEST_FAIL")
+                .env_remove("GVK_RUST_TEST_DIRTY_EXIT")
+                .env_remove("GVK_RUST_TEST_RECOVERY_EXIT");
             if failure {
                 cmd.env("GVK_RUST_TEST_FAIL", "1");
             }
-            assert!(cmd.status().unwrap().success());
+            if dirty_exit {
+                cmd.env("GVK_RUST_TEST_DIRTY_EXIT", "1");
+            }
+            if recovery_exit {
+                cmd.env("GVK_RUST_TEST_RECOVERY_EXIT", "1");
+            }
+            assert_eq!(
+                cmd.status().unwrap().code(),
+                Some(if dirty_exit { 17 } else { 0 })
+            );
             let done = dir.join("done");
             let started = Instant::now();
             while !done.exists() && started.elapsed() < Duration::from_secs(25) {
@@ -641,10 +1398,37 @@ mod tests {
             }
             assert_eq!(
                 fs::read_to_string(&done).unwrap(),
-                if failure { "old" } else { "new" }
+                if recovery_exit {
+                    "recovery exited before ready"
+                } else if failure || dirty_exit {
+                    "old"
+                } else {
+                    "new"
+                }
             );
-            assert_eq!(hash_file(&target).unwrap() == old, failure);
+            assert_eq!(hash_file(&target).unwrap() == old, failure || dirty_exit);
+            fs::remove_file(dir.join("helper-verified"))
+                .expect("updater helper must complete its fixture assertions");
             fs::remove_file(done).unwrap();
+            if recovery_exit {
+                // The child deliberately died before it could remove the exact
+                // helper file. The fixture may remove it once the helper exits.
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .ends_with(".helper.exe")
+                    {
+                        for _ in 0..20 {
+                            if fs::remove_file(&p).is_ok() {
+                                break;
+                            }
+                            thread::sleep(PAUSE);
+                        }
+                    }
+                }
+            }
             for _ in 0..20 {
                 if fs::remove_file(&target).is_ok() {
                     break;
