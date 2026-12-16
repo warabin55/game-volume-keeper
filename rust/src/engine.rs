@@ -51,6 +51,7 @@ pub struct SessionView {
     pub device: String,
     pub volume: f32,
     pub muted: bool,
+    pub auto_muted: bool,
     pub active: bool,
     pub enabled: bool,
     pub mute_when_inactive: bool,
@@ -92,6 +93,7 @@ pub enum Command {
     RemeasureSession(String),
     UndoSession(String),
     SetSessionVolume(String, f32),
+    SetSessionMute(String, bool),
     TargetFromSession(String),
     RemeasureAll,
     Shutdown,
@@ -230,6 +232,11 @@ struct Mutes {
     owners: HashMap<Stable, HashSet<String>>,
 }
 impl Mutes {
+    fn owns(&self, s: &AudioSession) -> bool {
+        stable(s)
+            .and_then(|id| self.owners.get(&id))
+            .is_some_and(|instances| instances.contains(&s.instance_id))
+    }
     fn reconcile(&mut self, sessions: &[AudioSession], complete: &HashSet<String>) {
         let mut seen: HashMap<Stable, Vec<&AudioSession>> = HashMap::new();
         for s in sessions {
@@ -1085,6 +1092,63 @@ impl Controller {
         self.pending_volume_feedback.remove(&s.key);
         self.pending_undo.insert(s.key.clone(), path.into());
         true
+    }
+
+    // One explicit mixer operation, never an auto-mute lease or a game preference.
+    fn manual_session_mute(
+        &mut self,
+        mixer: &impl Mixer,
+        ss: &mut [AudioSession],
+        fg: &Foreground,
+        key: &str,
+        target: bool,
+    ) {
+        if !self.armed || self.cfg.bypass || !self.cfg.level_setup_completed {
+            self.status = "現在はミュートを変更できません".into();
+            return;
+        }
+        let mut rows = ss.iter_mut().filter(|s| s.key == key);
+        let Some(s) = rows
+            .next()
+            .filter(|s| controllable(s) && rows.next().is_none())
+        else {
+            self.status = "再生セッションを確認できません。選び直してください".into();
+            return;
+        };
+        let path = normalize_path(&s.exe_path);
+        if self.mutes.owns(s)
+            || (!target
+                && !excluded(&self.cfg, &path)
+                && self
+                    .cfg
+                    .games
+                    .get(&path)
+                    .is_some_and(|g| g.enabled && g.mute_when_inactive)
+                && (fg.0 == 0 || !foreground(s, fg)))
+        {
+            self.status = "先に非アクティブ消音をオフにしてください".into();
+            return;
+        }
+        // The UI requested the opposite of its snapshot. GetMute inside mute()
+        // checks again at write time; a no-op must never turn into a toggle.
+        if s.muted == target {
+            self.status = "ミュート状態が変わったため操作しませんでした".into();
+            return;
+        }
+        self.status = match mixer.mute(key, target) {
+            Ok(changed) => {
+                s.muted = target;
+                if !changed {
+                    "ミュート状態が変わったため操作しませんでした"
+                } else if target {
+                    "ミュートしました"
+                } else {
+                    "ミュートを解除しました"
+                }
+                .into()
+            }
+            Err(_) => "ミュートを変更できませんでした".into(),
+        };
     }
 
     fn change(&mut self, c: Command, ss: &[AudioSession]) {
@@ -2387,6 +2451,7 @@ impl Controller {
                 device: s.device_name.clone(),
                 volume: s.volume,
                 muted: s.muted,
+                auto_muted: self.mutes.owns(s),
                 active: s.active,
                 enabled,
                 mute_when_inactive: g.is_some_and(|g| g.mute_when_inactive),
@@ -2872,6 +2937,16 @@ pub fn run(
             }
             changed = true;
             match c {
+                Command::SetSessionMute(key, target) => {
+                    state.manual_session_mute(
+                        &audio,
+                        if healthy { &mut sessions } else { &mut [] },
+                        &fg,
+                        &key,
+                        target,
+                    );
+                    scan_at = Instant::now();
+                }
                 Command::ToggleAutoDetect if !state.cfg.auto_detect_dirs => {
                     epic.request();
                     state.change(c, if healthy { &sessions } else { &[] });
@@ -3036,6 +3111,7 @@ mod tests {
         external_volume_once: Cell<bool>,
         volumes: RefCell<Vec<f32>>,
         mutes: RefCell<Vec<bool>>,
+        mute_result: Cell<Option<Result<bool, String>>>,
     }
     impl Mixer for Mock {
         fn volume(&self, _: &str, _: f32, v: f32) -> Result<(), VolumeWriteError> {
@@ -3049,6 +3125,9 @@ mod tests {
             Ok(())
         }
         fn mute(&self, _: &str, v: bool) -> Result<bool, String> {
+            if let Some(result) = self.mute_result.take() {
+                return result;
+            }
             self.mutes.borrow_mut().push(v);
             Ok(true)
         }
@@ -3084,6 +3163,67 @@ mod tests {
             },
         );
         c
+    }
+    #[test]
+    fn manual_session_mute_unregistered_single_row_no_lease_or_volume_change() {
+        let mut c = state();
+        c.cfg.games.clear();
+        let m = Mock::default();
+        let fg = (1, String::new(), false);
+        let mut rows = [session("a", false), session("b", false)];
+        c.manual_session_mute(&m, &mut rows, &fg, "b", true);
+        assert!(!rows[0].muted && rows[1].muted);
+        c.apply(&m, &mut rows, &fg, true);
+        assert!(rows[1].muted && c.mutes.owners.is_empty());
+        c.manual_session_mute(&m, &mut rows, &fg, "b", false);
+        assert!(!rows[1].muted);
+        assert_eq!(*m.mutes.borrow(), [true, false]);
+        assert!(m.volumes.borrow().is_empty() && c.cfg.games.is_empty() && !c.dirty);
+    }
+    #[test]
+    fn manual_session_mute_preserves_pin_and_undo_rejects_stale_or_unsafe_actions() {
+        let mut c = state();
+        let m = Mock::default();
+        let mut rows = [session("a", false)];
+        let fg = (rows[0].pid, String::new(), false);
+        c.session_override.insert("a".into(), 0.25);
+        c.pending_undo.insert("a".into(), normalize_path(EXE));
+        c.manual_session_mute(&m, &mut rows, &fg, "a", false);
+        c.manual_session_mute(&m, &mut rows, &fg, "gone", true);
+        c.armed = false;
+        c.manual_session_mute(&m, &mut rows, &fg, "a", true);
+        c.armed = true;
+        c.cfg.bypass = true;
+        c.manual_session_mute(&m, &mut rows, &fg, "a", true);
+        c.cfg.bypass = false;
+        rows[0].instance_id.clear();
+        c.manual_session_mute(&m, &mut rows, &fg, "a", true);
+        rows[0] = session("a", false);
+        m.mute_result.set(Some(Err("lost".into())));
+        c.manual_session_mute(&m, &mut rows, &fg, "a", true);
+        assert!(!rows[0].muted);
+        m.mute_result.set(Some(Ok(false)));
+        c.manual_session_mute(&m, &mut rows, &fg, "a", true);
+        assert!(rows[0].muted && m.mutes.borrow().is_empty());
+        c.manual_session_mute(&m, &mut rows, &fg, "a", false);
+        assert_eq!(*m.mutes.borrow(), [false]);
+        assert_eq!(c.session_override["a"], 0.25);
+        assert_eq!(c.pending_undo["a"], normalize_path(EXE));
+    }
+    #[test]
+    fn manual_session_mute_never_overrides_automatic_mute() {
+        let mut c = state();
+        let m = Mock::default();
+        let mut rows = [session("a", false)];
+        let fg = (rows[0].pid, String::new(), false);
+        c.mutes.apply(&m, &mut rows[0], true).unwrap();
+        assert!(c.view(&rows, &fg).sessions[0].auto_muted);
+        c.manual_session_mute(&m, &mut rows, &fg, "a", false);
+        assert!(c.mutes.owns(&rows[0]));
+        c.mutes.owners.clear();
+        c.manual_session_mute(&m, &mut rows, &(1, String::new(), false), "a", false);
+        assert_eq!(*m.mutes.borrow(), [true]);
+        assert!(rows[0].muted);
     }
     #[test]
     fn r57_status_ended_candidate_clears_applying_reason() {

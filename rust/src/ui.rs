@@ -71,6 +71,7 @@ enum Action {
     Bypass,
     Enable,
     Mute,
+    SessionMute(bool),
     Measure,
     Undo,
     Remove,
@@ -86,6 +87,7 @@ enum Action {
     Install,
     Sample,
     Guide,
+    OpenMixer,
     Tips,
     AllowAutoVolumeIncrease,
     All,
@@ -112,6 +114,7 @@ fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<A
             | ShowExcluded
             | Enable
             | Mute
+            | SessionMute(_)
             | Measure
             | Undo
             | Remove
@@ -149,6 +152,7 @@ thread_local! {
     static SESSION_END: RefCell<Option<SessionEnd>> = const { RefCell::new(None) };
     static UPDATE_CONFIRM: RefCell<Option<UpdateConfirm>> = const { RefCell::new(None) };
     static UPDATE_MODAL: Cell<bool> = const { Cell::new(false) };
+    static OPEN_MIXER: Cell<Option<HWND>> = const { Cell::new(None) };
     static APPLY_ALL: Cell<Option<HWND>> = const { Cell::new(None) };
     static REMOVAL: RefCell<Option<Removal>> = const { RefCell::new(None) };
     static ROW_MENU: RefCell<Option<RowMenu>> = const { RefCell::new(None) };
@@ -905,11 +909,18 @@ fn tip(a: Action, live: bool) -> &'static str {
         }
         Slider(0) => "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。",
         Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
+        OpenMixer => "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
         Guide => "使い方ガイドをもう一度表示します。",
         Bypass => "自動音量調整を一時停止します。もう一度押すと再開します。",
         Row(_) => "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
         All => {
             "除外中のゲームと再生セッションの0%固定はそのままに、対象ゲームの手動固定を解除して音量を再計算します。ゲーム別の目標音量があればそちらを優先します。"
+        }
+        SessionMute(true) => {
+            "現在はミュート解除中です。選択した再生セッションだけをミュートします。非アクティブ消音の設定は変えません。"
+        }
+        SessionMute(false) => {
+            "現在はミュート中です。選択した再生セッションだけのミュートを解除します。非アクティブ消音の設定は変えません。"
         }
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
         Undo => "直前の自動調整前の音量に戻します。",
@@ -1389,6 +1400,34 @@ fn reference_row<'a>(
     rows.clone()
         .find(|row| Some(row.key.as_str()) == focus)
         .or_else(|| rows.next())
+}
+
+fn mute_session<'a>(
+    v: &'a View,
+    tab: usize,
+    selected: &[String],
+) -> Option<&'a crate::engine::SessionView> {
+    let [key] = selected else { return None };
+    if tab != 0 || key.is_empty() {
+        return None;
+    }
+    let mut matches = v.sessions.iter().filter(|s| s.key == *key);
+    let s = matches.next()?;
+    (matches.next().is_none()
+        && s.identity_verified
+        && !s.exe_path.is_empty()
+        && !(v.settings.hide_ignored
+            && crate::engine::excluded(&v.settings, &normalize_path(&s.exe_path))))
+    .then_some(s)
+}
+
+fn can_mute_session(v: &View, s: &crate::engine::SessionView, target: bool) -> bool {
+    v.armed
+        && v.healthy
+        && !v.bypass
+        && v.settings.level_setup_completed
+        && !s.auto_muted
+        && s.muted != target
 }
 
 fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
@@ -2121,6 +2160,14 @@ impl Ui {
             d.hits.push((r, Tab(i)));
             self.accessibility_tab_rects[i] = Some(r);
         }
+        d.btn(
+            (w - 230).max(530),
+            TAB_TOP + 3,
+            212,
+            "Windowsの音量ミキサーを開く",
+            OpenMixer,
+            true,
+        );
         d.fill(18, LIST_TOP, w - 36, h - LIST_TOP - 16, CARD);
         self.rows = visible_rows(h);
         if self.tab == 2 {
@@ -2362,13 +2409,41 @@ impl Ui {
                     DIM,
                 );
             }
-            d.text(30, h - 57, 70, "手動音量", FG);
+            let offset = if live {
+                let session = mute_session(v, self.tab, &self.selected);
+                let target = !session.is_some_and(|s| s.muted);
+                let label = match session {
+                    Some(s) if s.auto_muted => "自動消音中",
+                    Some(s) if s.muted => "ミュート解除",
+                    Some(_) => "ミュートする",
+                    None => "ミュート",
+                };
+                d.btn(
+                    30,
+                    h - 57,
+                    110,
+                    label,
+                    SessionMute(target),
+                    session.is_some_and(|s| can_mute_session(v, s, target)),
+                );
+                122
+            } else {
+                0
+            };
+            d.text(30 + offset, h - 57, 70, "手動音量", FG);
             let current = slider_value(1, f64::from(self.current)) as i32;
             let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
             let can_set = ok && set_count > 0;
             let set_label = if live { "固定" } else { "保存" };
             let set_label = partial_label(set_label, set_count, set_total);
-            d.slider(103, h - 52, w - 376, 1, f64::from(current), can_set);
+            d.slider(
+                103 + offset,
+                h - 52,
+                w - 376 - offset,
+                1,
+                f64::from(current),
+                can_set,
+            );
             d.text(w - 267, h - 57, 52, &format!("{current}%"), FG);
             d.btn(w - 209, h - 57, 65, &set_label, Set, can_set);
             d.btn(
@@ -2607,10 +2682,12 @@ impl Ui {
                 | Action::DelIgnore
                 | Action::Enable
                 | Action::Mute
+                | Action::SessionMute(_)
                 | Action::Ignore
                 | Action::Reference
                 | Action::Remove
                 | Action::Startup
+                | Action::OpenMixer
                 | Action::Tips
                 | Action::AllowAutoVolumeIncrease
                 | Action::Bypass
@@ -2628,6 +2705,18 @@ impl Ui {
         }
         let view = self.view.as_ref()?;
         let cfg = &view.settings;
+        if let Action::SessionMute(target) = action {
+            let s = mute_session(view, self.tab, &self.selected)?;
+            return can_mute_session(view, s, target).then(|| RowPress {
+                action,
+                tab: self.tab,
+                identity: PressIdentity::Rows {
+                    selected: self.selected.clone(),
+                    targets: vec![(s.key.clone(), s.exe_path.clone())],
+                    direction: Some(target),
+                },
+            });
+        }
         let setting = match action {
             Action::Startup if view.armed && self.autostart.editable() => {
                 Some(SettingPress::Startup(self.autostart))
@@ -2644,7 +2733,7 @@ impl Ui {
                 registered: self.key_registered,
             }),
             Action::AutoDirs => Some(SettingPress::Toggle(cfg.auto_detect_dirs)),
-            Action::Steam => Some(SettingPress::Request),
+            Action::Steam | Action::OpenMixer => Some(SettingPress::Request),
             Action::HideIgnored | Action::ShowExcluded => {
                 Some(SettingPress::Toggle(cfg.hide_ignored))
             }
@@ -3453,6 +3542,7 @@ impl Ui {
                     self.send(Command::SaveStartupChoice);
                 }
             }
+            OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
             Tips => self.send(Command::ToggleTooltips),
             AllowAutoVolumeIncrease => self.send(Command::ToggleAllowAutoVolumeIncrease),
             Check => update::check_async(),
@@ -3598,6 +3688,13 @@ impl Ui {
                 }
             }
             _ if !v.armed => return,
+            SessionMute(target) => {
+                if let Some(s) = mute_session(v, self.tab, &self.selected)
+                    && can_mute_session(v, s, target)
+                {
+                    self.send(Command::SetSessionMute(s.key.clone(), target));
+                }
+            }
             Bypass => self.send(Command::ToggleBypass),
             All => {
                 if self.ready
@@ -4786,9 +4883,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             },
         );
         if STATE.with(|cell| cell.try_borrow_mut().is_ok()) {
+            if let Some(owner) = OPEN_MIXER.take() {
+                open_volume_mixer(owner);
+            }
             crate::accessibility::flush_events(hwnd as usize);
         }
         result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+    }
+}
+
+// Shell activation may pump messages, so never call it while borrowing STATE.
+fn open_volume_mixer(owner: HWND) {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = ShellExecuteW(
+            owner,
+            wide("open").as_ptr(),
+            wide("ms-settings:apps-volume").as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        if initialized {
+            CoUninitialize();
+        }
+        if result <= 32 && IsWindow(owner) != 0 {
+            MessageBoxW(
+                owner,
+                wide("音量ミキサーを開けませんでした。タスクバーのスピーカーを右クリックして、音量ミキサーを開いてください。").as_ptr(),
+                wide("Windows の音量ミキサー").as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
     }
 }
 
@@ -4879,7 +5006,7 @@ pub fn run(
         let hwnd = CreateWindowExW(
             0,
             title.as_ptr(),
-            title.as_ptr(),
+            wide("GameVolumeKeeper").as_ptr(),
             WS_OVERLAPPEDWINDOW,
             bounds.left,
             bounds.top,
@@ -5124,7 +5251,9 @@ mod tests {
     #[test]
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
+            Action::OpenMixer,
             Action::AllowAutoVolumeIncrease,
+            Action::SessionMute(true),
             Action::Enable,
             Action::Ignore,
             Action::Reference,
@@ -5234,6 +5363,55 @@ mod tests {
                 foreground_feedback: None,
                 popup_trace: None,
             };
+            if action == Action::OpenMixer {
+                ui.view.as_mut().unwrap().armed = false;
+                assert!(!tip(action, true).is_empty());
+                ui.click(20, 20);
+                assert!(OPEN_MIXER.take().is_none());
+                ui.finish_drag(80, 20);
+                assert!(OPEN_MIXER.take().is_none());
+                ui.click(20, 20);
+                ui.finish_drag(20, 20);
+                assert_eq!(OPEN_MIXER.take(), Some(hwnd));
+                for key in [VK_RETURN, VK_SPACE] {
+                    ui.key(u32::from(key), &mut None);
+                    assert_eq!(OPEN_MIXER.take(), Some(hwnd));
+                }
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                continue;
+            }
+            if action == Action::SessionMute(true) {
+                ui.key(u32::from(VK_TAB), &mut None);
+                assert_eq!(ui.focus, Some(action));
+                assert!(ui.keyboard_help().contains("非アクティブ消音"));
+                ui.click(20, 20);
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                ui.finish_drag(80, 80);
+                ui.click(20, 20);
+                ui.view.as_mut().unwrap().sessions[0].muted = true;
+                ui.finish_drag(20, 20);
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                ui.view.as_mut().unwrap().sessions[0].muted = false;
+                ui.click(20, 20);
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(),Ok(Command::SetSessionMute(k,true)) if k=="session")
+                );
+                ui.view.as_mut().unwrap().sessions[0].muted = true;
+                ui.hits[0].1 = Action::SessionMute(false);
+                ui.key(u32::from(VK_TAB), &mut None);
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(
+                    matches!(command_rx.try_recv(),Ok(Command::SetSessionMute(k,false)) if k=="session")
+                );
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                unsafe { DestroyWindow(hwnd) };
+                continue;
+            }
             if action == Action::AllowAutoVolumeIncrease {
                 for mode in 0..5 {
                     ui.click(20, 20);
@@ -5695,6 +5873,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn manual_mute_requires_one_verified_live_session() {
+        let mut v = View {
+            armed: true,
+            healthy: true,
+            ..Default::default()
+        };
+        v.settings.level_setup_completed = true;
+        let key = ["one".to_owned()];
+        v.sessions.push(crate::engine::SessionView {
+            key: key[0].clone(),
+            exe_path: r"C:\Games\test.exe".into(),
+            identity_verified: true,
+            ..Default::default()
+        });
+        let available =
+            |v: &View| mute_session(v, 0, &key).is_some_and(|s| can_mute_session(v, s, true));
+        assert!(available(&v));
+        assert!(mute_session(&v, 0, &[]).is_none());
+        assert!(mute_session(&v, 0, &["one".into(), "two".into()]).is_none());
+        assert!(mute_session(&v, 1, &key).is_none());
+        v.armed = false;
+        assert!(!available(&v));
+        v.armed = true;
+        v.bypass = true;
+        assert!(!available(&v));
+        v.bypass = false;
+        v.healthy = false;
+        assert!(!available(&v));
+        v.healthy = true;
+        v.sessions[0].auto_muted = true;
+        assert!(!available(&v));
+        v.sessions[0].auto_muted = false;
+        v.sessions[0].identity_verified = false;
+        assert!(!available(&v));
+        v.sessions[0].identity_verified = true;
+        v.sessions.push(v.sessions[0].clone());
+        assert!(!available(&v));
     }
 
     #[test]
