@@ -27,7 +27,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.build.outputs.tag }}
       DIGEST: ${{ needs.build.outputs.digest }}
-      EXE: GameVolumeKeeper-Rust.exe
+      EXE: GameVolumeKeeper.exe
+      UPDATER_EXE: GameVolumeKeeper-Rust.exe
     steps:
       # Never check out or execute project code with release credentials.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -44,6 +45,9 @@ jobs:
           [[ -f "$EXE" && ! -L "$EXE" && -f "$EXE.sha256" && ! -L "$EXE.sha256" ]]
           printf '%s  %s\n' "$DIGEST" "$EXE" | cmp - "$EXE.sha256"
           sha256sum --check --strict "$EXE.sha256"
+          [[ -f "$UPDATER_EXE" && ! -L "$UPDATER_EXE" && -f "$UPDATER_EXE.sha256" && ! -L "$UPDATER_EXE.sha256" ]]
+          cmp "$EXE" "$UPDATER_EXE"
+          printf '%s  %s\n' "$DIGEST" "$UPDATER_EXE" | cmp - "$UPDATER_EXE.sha256"
           [[ -f GameVolumeKeeper.zip && ! -L GameVolumeKeeper.zip ]]
           printf '%s\n' GameVolumeKeeper.exe GameVolumeKeeper.exe.sha256 LICENSE README.md | cmp - <(unzip -Z1 GameVolumeKeeper.zip | LC_ALL=C sort)
           unzip -p GameVolumeKeeper.zip GameVolumeKeeper.exe | cmp - "$EXE"
@@ -52,7 +56,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-path: out/GameVolumeKeeper-Rust.exe
+          subject-path: out/GameVolumeKeeper.exe
           create-storage-record: false
       - name: Publish stable Rust releases as Latest
         shell: bash
@@ -78,10 +82,10 @@ jobs:
           fi
           notes="Windows x64 / Rust. SHA-256: $DIGEST
 
-          初回は --armed で音量制御を有効にできます。Python 版から移行する場合は README の手順を参照してください。
+          初回は --armed で音量制御を有効にできます。旧 Python 版の「更新」は使わず、README の移行手順を参照してください。
 
-          Use --armed for volume control. For migration from the Python edition, see the README."
+          Use --armed for volume control. Do not use Update in the old Python edition; follow the migration instructions in the README."
           if [[ "$TAG" == rust-v0.3.2 ]]; then
             notes=$(printf '%s\n\n%s' 'タグ移行版です。旧Rust版から自動更新する場合は、先にこの版へ更新してください。 For automatic updates from older Rust versions, install this bridge release first.' "$notes")
           fi
-          gh release create "$TAG" "$EXE" "$EXE.sha256" GameVolumeKeeper.zip "${flags[@]}" --title "$TAG" --notes "$notes"
+          gh release create "$TAG" "$EXE" "$EXE.sha256" "$UPDATER_EXE" "$UPDATER_EXE.sha256" GameVolumeKeeper.zip "${flags[@]}" --title "$TAG" --notes "$notes"

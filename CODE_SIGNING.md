@@ -7,7 +7,7 @@
 Code signing applies only to the official release binaries of GameVolumeKeeper:
 
 - **Project / repository:** [warabin55/game-volume-keeper](https://github.com/warabin55/game-volume-keeper) (the official repository)
-- **Artifact:** `GameVolumeKeeper-Rust.exe` — the single-file Windows executable
+- **Artifact:** `GameVolumeKeeper.exe` — the single-file Windows executable. The legacy Rust updater asset is the same binary as `GameVolumeKeeper-Rust.exe`.
 - **Build source:** binaries built exclusively by the GitHub Actions release workflow [`.github/workflows/release.yml`](https://github.com/warabin55/game-volume-keeper/blob/main/.github/workflows/release.yml) from the tagged source in this repository.
 
 No other artifacts, builds, forks, or binaries produced outside this workflow are signed with this certificate.

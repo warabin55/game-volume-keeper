@@ -71,22 +71,23 @@ jobs:
         id: package
         run: |
           New-Item -Type Directory out | Out-Null
-          $exe = 'GameVolumeKeeper-Rust.exe'
+          $exe = 'GameVolumeKeeper.exe'
+          $updaterExe = 'GameVolumeKeeper-Rust.exe'
           Copy-Item target/release/game-volume-keeper-rust.exe "out/$exe"
           ../.github/scripts/test-rust-release-exe.ps1 -Executable "out/$exe" -CargoArgs +stable
           $size = (Get-Item "out/$exe").Length
           if ($size -lt 1 -or $size -gt 64MB) { throw 'Unsupported updater asset size' }
           $digest = (Get-FileHash -Algorithm SHA256 "out/$exe").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$PWD/out/$exe.sha256", "$digest  $exe`n", [Text.Encoding]::ASCII)
+          # Keep the original asset names for already-installed Rust updaters.
+          Copy-Item "out/$exe" "out/$updaterExe"
+          [IO.File]::WriteAllText("$PWD/out/$updaterExe.sha256", "$digest  $updaterExe`n", [Text.Encoding]::ASCII)
           "digest=$digest" >> $env:GITHUB_OUTPUT
       - name: Package the BOOTH ZIP
         run: |
           $booth = 'out/booth'
           New-Item -Type Directory $booth | Out-Null
-          Copy-Item 'out/GameVolumeKeeper-Rust.exe' "$booth/GameVolumeKeeper.exe"
-          $digest = (Get-FileHash -Algorithm SHA256 "$booth/GameVolumeKeeper.exe").Hash.ToLowerInvariant()
-          if ($digest -cne '${{ steps.package.outputs.digest }}') { throw 'BOOTH executable digest mismatch' }
-          [IO.File]::WriteAllText("$PWD/$booth/GameVolumeKeeper.exe.sha256", "$digest  GameVolumeKeeper.exe`n", [Text.Encoding]::ASCII)
+          Copy-Item -LiteralPath @('out/GameVolumeKeeper.exe', 'out/GameVolumeKeeper.exe.sha256') -Destination $booth
           Copy-Item '../LICENSE' "$booth/LICENSE"
           Copy-Item '../docs/booth-readme.md' "$booth/README.md"
           Compress-Archive -LiteralPath @("$booth/GameVolumeKeeper.exe", "$booth/GameVolumeKeeper.exe.sha256", "$booth/LICENSE", "$booth/README.md") -DestinationPath 'out/GameVolumeKeeper.zip'
@@ -96,6 +97,8 @@ jobs:
           name: GameVolumeKeeper-Rust-windows-x64-${{ github.run_attempt }}
           if-no-files-found: error
           path: |
+            rust/out/GameVolumeKeeper.exe
+            rust/out/GameVolumeKeeper.exe.sha256
             rust/out/GameVolumeKeeper-Rust.exe
             rust/out/GameVolumeKeeper-Rust.exe.sha256
             rust/out/GameVolumeKeeper.zip

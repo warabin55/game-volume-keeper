@@ -18,23 +18,23 @@ GameVolumeKeeper は、ゲームごとに Windows 音量ミキサーの音量を
 
 ## ダウンロード
 
-[Releases](https://github.com/warabin55/game-volume-keeper/releases) で Rust 版のリリースを選び、同じリリースの **GameVolumeKeeper-Rust.exe** と **GameVolumeKeeper-Rust.exe.sha256** を書き込み可能なフォルダに保存します。通常は「Pre-release」の付いていない Rust 版を選んでください。BOOTH 用にまとめて取得する場合は **GameVolumeKeeper.zip** を選んでください。ZIP 内の実行ファイル名は `GameVolumeKeeper.exe` です。
+[Releases](https://github.com/warabin55/game-volume-keeper/releases) で Rust 版のリリースを選び、同じリリースの **GameVolumeKeeper.exe** と **GameVolumeKeeper.exe.sha256** を書き込み可能なフォルダに保存します。通常は「Pre-release」の付いていない Rust 版を選んでください。BOOTH 用にまとめて取得する場合は **GameVolumeKeeper.zip** を選んでください。ZIP 内の実行ファイル名は `GameVolumeKeeper.exe` です。
 
 そのフォルダで PowerShell を開き、次の結果が `True` になることを確認してください。一致しない場合は実行しないでください。
 
 ```powershell
-(Get-FileHash .\GameVolumeKeeper-Rust.exe -Algorithm SHA256).Hash -eq ((Get-Content .\GameVolumeKeeper-Rust.exe.sha256 -Raw) -split '\s+')[0]
+(Get-FileHash .\GameVolumeKeeper.exe -Algorithm SHA256).Hash -eq ((Get-Content .\GameVolumeKeeper.exe.sha256 -Raw) -split '\s+')[0]
 ```
 
 ## Python 版から移行する場合は初回起動の前に
 
-旧版の更新機能では Rust 版に切り替わりません。設定を引き継ぐ場合は、プレビューを開く前に次の手順を行ってください。
+旧 Python 版の「更新」は使わず、Rust 版を別のフォルダにダウンロードしてください。設定を引き継ぐ場合は、プレビューを開く前に次の手順を行ってください。
 
 1. 旧版の自動起動をオフにし、タスクトレイから終了します。旧版の `data\config.json` をバックアップしてください。
 2. Rust 版も終了した状態で、以下のパスを旧版の設定ファイルに置き換えて実行します。
 
 ```powershell
-Start-Process -FilePath .\GameVolumeKeeper-Rust.exe -ArgumentList '--import-python "C:\Games\GameVolumeKeeper\data\config.json"' -Wait -PassThru | Select-Object ExitCode
+Start-Process -FilePath .\GameVolumeKeeper.exe -ArgumentList '--import-python "C:\Games\GameVolumeKeeper\data\config.json"' -Wait -PassThru | Select-Object ExitCode
 ```
 
 `ExitCode` が `0` なら取り込み成功です。取り込み先は `%LOCALAPPDATA%\GameVolumeKeeper-Rust\config.json` です。旧版の設定は変更せず、既存の Rust 設定にも上書き・統合しません。旧版の雑談モード（ダッキング）は Rust 版にはありません。
@@ -44,7 +44,7 @@ Start-Process -FilePath .\GameVolumeKeeper-Rust.exe -ArgumentList '--import-pyth
 **音量を調整するには**、PowerShell で次のように起動します。毎回手動で起動する場合は、ショートカットのリンク先でも EXE のパスの後ろに半角スペースと `--armed` を追加できます。
 
 ```powershell
-.\GameVolumeKeeper-Rust.exe --armed
+.\GameVolumeKeeper.exe --armed
 ```
 
 - 自動起動に未登録の EXE をダブルクリックすると、ミキサーを変更しないプレビューになります。プレビューでも設定は保存されます。モードを切り替えるときは、タスクトレイからいったん終了してください。
