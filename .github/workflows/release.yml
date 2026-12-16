@@ -45,9 +45,13 @@ jobs:
           [[ -f "$EXE" && ! -L "$EXE" && -f "$EXE.sha256" && ! -L "$EXE.sha256" ]]
           printf '%s  %s\n' "$DIGEST" "$EXE" | cmp - "$EXE.sha256"
           sha256sum --check --strict "$EXE.sha256"
-          [[ -f "$UPDATER_EXE" && ! -L "$UPDATER_EXE" && -f "$UPDATER_EXE.sha256" && ! -L "$UPDATER_EXE.sha256" ]]
-          cmp "$EXE" "$UPDATER_EXE"
-          printf '%s  %s\n' "$DIGEST" "$UPDATER_EXE" | cmp - "$UPDATER_EXE.sha256"
+          if [[ "$TAG" == rust-v0.3.2 || "$TAG" == v0.3.4 ]]; then
+            [[ -f "$UPDATER_EXE" && ! -L "$UPDATER_EXE" && -f "$UPDATER_EXE.sha256" && ! -L "$UPDATER_EXE.sha256" ]]
+            cmp "$EXE" "$UPDATER_EXE"
+            printf '%s  %s\n' "$DIGEST" "$UPDATER_EXE" | cmp - "$UPDATER_EXE.sha256"
+          else
+            [[ ! -e "$UPDATER_EXE" && ! -L "$UPDATER_EXE" && ! -e "$UPDATER_EXE.sha256" && ! -L "$UPDATER_EXE.sha256" ]]
+          fi
           [[ -f GameVolumeKeeper.zip && ! -L GameVolumeKeeper.zip ]]
           printf '%s\n' GameVolumeKeeper.exe GameVolumeKeeper.exe.sha256 LICENSE README.md | cmp - <(unzip -Z1 GameVolumeKeeper.zip | LC_ALL=C sort)
           unzip -p GameVolumeKeeper.zip GameVolumeKeeper.exe | cmp - "$EXE"
@@ -77,6 +81,8 @@ jobs:
           flags=(--verify-tag)
           if [[ "$TAG" == *-alpha.* ]]; then
             flags+=(--prerelease --latest=false)
+          elif [[ "$TAG" == v0.3.4 ]]; then
+            flags+=(--latest=false)
           else
             flags+=(--latest)
           fi
@@ -88,4 +94,11 @@ jobs:
           if [[ "$TAG" == rust-v0.3.2 ]]; then
             notes=$(printf '%s\n\n%s' 'タグ移行版です。旧Rust版から自動更新する場合は、先にこの版へ更新してください。 For automatic updates from older Rust versions, install this bridge release first.' "$notes")
           fi
-          gh release create "$TAG" "$EXE" "$EXE.sha256" "$UPDATER_EXE" "$UPDATER_EXE.sha256" GameVolumeKeeper.zip "${flags[@]}" --title "$TAG" --notes "$notes"
+          assets=("$EXE" "$EXE.sha256" GameVolumeKeeper.zip)
+          if [[ "$TAG" == rust-v0.3.2 || "$TAG" == v0.3.4 ]]; then
+            assets+=("$UPDATER_EXE" "$UPDATER_EXE.sha256")
+          fi
+          if [[ "$TAG" == v0.3.4 ]]; then
+            notes=$(printf '%s\n\n%s' '自動更新用の移行版です。v0.3.3以前からは、この版を経由して最新版に更新できます。' "$notes")
+          fi
+          gh release create "$TAG" "${assets[@]}" "${flags[@]}" --title "$TAG" --notes "$notes"

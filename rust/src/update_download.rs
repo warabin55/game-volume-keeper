@@ -13,6 +13,8 @@ const REPO: &str = "warabin55/game-volume-keeper";
 const LEGACY_PREFIX: &str = "rust-v";
 const EXE: &str = "GameVolumeKeeper-Rust.exe";
 const SUM: &str = "GameVolumeKeeper-Rust.exe.sha256";
+const PLAIN_EXE: &str = "GameVolumeKeeper.exe";
+const PLAIN_SUM: &str = "GameVolumeKeeper.exe.sha256";
 const MAX_EXE: usize = 64 * 1024 * 1024;
 const MAX_SUM: usize = 512;
 const MAX_JSON: usize = 4 * 1024 * 1024;
@@ -21,6 +23,8 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Debug, Clone)]
 pub struct Release {
     tag: String,
+    exe_name: &'static str,
+    sum_name: &'static str,
     exe_size: usize,
     sum_size: usize,
     digest: Option<String>,
@@ -79,8 +83,14 @@ fn parse(entry: &Value) -> Option<(Version, Release)> {
         return None;
     }
     let assets = entry["assets"].as_array()?;
-    let (exe, exe_size) = asset(assets, tag, EXE, MAX_EXE)?;
-    let (_, sum_size) = asset(assets, tag, SUM, MAX_SUM)?;
+    let (exe_name, sum_name) =
+        if tag.starts_with('v') && (version.major, version.minor, version.patch) >= (0, 3, 4) {
+            (PLAIN_EXE, PLAIN_SUM)
+        } else {
+            (EXE, SUM)
+        };
+    let (exe, exe_size) = asset(assets, tag, exe_name, MAX_EXE)?;
+    let (_, sum_size) = asset(assets, tag, sum_name, MAX_SUM)?;
     let digest = if exe["digest"].is_null() {
         None
     } else {
@@ -92,6 +102,8 @@ fn parse(entry: &Value) -> Option<(Version, Release)> {
     };
     let release = Release {
         tag: tag.to_owned(),
+        exe_name,
+        sum_name,
         exe_size,
         sum_size,
         digest,
@@ -157,12 +169,12 @@ pub fn check() -> Result<Option<Release>> {
 fn valid_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn checksum(bytes: &[u8]) -> Result<String> {
+fn checksum_for(bytes: &[u8], exe_name: &str) -> Result<String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Invalid checksum encoding")?;
     let line = text.trim_end_matches(['\r', '\n']);
     let (hash, rest) = line.split_at_checked(64).ok_or("Short SHA-256")?;
     if !valid_hex(hash)
-        || !(rest.is_empty() || rest == format!("  {EXE}") || rest == format!(" *{EXE}"))
+        || !(rest.is_empty() || rest == format!("  {exe_name}") || rest == format!(" *{exe_name}"))
     {
         return Err("Invalid SHA-256 or wrong filename".into());
     }
@@ -203,11 +215,14 @@ pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
         }
         Ok(data)
     };
-    let hash = checksum(&fetch(SUM, release.sum_size)?)?;
+    let hash = checksum_for(
+        &fetch(release.sum_name, release.sum_size)?,
+        release.exe_name,
+    )?;
     if release.digest.as_ref().is_some_and(|d| d != &hash) {
         return Err("GitHub digest mismatch".into());
     }
-    let bytes = fetch(EXE, release.size())?;
+    let bytes = fetch(release.exe_name, release.size())?;
     verify(&bytes, release.size(), &hash)?;
     Ok((bytes, hash))
 }
@@ -387,6 +402,29 @@ fn get(
 mod tests {
     use super::*;
     use serde_json::json;
+    fn checksum(bytes: &[u8]) -> Result<String> {
+        checksum_for(bytes, EXE)
+    }
+
+    #[test]
+    fn future_release_requires_plain_asset_pair() {
+        let mut latest = entry("v0.3.5");
+        assert!(parse(&latest).is_none());
+        for (index, name) in [(0, PLAIN_EXE), (1, PLAIN_SUM)] {
+            latest["assets"][index]["name"] = json!(name);
+            latest["assets"][index]["browser_download_url"] =
+                json!(format!("https://github.com{}", path("v0.3.5", name)));
+        }
+        let current = Version::new(0, 3, 4);
+        let release = best(std::slice::from_ref(&latest), &current).unwrap();
+        assert_eq!((release.exe_name, release.sum_name), (PLAIN_EXE, PLAIN_SUM));
+        let hash = "a".repeat(64);
+        assert!(checksum_for(format!("{hash}  {PLAIN_EXE}").as_bytes(), PLAIN_EXE).is_ok());
+        assert!(checksum_for(format!("{hash}  {EXE}").as_bytes(), PLAIN_EXE).is_err());
+        latest["assets"][1]["name"] = json!(SUM);
+        assert!(parse(&latest).is_none());
+    }
+
     fn entry(tag: &str) -> Value {
         let make = |name: &str, size: usize| json!({"name":name,"state":"uploaded","size":size,"browser_download_url":format!("https://github.com{}",path(tag,name))});
         json!({"tag_name":tag,"draft":false,"prerelease":tag.contains("-alpha."),"published_at":"2026-12-15T00:00:00Z","html_url":format!("https://github.com/{REPO}/releases/tag/{tag}"),"assets":[make(EXE,123456),make(SUM,64)]})

@@ -62,7 +62,7 @@ Xbox アプリは、固定ドライブの標準 XboxGames 配下で MicrosoftGam
 
 ## 配布の境界
 
-検証用の CI 成果物と配布用のリリースを分けています。配布用のタグは v0.3.3 以降は `vX.Y.Z` です。旧Rust版からは移行版 `rust-v0.3.2` を経由して更新できます。[Releases](https://github.com/warabin55/game-volume-keeper/releases) に通常ダウンロード用の `GameVolumeKeeper.exe` とチェックサムを掲載します。既存の Rust 版が引き続き更新できるように、同一バイナリを従来の `GameVolumeKeeper-Rust.exe` と対応するチェックサムでも配布します。
+検証用の CI 成果物と配布用のリリースを分けています。配布用のタグは v0.3.3 以降は `vX.Y.Z` です。旧Rust版からは移行版 `rust-v0.3.2` を経由して更新できます。[Releases](https://github.com/warabin55/game-volume-keeper/releases) に通常ダウンロード用の `GameVolumeKeeper.exe` とチェックサムを掲載します。v0.3.3 以前から自動更新する場合は、旧ファイル名も残している移行版 v0.3.4 を経由してください。v0.3.5 以降の配布ファイル名は `GameVolumeKeeper.exe` です。
 
 ## 旧 Python 版との差分
 

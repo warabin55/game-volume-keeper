@@ -72,16 +72,18 @@ jobs:
         run: |
           New-Item -Type Directory out | Out-Null
           $exe = 'GameVolumeKeeper.exe'
-          $updaterExe = 'GameVolumeKeeper-Rust.exe'
           Copy-Item target/release/game-volume-keeper-rust.exe "out/$exe"
           ../.github/scripts/test-rust-release-exe.ps1 -Executable "out/$exe" -CargoArgs +stable
           $size = (Get-Item "out/$exe").Length
           if ($size -lt 1 -or $size -gt 64MB) { throw 'Unsupported updater asset size' }
           $digest = (Get-FileHash -Algorithm SHA256 "out/$exe").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$PWD/out/$exe.sha256", "$digest  $exe`n", [Text.Encoding]::ASCII)
-          # Keep the original asset names for already-installed Rust updaters.
-          Copy-Item "out/$exe" "out/$updaterExe"
-          [IO.File]::WriteAllText("$PWD/out/$updaterExe.sha256", "$digest  $updaterExe`n", [Text.Encoding]::ASCII)
+          # Keep the historical asset names only on the transition releases.
+          if ('${{ steps.version.outputs.tag }}' -cin @('rust-v0.3.2', 'v0.3.4')) {
+            $updaterExe = 'GameVolumeKeeper-Rust.exe'
+            Copy-Item "out/$exe" "out/$updaterExe"
+            [IO.File]::WriteAllText("$PWD/out/$updaterExe.sha256", "$digest  $updaterExe`n", [Text.Encoding]::ASCII)
+          }
           "digest=$digest" >> $env:GITHUB_OUTPUT
       - name: Package the BOOTH ZIP
         run: |
