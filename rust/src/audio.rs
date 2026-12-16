@@ -901,12 +901,41 @@ mod tests {
         assert!(!mixer_rows_match(&rows.sessions, &rows.handles));
     }
 
+    fn smoke_inventory_complete(
+        catalog: Option<&HashSet<String>>,
+        covered: &HashSet<String>,
+    ) -> Result<(), &'static str> {
+        let catalog = catalog.ok_or("Unverifiable active endpoint catalog")?;
+        if !catalog.is_subset(covered) {
+            return Err("Incomplete active endpoint session inventory");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixer_smoke_requires_a_complete_inventory_even_when_empty() {
+        let active = HashSet::from(["test endpoint".to_owned()]);
+        let none = HashSet::new();
+        assert_eq!(
+            smoke_inventory_complete(Some(&active), &none),
+            Err("Incomplete active endpoint session inventory")
+        );
+        assert_eq!(
+            smoke_inventory_complete(None, &none),
+            Err("Unverifiable active endpoint catalog")
+        );
+        assert_eq!(smoke_inventory_complete(Some(&active), &active), Ok(()));
+        assert_eq!(smoke_inventory_complete(Some(&none), &none), Ok(()));
+    }
+
     #[test]
     #[ignore = "requires a live Windows audio service"]
     fn read_only_mixer_smoke() {
         let mut backend = AudioBackend::new().unwrap();
         for _ in 0..2 {
-            let sessions = backend.scan().unwrap();
+            let (sessions, covered) = backend.scan_with_coverage().unwrap();
+            let catalog = backend.authoritative_active_endpoint_ids();
+            smoke_inventory_complete(catalog.as_ref(), &covered).unwrap();
             eprintln!(
                 "{} devices, {} sessions",
                 backend.devices.len(),
