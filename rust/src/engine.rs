@@ -724,7 +724,7 @@ impl Controller {
             Command::ToggleAllowAutoVolumeIncrease => {
                 self.cfg.allow_auto_volume_increase = !self.cfg.allow_auto_volume_increase;
                 if !self.cfg.allow_auto_volume_increase {
-                    self.allowed_raise.clear();
+                    self.allowed_raise.retain(|_, (_, manual)| *manual);
                 }
             }
             Command::ToggleHideIgnored => self.cfg.hide_ignored = !self.cfg.hide_ignored,
@@ -5703,6 +5703,37 @@ mod tests {
         assert_eq!(c.session_override["a"], 0.4);
         assert_eq!(ss[0].volume, 0.4);
         assert!(!c.pending_volume_feedback.contains_key("a"));
+    }
+
+    #[test]
+    fn disabling_auto_raise_keeps_pending_manual_raise_for_its_exact_session() {
+        for (manual, external_change, expected) in
+            [(true, false, 0.8), (false, false, 0.2), (true, true, 0.0)]
+        {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            let mut ss = [session("a", false), session("b", false)];
+            ss[0].volume = 0.2;
+            ss[1].volume = 0.3;
+            c.scanned(&ss);
+            c.cfg.allow_auto_volume_increase = true;
+            let game = c.cfg.games.get_mut(&path).unwrap();
+            game.fixed_volume = Some(0.8);
+            game.measured_lufs = Some(-40.);
+            c.allowed_raise.insert("a".into(), (0.8, manual));
+            c.applied.insert("a".into(), 0.2);
+            c.change(Command::ToggleAllowAutoVolumeIncrease, &ss);
+            if external_change {
+                ss[0].volume = 0.;
+                c.scanned(&ss);
+            }
+            c.apply(&Mock::default(), &mut ss, &fg(), false);
+            assert_eq!(
+                ss[0].volume, expected,
+                "manual={manual}, external={external_change}"
+            );
+            assert_eq!(ss[1].volume, 0.3);
+        }
     }
 
     #[test]

@@ -1071,6 +1071,15 @@ enum PressIdentity {
         direction: Option<bool>,
     },
     Rule(String),
+    Setting(SettingPress),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SettingPress {
+    Toggle(bool),
+    Startup(startup::Status),
+    Hotkey { spec: String, registered: bool },
+    Request,
 }
 
 fn release_row_press(
@@ -2566,7 +2575,7 @@ impl Ui {
         })
     }
 
-    fn row_button(action: Action) -> bool {
+    fn owned_button(action: Action) -> bool {
         matches!(
             action,
             Action::Undo
@@ -2579,6 +2588,15 @@ impl Ui {
                 | Action::Ignore
                 | Action::Reference
                 | Action::Remove
+                | Action::Startup
+                | Action::Tips
+                | Action::AllowAutoVolumeIncrease
+                | Action::Bypass
+                | Action::Reset(_)
+                | Action::AutoDirs
+                | Action::Steam
+                | Action::HideIgnored
+                | Action::ShowExcluded
         )
     }
 
@@ -2587,6 +2605,36 @@ impl Ui {
             return None;
         }
         let view = self.view.as_ref()?;
+        let cfg = &view.settings;
+        let setting = match action {
+            Action::Startup if view.armed && self.autostart.editable() => {
+                Some(SettingPress::Startup(self.autostart))
+            }
+            Action::Startup => return None,
+            Action::Tips => Some(SettingPress::Toggle(cfg.show_tooltips)),
+            Action::AllowAutoVolumeIncrease => {
+                Some(SettingPress::Toggle(cfg.allow_auto_volume_increase))
+            }
+            Action::Bypass if view.armed => Some(SettingPress::Toggle(view.bypass)),
+            Action::Bypass => return None,
+            Action::Reset(_) => Some(SettingPress::Hotkey {
+                spec: self.spec.clone(),
+                registered: self.key_registered,
+            }),
+            Action::AutoDirs => Some(SettingPress::Toggle(cfg.auto_detect_dirs)),
+            Action::Steam => Some(SettingPress::Request),
+            Action::HideIgnored | Action::ShowExcluded => {
+                Some(SettingPress::Toggle(cfg.hide_ignored))
+            }
+            _ => None,
+        };
+        if let Some(setting) = setting {
+            return Some(RowPress {
+                action,
+                tab: self.tab,
+                identity: PressIdentity::Setting(setting),
+            });
+        }
         if self.tab == 2 {
             let (index, rules) = match action {
                 Action::DelDir => (0, &view.settings.game_dirs),
@@ -2789,7 +2837,7 @@ impl Ui {
                     }
                 }
             }
-            Some((_, a)) if Self::row_button(a) => {
+            Some((_, a)) if Self::owned_button(a) => {
                 if let Some(press) = self.row_press(a) {
                     unsafe { SetCapture(self.hwnd) };
                     if unsafe { GetCapture() == self.hwnd } {
@@ -5048,6 +5096,7 @@ mod tests {
     #[test]
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
+            Action::AllowAutoVolumeIncrease,
             Action::Enable,
             Action::Ignore,
             Action::Reference,
@@ -5157,6 +5206,49 @@ mod tests {
                 foreground_feedback: None,
                 popup_trace: None,
             };
+            if action == Action::AllowAutoVolumeIncrease {
+                for mode in 0..5 {
+                    ui.click(20, 20);
+                    assert!(
+                        matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                        "toggle executed on button-down"
+                    );
+                    ui.key(u32::from(VK_RETURN), &mut None);
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                    match mode {
+                        1 => unsafe {
+                            ReleaseCapture();
+                        },
+                        2 => ui.key(u32::from(VK_ESCAPE), &mut None),
+                        3 => {
+                            ui.view
+                                .as_mut()
+                                .unwrap()
+                                .settings
+                                .allow_auto_volume_increase = true
+                        }
+                        _ => (),
+                    }
+                    ui.finish_drag(if mode == 0 { 80 } else { 20 }, 20);
+                    if mode == 4 {
+                        assert!(matches!(
+                            command_rx.try_recv(),
+                            Ok(Command::ToggleAllowAutoVolumeIncrease)
+                        ));
+                    }
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                }
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(Command::ToggleAllowAutoVolumeIncrease)
+                ));
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                continue;
+            }
             if action == Action::Unlock {
                 let path = normalize_path(r"C:\Games\test.exe");
                 ui.view.as_mut().unwrap().settings.games.insert(
