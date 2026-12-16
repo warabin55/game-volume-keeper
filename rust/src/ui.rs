@@ -244,6 +244,7 @@ struct Ui {
     initial_view: Option<View>,
     apply_all_pressed: bool,
     volume_pressed: Option<VolumePress>,
+    row_pressed: Option<RowPress>,
     selected: Vec<String>,
     anchor: Option<String>,
     tab: usize,
@@ -728,6 +729,25 @@ struct VolumePress {
     tab: usize,
     value: i32,
     targets: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RowPress {
+    action: Action,
+    tab: usize,
+    selected: Vec<String>,
+    targets: Vec<(String, String)>,
+}
+
+fn release_row_press(
+    pressed: &mut Option<RowPress>,
+    captured: bool,
+    hit: Option<Action>,
+    current: Option<RowPress>,
+) -> Option<Action> {
+    let original = pressed.take()?;
+    (captured && hit == Some(original.action) && current.as_ref() == Some(&original))
+        .then_some(original.action)
 }
 
 fn finish_volume_press(
@@ -2185,7 +2205,43 @@ impl Ui {
         })
     }
 
+    fn row_press(&self, action: Action) -> Option<RowPress> {
+        if self.tab > 1 || dialogs::active() {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let mut selected = self.selected.clone();
+        selected.sort_unstable();
+        let mut targets: Vec<_> = entries(view, self.tab)
+            .into_iter()
+            .filter(|row| {
+                self.selected.contains(&row.key) && row_eligible(view, self.tab == 0, row, action)
+            })
+            .map(|row| (row.key, row.path))
+            .collect();
+        targets.sort_unstable();
+        (!targets.is_empty()).then_some(RowPress {
+            action,
+            tab: self.tab,
+            selected,
+            targets,
+        })
+    }
+
     fn finish_drag(&mut self, x: i32, y: i32) {
+        if let Some(action) = self.row_pressed.as_ref().map(|press| press.action) {
+            let captured = unsafe { GetCapture() == self.hwnd };
+            let hit = self.hit(x, y).map(|(_, action)| action);
+            let current = self.row_press(action);
+            let fire = release_row_press(&mut self.row_pressed, captured, hit, current);
+            if captured {
+                unsafe { ReleaseCapture() };
+            }
+            if let Some(action) = fire {
+                self.action(action);
+            }
+            return;
+        }
         if self.volume_pressed.is_some() {
             let captured = unsafe { GetCapture() == self.hwnd };
             let hit = self.hit(x, y).map(|(_, action)| action);
@@ -2233,6 +2289,7 @@ impl Ui {
     fn cancel_drag(&mut self) {
         self.apply_all_pressed = false;
         self.volume_pressed = None;
+        self.row_pressed = None;
         let scroll = self.scroll_drag_offset.take().is_some();
         if self.drag.take().is_some() || scroll {
             self.invalidate();
@@ -2310,6 +2367,14 @@ impl Ui {
                     unsafe { SetCapture(self.hwnd) };
                     if unsafe { GetCapture() == self.hwnd } {
                         self.volume_pressed = Some(press);
+                    }
+                }
+            }
+            Some((_, a @ (Action::Undo | Action::Measure))) => {
+                if let Some(press) = self.row_press(a) {
+                    unsafe { SetCapture(self.hwnd) };
+                    if unsafe { GetCapture() == self.hwnd } {
+                        self.row_pressed = Some(press);
                     }
                 }
             }
@@ -2677,6 +2742,10 @@ impl Ui {
                         self.apply_all_pressed,
                         self.volume_pressed.is_some(),
                     )
+                    && !self
+                        .row_pressed
+                        .as_ref()
+                        .is_some_and(|press| press.action == a)
                 {
                     self.action(a);
                 }
@@ -4214,6 +4283,7 @@ pub fn run(
             initial_view,
             apply_all_pressed: false,
             volume_pressed: None,
+            row_pressed: None,
             selected: vec![],
             anchor: None,
             tab: 0,
@@ -4344,6 +4414,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_button_down_does_not_send_audio_command() {
+        for action in [Action::Undo, Action::Measure] {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide("STATIC").as_ptr(),
+                    null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "test-only message window");
+            let (_view_tx, rx) = crate::view_mailbox::mailbox();
+            let (tx, command_rx) = std::sync::mpsc::channel();
+            let mut view = View {
+                armed: true,
+                healthy: true,
+                ..Default::default()
+            };
+            view.settings.level_setup_completed = true;
+            view.can_undo_sessions.push("session".into());
+            view.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                enabled: true,
+                active: true,
+                key: "session".into(),
+                exe_path: normalize_path(r"C:\Games\test.exe"),
+                ..Default::default()
+            });
+            let mut ui = Ui {
+                hwnd,
+                popup: null_mut(),
+                rx,
+                tx,
+                view: Some(view),
+                initial_view: None,
+                apply_all_pressed: false,
+                volume_pressed: None,
+                row_pressed: None,
+                selected: vec!["session".into()],
+                anchor: None,
+                tab: 0,
+                rule: [None, None],
+                rule_top: [0, 0],
+                displayed_rules: [Vec::new(), Vec::new()],
+                wheel_remainder: [0; 4],
+                current: 100,
+                drag: None,
+                scrollbar: None,
+                scroll_drag_offset: None,
+                slider_display: SliderDisplay::default(),
+                displayed_rows: Vec::new(),
+                painted_rows_cache: [None, None],
+                capture: None,
+                hover: None,
+                tip_visible: false,
+                autostart: false,
+                notice: String::new(),
+                recovery_notice: None,
+                update_text: String::new(),
+                background: false,
+                interactive_exit: false,
+                suppress_exit_warning: false,
+                ready: false,
+                first: true,
+                top: 0,
+                rows: 1,
+                hits: vec![(rect(0, 0, 50, 50), action)],
+                accessibility_tab_rects: [None; 3],
+                focus: None,
+                focus_row: None,
+                keys: [false; 2],
+                key_ids: [1, 2],
+                specs: Default::default(),
+                tray: false,
+                taskbar_created: 0,
+                last_popup: None,
+                foreground_feedback: None,
+                popup_trace: None,
+            };
+            assert!(
+                entries(ui.view.as_ref().unwrap(), 0)
+                    .iter()
+                    .any(|r| r.key == "session"
+                        && row_eligible(ui.view.as_ref().unwrap(), true, r, action))
+            );
+            ui.click(20, 20);
+            let down = command_rx.try_recv();
+            ui.finish_drag(80, 80);
+            let outside = command_rx.try_recv();
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            assert!(
+                matches!(down, Err(TryRecvError::Empty)),
+                "{action:?} sent on button-down: {down:?}"
+            );
+            assert!(
+                matches!(outside, Err(TryRecvError::Empty)),
+                "{action:?} sent after outside release: {outside:?}"
+            );
+        }
+    }
+
+    #[test]
     fn deferred_key_help_allows_reentrant_state_access() {
         use super::after_key_dispatch;
 
@@ -4414,6 +4596,44 @@ mod tests {
             }
         }
         assert!(keyboard_activation_allowed(Action::Tab(1), true, true));
+    }
+
+    #[test]
+    fn row_press_requires_same_button_tab_selection_and_eligible_targets() {
+        for action in [Action::Undo, Action::Measure] {
+            let press = || RowPress {
+                action,
+                tab: 0,
+                selected: vec!["session".into()],
+                targets: vec![("session".into(), "game".into())],
+            };
+            let mut other_tab = press();
+            other_tab.tab = 1;
+            let mut other_selection = press();
+            other_selection.selected.push("unverified".into());
+            let mut other_target = press();
+            other_target.targets[0].1 = "other".into();
+            for (capture, hit, current, expected) in [
+                (false, Some(action), Some(press()), None),
+                (true, None, Some(press()), None),
+                (true, Some(Action::Set), Some(press()), None),
+                (true, Some(action), None, None),
+                (true, Some(action), Some(other_tab), None),
+                (true, Some(action), Some(other_selection), None),
+                (true, Some(action), Some(other_target), None),
+                (true, Some(action), Some(press()), Some(action)),
+            ] {
+                let mut pending = Some(press());
+                assert_eq!(
+                    release_row_press(&mut pending, capture, hit, current),
+                    expected
+                );
+                assert_eq!(
+                    release_row_press(&mut pending, true, Some(action), Some(press())),
+                    None
+                );
+            }
+        }
     }
 
     #[test]

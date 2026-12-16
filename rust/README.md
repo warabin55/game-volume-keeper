@@ -18,6 +18,12 @@ cargo run --locked --manifest-path rust/Cargo.toml -- --probe
 .\rust\target\release\game-volume-keeper-rust.exe --preview
 ```
 
+配布用の実行ファイルでバージョンを確認するには、標準出力をファイルへリダイレクトします。次の例はリポジトリ直下で、リリースビルドを確認する場合です。
+
+```powershell
+Start-Process -FilePath .\rust\target\release\game-volume-keeper-rust.exe -ArgumentList '--version' -RedirectStandardOutput .\gvk-version.txt -Wait -PassThru | Select-Object ExitCode; Get-Content .\gvk-version.txt
+```
+
 ## ミキサー操作を伴う開発テスト
 
 Python 版を完全終了してから、消えても困らないテスト用ゲーム・設定で開始してください。Rust 版は制御時に Python 版と同じロックを取得するため、両方が同時にミキサーを書き換えることはありません。明示的な `--preview` 起動ではロックを共有せず、Python 版を動かしたまま画面を確認できます。引数なしの通常起動でも、この実行ファイルが Windows 自動起動に登録済みの場合は制御モードになり、共有ロックを取得します。
@@ -27,6 +33,8 @@ Python 版を完全終了してから、消えても困らないテスト用ゲ�
 ```
 
 設定ファイルは `%LOCALAPPDATA%\GameVolumeKeeper-Rust\config.json` に分けています。Python 設定の取り込みは明示操作のみで、既存の Rust 設定を上書きしません。Python 版のファイルは読み取りのみです。取り込みは Rust 版の稼働中にはできません。
+
+設定ファイルを直接編集したり、バックアップを復元したりする前に、Rust 版をタスクトレイから完全に終了してください。起動中はアプリの保存で変更が上書きされることがあります。
 
 再計測中、音声の準備や再試行を待っている間は「音声待ち」と表示します。オーバーレイの表示・状態変更・非表示理由はローカルの overlay.log に記録します（音声データは保存しません）。
 

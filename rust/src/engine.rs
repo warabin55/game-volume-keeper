@@ -350,6 +350,7 @@ struct Controller {
     // A temporary change may only be reverted while the exact mixer value is still ours.
     temporary: HashMap<String, (f32, f32, f32)>,
     applied: HashMap<String, f32>,
+    first_write_conflicts: HashMap<String, f32>,
     allowed_raise: HashMap<String, f32>,
     streams: HashMap<String, Stream>,
     retry: HashMap<String, Instant>,
@@ -440,6 +441,15 @@ fn decision_volume(original: f32, calculated: f32, manual: bool, allow_increase:
 }
 
 impl Controller {
+    // A rejected first write has an observation baseline, not a successful
+    // write. Keep those separate so Undo/restoration never claims ownership.
+    fn observed_external_volume(&self, s: &AudioSession) -> bool {
+        self.applied
+            .get(&s.key)
+            .or_else(|| self.first_write_conflicts.get(&s.key))
+            .is_some_and(|v| !same_mixer_volume(*v, s.volume))
+    }
+
     fn has_owned_effects(&self) -> bool {
         !self.temporary.is_empty() || self.mutes.owners.values().any(|owners| !owners.is_empty())
     }
@@ -1117,6 +1127,7 @@ impl Controller {
                 self.guard.clear();
                 self.baseline.clear();
                 self.applied.clear();
+                self.first_write_conflicts.clear();
                 // Bypass relinquishes ownership; do not reuse a pre-bypass checkpoint.
                 self.undo.clear();
                 self.pending_undo.clear();
@@ -1426,6 +1437,8 @@ impl Controller {
         let tracked = &self.session_devices;
         self.guard.retain(|_, (key, _)| tracked.contains_key(key));
         self.applied.retain(|k, _| tracked.contains_key(k));
+        self.first_write_conflicts
+            .retain(|k, _| tracked.contains_key(k));
         self.temporary.retain(|k, _| tracked.contains_key(k));
         self.chat_exempt.retain(|key| tracked.contains_key(key));
         self.allowed_raise.retain(|k, _| tracked.contains_key(k));
@@ -1457,6 +1470,8 @@ impl Controller {
                 );
                 self.dirty = true;
             }
+            let external_volume = self.observed_external_volume(s);
+            self.first_write_conflicts.remove(&s.key);
             if excluded(&self.cfg, &path) || !self.cfg.level_setup_completed {
                 continue;
             }
@@ -1472,12 +1487,7 @@ impl Controller {
                 self.dirty = true;
             }
             // A physical mixer adjustment outside GVK pins that user's choice.
-            if !self.cfg.bypass
-                && self
-                    .applied
-                    .get(&s.key)
-                    .is_some_and(|v| !same_mixer_volume(*v, s.volume))
-            {
+            if !self.cfg.bypass && external_volume {
                 self.temporary.remove(&s.key);
                 self.deferred_undo.remove(&s.key);
                 self.applied.remove(&s.key);
@@ -1598,6 +1608,10 @@ impl Controller {
                     self.status = e;
                 }
             }
+            if self.first_write_conflicts.contains_key(&s.key) {
+                // Apply only after a fresh observation reconciles the conflict.
+                continue;
+            }
             let temp = self
                 .temporary
                 .get(&s.key)
@@ -1677,6 +1691,9 @@ impl Controller {
                 if let Err(e) = m.volume(&s.key, s.volume, value) {
                     if matches!(e, VolumeWriteError::ExternalChange) {
                         self.release_volume_undo(&path, &s.key);
+                        if managed && !self.applied.contains_key(&s.key) {
+                            self.first_write_conflicts.insert(s.key.clone(), s.volume);
+                        }
                     }
                     self.status = e.message();
                     continue;
@@ -2606,12 +2623,10 @@ pub fn run(
             let fresh = !state.remeasure.is_empty() || !state.pending_volume_feedback.is_empty();
             let scan = ObservedScan::collect(&mut audio, fresh).and_then(|scan| {
                 let external_change = !state.cfg.bypass
-                    && scan.sessions.iter().any(|s| {
-                        state
-                            .applied
-                            .get(&s.key)
-                            .is_some_and(|v| !same_mixer_volume(*v, s.volume))
-                    });
+                    && scan
+                        .sessions
+                        .iter()
+                        .any(|s| state.observed_external_volume(s));
                 if !fresh && external_change {
                     // Re-read both the endpoints and the exact mixer observations
                     // before promoting a session edit to persistent game settings.
@@ -2816,6 +2831,46 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn first_mixer_write_conflict_preserves_external_zero() {
+        for (complete, sibling) in [(true, false), (false, false), (true, true)] {
+            let path = normalize_path(EXE);
+            let mut c = state();
+            c.cfg.games.get_mut(&path).unwrap().manual_volume = Some(0.6);
+            let mut ss = vec![session("a", false)];
+            let m = Mock::default();
+            m.external_volume_once.set(true);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert!(!c.applied.contains_key("a"));
+            assert!(m.volumes.borrow().is_empty());
+
+            ss[0].volume = 0.;
+            if sibling {
+                ss.push(session("b", false));
+            }
+            c.active_endpoint_catalog = Some(HashSet::from(["device".into()]));
+            let covered = if complete {
+                HashSet::from(["device".into()])
+            } else {
+                HashSet::new()
+            };
+            c.observe_sessions(&ss, &covered, complete);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(ss[0].volume, 0.);
+            if complete && !sibling {
+                assert_eq!(c.cfg.games[&path].manual_volume, Some(0.));
+                assert!(m.volumes.borrow().is_empty());
+            } else {
+                assert_eq!(c.cfg.games[&path].manual_volume, Some(0.6));
+                assert_eq!(c.session_override.get("a"), Some(&0.));
+                assert_eq!(
+                    m.volumes.borrow().as_slice(),
+                    if sibling { &[0.6][..] } else { &[] }
+                );
+            }
+        }
+    }
+
     #[test]
     fn undo_compare_mismatch_releases_only_the_changed_session() {
         let path = normalize_path(EXE);
