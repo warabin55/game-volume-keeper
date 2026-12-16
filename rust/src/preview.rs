@@ -188,7 +188,7 @@ impl Renderer {
     fn render(&mut self, scene: &Scene, target: f32, pcm: &mut Pcm) {
         let gain = scene.gain(target);
         let old = self.last.replace(gain).unwrap_or(gain);
-        for (i, frame) in pcm.chunks_exact_mut(2).enumerate() {
+        for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let g = old + (gain - old) * i as f64 / (BLOCK - 1) as f64;
             for (x, &s) in frame.iter_mut().zip(&scene.pcm[self.cursor..]) {
                 *x = (s as f64 * g * 32767.).round_ties_even() as i16;
