@@ -1135,18 +1135,43 @@ fn remembered_removals<'a>(rows: &'a [Entry], selected: &[String]) -> Vec<&'a En
         .collect()
 }
 
+fn local_target_path(path: &str) -> String {
+    let mut text = String::new();
+    for (index, ch) in path.chars().enumerate() {
+        if index != 0 && index % 56 == 0 {
+            text.push_str("\n    ");
+        }
+        // Valid Windows paths cannot contain ASCII control characters. Keep
+        // malformed imported values from impersonating a second target.
+        if ch.is_control() {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 fn removal_question(rows: &[&Entry]) -> String {
     let names = rows
         .iter()
         .take(4)
         .map(|row| {
-            format!(
-                "・{}",
-                row.cells
-                    .first()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&row.path)
-            )
+            let name = row
+                .cells
+                .first()
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    name.chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if name.is_empty() {
+                format!("・{}", local_target_path(&row.path))
+            } else {
+                format!("・{name}\n    {}", local_target_path(&row.path))
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -2628,6 +2653,10 @@ impl Ui {
                                 .zip(&row.cells)
                                 .map(|(label, value)| format!("{label}：{value}")),
                         )
+                        .chain(std::iter::once(format!(
+                            "実行ファイル：{}",
+                            local_target_path(&row.path)
+                        )))
                         .collect::<Vec<_>>()
                         .join("\n")
                     }
@@ -5405,6 +5434,27 @@ mod tests {
             question.contains("2 件") && question.contains("Second") && question.contains("Third")
         );
         assert!(!question.contains("First") && !question.contains("Missing"));
+    }
+
+    #[test]
+    fn same_name_removal_targets_show_the_full_selected_path() {
+        let mut first = sample_game("Game.exe", true, false);
+        let mut second = sample_game("Game.exe", true, false);
+        first.path = r"c:\first\game.exe".into();
+        second.path = r"c:\second\game.exe".into();
+        second.key = second.path.clone();
+        let selected = vec![second.key.clone()];
+        let rows = [first, second];
+        let pending = remembered_removals(&rows, &selected);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].path, rows[1].path);
+        let question = removal_question(&pending);
+        assert!(question.contains("Game.exe"));
+        assert!(question.contains(&rows[1].path));
+        assert!(!question.contains(&rows[0].path));
+        let long = format!(r"c:\{}\game.exe", "長".repeat(130));
+        assert_eq!(local_target_path(&long).replace("\n    ", ""), long);
+        assert!(!local_target_path("a\nb").contains('\n'));
     }
 
     #[test]

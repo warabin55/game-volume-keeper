@@ -1805,8 +1805,7 @@ impl Controller {
             }
             // Incomplete session enumeration can hide a sibling even when the
             // selected exact session and its capture are safe to operate on.
-            let session_only =
-                c.session_only || self.session_only_scope(&c.path, &key, ss, complete_inventory);
+            c.session_only |= self.session_only_scope(&c.path, &key, ss, complete_inventory);
             let duck = self.chat && !self.chat_exempt.contains(&key);
             let actual = if duck {
                 ducked_volume(c.volume, self.cfg.chat_factor, self.cfg.min_volume)
@@ -1849,7 +1848,7 @@ impl Controller {
                 continue;
             }
             self.session_loudness.insert(key.clone(), c.lufs);
-            if session_only {
+            if c.session_only {
                 self.session_override.insert(key.clone(), c.volume);
             } else {
                 self.session_override.remove(&key);
@@ -1890,12 +1889,18 @@ impl Controller {
             }
             self.applied.insert(key, actual);
             ss[i].volume = actual;
-            self.reasons.insert(c.path, "再計測完了".into());
+            let scope = if c.session_only {
+                "この再生セッションのみ"
+            } else {
+                "ゲームの記憶音量に保存"
+            };
+            self.reasons
+                .insert(c.path, format!("再計測完了（{scope}）"));
             self.result_feedback(
                 c.pid,
                 c.hotkey,
                 format!(
-                    "再計測完了：基準 {:.0}%（{:.1} LUFS）",
+                    "再計測完了（{scope}）：基準 {:.0}%（{:.1} LUFS）",
                     c.volume * 100.,
                     c.lufs
                 ),
@@ -5212,6 +5217,70 @@ mod tests {
                 c.apply(&m, &mut ss, &fg(), false);
                 assert_eq!(*m.volumes.borrow(), vec![0.2]);
                 assert_eq!(ss[1].volume, 0.8);
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_retry_cannot_broaden_after_partial_inventory_or_sibling() {
+        for (first_complete, sibling, session_only) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut c = state();
+            let p = normalize_path(EXE);
+            let a = session("a", false);
+            let mut b = session("b", false);
+            b.pid += 1;
+            c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(a.volume);
+            c.pending_volume_feedback.insert(
+                a.key.clone(),
+                ScopedCandidate {
+                    path: p.clone(),
+                    pid: a.pid,
+                    session_only: false,
+                    volume: 0.2,
+                    expected: a.volume,
+                    lufs: -20.,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reported: false,
+                    hotkey: false,
+                },
+            );
+            let m = Mock::default();
+            m.fail_volume_once.set(true);
+            let mut ss = vec![a];
+            if sibling {
+                ss.push(b);
+            }
+            c.confirm_scoped_results(&m, &mut ss, first_complete);
+            assert!(c.pending_volume_feedback.contains_key("a"));
+            assert_eq!(c.cfg.games[&p].manual_volume, Some(0.8));
+            assert_eq!(ss[0].volume, 0.8);
+            ss.truncate(1);
+            c.confirm_scoped_results(&m, &mut ss, true);
+            assert_eq!(ss[0].volume, 0.2);
+            assert_eq!(*m.volumes.borrow(), vec![0.2]);
+            assert!(!c.pending_volume_feedback.contains_key("a"));
+            assert!(c.status.contains(if session_only {
+                "この再生セッションのみ"
+            } else {
+                "ゲームの記憶音量に保存"
+            }));
+            let g = &c.cfg.games[&p];
+            if session_only {
+                assert_eq!(c.session_override.get("a"), Some(&0.2));
+                assert_eq!(
+                    (g.manual_volume, g.fixed_volume, g.measured_lufs),
+                    (Some(0.8), None, None)
+                );
+            } else {
+                assert!(!c.session_override.contains_key("a"));
+                assert_eq!(
+                    (g.manual_volume, g.fixed_volume, g.measured_lufs),
+                    (None, Some(0.2), Some(-20.))
+                );
             }
         }
     }

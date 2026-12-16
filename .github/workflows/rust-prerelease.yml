@@ -40,6 +40,9 @@ jobs:
           Copy-Item target/release/game-volume-keeper-rust.exe out/GameVolumeKeeper-Rust.exe
           $digest = (Get-FileHash -Algorithm SHA256 out/GameVolumeKeeper-Rust.exe).Hash
           "$digest  GameVolumeKeeper-Rust.exe" | Set-Content -Encoding ascii out/GameVolumeKeeper-Rust.exe.sha256
+      - name: Smoke-test the packaged executable
+        shell: pwsh
+        run: ../.github/scripts/test-rust-release-exe.ps1 -Executable out/GameVolumeKeeper-Rust.exe
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
