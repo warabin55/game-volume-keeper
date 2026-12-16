@@ -678,7 +678,11 @@ impl Controller {
             Command::CompleteTutorial => self.cfg.tutorial_completed = true,
             Command::CompleteLevelSetup => self.cfg.level_setup_completed = true,
             Command::SaveStartupChoice => {}
-            Command::ToggleAutoDetect => self.cfg.auto_detect_dirs = !self.cfg.auto_detect_dirs,
+            Command::ToggleAutoDetect => {
+                self.cfg.auto_detect_dirs = !self.cfg.auto_detect_dirs;
+                // Do not classify new games from an older Epic inventory while rescanning.
+                self.epic_exes.clear();
+            }
             Command::AddDir(dir) => self.add_dir(dir),
             Command::RemoveDir(dir) => {
                 let d = normalize_path(dir);
@@ -4300,6 +4304,40 @@ mod tests {
             assert_eq!(c.cfg.games.contains_key(&normalize_path(path)), expected);
             assert!(c.cfg.game_dirs.is_empty());
         }
+    }
+
+    #[test]
+    fn epic_reenable_never_registers_from_the_previous_cache() {
+        let old = r"C:\EpicOld\Old.exe";
+        let fresh = r"C:\EpicNew\Fresh.exe";
+        let saved = r"C:\EpicOld\Saved.exe";
+        let manual = r"C:\ManuallyAdded\Manual.exe";
+        let mut c = state();
+        c.cfg.auto_detect_dirs = true;
+        c.cfg.game_dirs = vec![r"C:\ManuallyAdded".into()];
+        c.cfg.games.clear();
+        c.cfg
+            .games
+            .insert(normalize_path(saved), GameSettings::default());
+        c.epic_exes = [normalize_path(old), normalize_path(saved)].into();
+        let mut old_session = session("old-epic", false);
+        old_session.exe_path = old.into();
+        let mut manual_session = session("manual", false);
+        manual_session.exe_path = manual.into();
+        let mut fresh_session = session("fresh-epic", false);
+        fresh_session.exe_path = fresh.into();
+
+        c.change(Command::ToggleAutoDetect, &[]);
+        c.change(Command::ToggleAutoDetect, &[]);
+        c.scanned(&[old_session.clone(), manual_session]);
+        assert!(!c.cfg.games.contains_key(&normalize_path(old)));
+        assert!(c.cfg.games.contains_key(&normalize_path(saved)));
+        assert!(c.cfg.games.contains_key(&normalize_path(manual)));
+
+        c.epic_exes = [normalize_path(fresh)].into();
+        c.scanned(&[old_session, fresh_session]);
+        assert!(!c.cfg.games.contains_key(&normalize_path(old)));
+        assert!(c.cfg.games.contains_key(&normalize_path(fresh)));
     }
 
     #[test]

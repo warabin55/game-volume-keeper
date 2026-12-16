@@ -26,8 +26,17 @@ const YELLOW: u32 = 0x0b9ef5;
 const ROW: i32 = 32;
 const COMPACT_WIDTH: i32 = 944;
 const COMPACT_HEIGHT: i32 = 530;
-const FIRST: i32 = 347;
-const AUTO_INCREASE_CHECK: (i32, i32, i32) = (35, 205, 253);
+const SETTINGS_TOP: i32 = 58;
+const SETTINGS_BOTTOM: i32 = 222;
+const SETTINGS_OPTIONS_Y: i32 = 162;
+const TAB_TOP: i32 = SETTINGS_BOTTOM + 4;
+const TAB_HEIGHT: i32 = 36;
+const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT;
+const RULE_HEADER: i32 = LIST_TOP + 7;
+const RULE_FIRST: i32 = LIST_TOP + 38;
+const RULE_BOTTOM_MARGIN: i32 = 80;
+const FIRST: i32 = LIST_TOP + 45;
+const AUTO_INCREASE_CHECK: (i32, i32, i32) = (35, SETTINGS_OPTIONS_Y, 253);
 use crate::{config::normalize_path, dialogs, startup, update};
 use std::time::{Duration, Instant};
 fn wide(s: &str) -> Vec<u16> {
@@ -35,6 +44,19 @@ fn wide(s: &str) -> Vec<u16> {
 }
 fn visible_rows(height: i32) -> usize {
     ((height - FIRST - 109) / ROW).max(1) as usize
+}
+fn rule_visible_rows(height: i32) -> usize {
+    ((height - RULE_FIRST - RULE_BOTTOM_MARGIN) / ROW).max(1) as usize
+}
+#[cfg(test)]
+#[test]
+fn compact_settings_leave_room_for_game_and_rule_rows() {
+    assert_eq!(visible_rows(COMPACT_HEIGHT), 3);
+    assert_eq!(rule_visible_rows(COMPACT_HEIGHT), 4);
+    for h in [COMPACT_HEIGHT, 675] {
+        assert!(FIRST + visible_rows(h) as i32 * ROW <= h - 106);
+        assert!(RULE_FIRST + rule_visible_rows(h) as i32 * ROW <= h - RULE_BOTTOM_MARGIN);
+    }
 }
 fn percentage(v: f32) -> i32 {
     (v.clamp(0.0, 1.0) * 100.0).round() as i32
@@ -920,6 +942,39 @@ fn visible_rule_selection<'a>(
     selected.filter(|key| {
         painted.iter().any(|item| item == key) && current.iter().any(|item| item == key)
     })
+}
+
+fn display_notice<'a>(
+    notice: &'a str,
+    recovery: Option<&'a str>,
+    fallback: &'a str,
+) -> (&'a str, bool) {
+    if !notice.is_empty() {
+        (notice, false)
+    } else if let Some(recovery) = recovery {
+        (recovery, true)
+    } else {
+        (fallback, false)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn current_operation_notice_takes_priority_over_update_recovery() {
+    let recovery = Some("旧版に戻しました");
+    assert_eq!(
+        display_notice("登録できません", recovery, "計測不可"),
+        ("登録できません", false)
+    );
+    assert_eq!(
+        display_notice("", recovery, "計測不可"),
+        ("旧版に戻しました", true)
+    );
+    assert_eq!(
+        display_notice("保存できません", None, "計測不可"),
+        ("保存できません", false)
+    );
+    assert_eq!(display_notice("", None, "計測不可"), ("計測不可", false));
 }
 
 fn removal_help(kind: &str, selected: Option<&str>) -> String {
@@ -1847,8 +1902,20 @@ impl Ui {
             Bypass,
             armed,
         );
-        d.fill(18, 58, w - 36, 204, PANEL);
-        d.fill(19, 59, w - 38, 202, CARD);
+        d.fill(
+            18,
+            SETTINGS_TOP,
+            w - 36,
+            SETTINGS_BOTTOM - SETTINGS_TOP,
+            PANEL,
+        );
+        d.fill(
+            19,
+            SETTINGS_TOP + 1,
+            w - 38,
+            SETTINGS_BOTTOM - SETTINGS_TOP - 2,
+            CARD,
+        );
         c.label(c.area(35, 69, 108, 30), "基本設定", FG, true, false);
         let (upd, lbl, can, action) = update_state();
         let measure_notice = if self.tab != 2 && armed && !self.selected.is_empty() {
@@ -1864,22 +1931,17 @@ impl Ui {
         } else {
             None
         };
+        let (notice, is_recovery) = display_notice(
+            &self.notice,
+            self.recovery_notice.as_deref(),
+            measure_notice.unwrap_or(&upd),
+        );
         d.text(
             145,
             69,
             w - 330,
-            if let Some(recovery) = &self.recovery_notice {
-                recovery
-            } else if self.notice.is_empty() {
-                measure_notice.unwrap_or(&upd)
-            } else {
-                &self.notice
-            },
-            if self.recovery_notice.is_some() {
-                YELLOW
-            } else {
-                DIM
-            },
+            notice,
+            if is_recovery { YELLOW } else { DIM },
         );
         d.btn(w - 178, 69, 143, &lbl, action, can);
         let k = w - 415;
@@ -1922,28 +1984,35 @@ impl Ui {
             true,
         );
         c.label(
-            c.area(35, 234, w - 470, 22),
-            "変更は自動保存  ·  Backspace / Esc でホットキー解除  ·  F1 キー操作",
+            c.area(35, SETTINGS_OPTIONS_Y + 34, w - 70, 22),
+            "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
             DIM,
             false,
             false,
         );
         d.check(
             w - 438,
-            207,
+            SETTINGS_OPTIONS_Y,
             202,
             "Windows 起動時に自動起動",
             Startup,
             self.autostart,
             armed,
         );
-        d.btn(w - 231, 207, 196, "全ゲームへ適用（固定解除）", All, armed);
+        d.btn(
+            w - 231,
+            SETTINGS_OPTIONS_Y,
+            196,
+            "全ゲームへ適用（固定解除）",
+            All,
+            armed,
+        );
         for (i, x, b, t) in [
             (0, 18, 158, crate::accessibility::label(0)),
             (1, 176, 158, crate::accessibility::label(1)),
             (2, 334, 188, crate::accessibility::label(2)),
         ] {
-            let r = c.area(x, 266, b, 36);
+            let r = c.area(x, TAB_TOP, b, TAB_HEIGHT);
             c.fill(
                 r,
                 if self.tab == i {
@@ -1959,7 +2028,7 @@ impl Ui {
             d.hits.push((r, Tab(i)));
             self.accessibility_tab_rects[i] = Some(r);
         }
-        d.fill(18, 302, w - 36, h - 318, CARD);
+        d.fill(18, LIST_TOP, w - 36, h - LIST_TOP - 16, CARD);
         self.rows = visible_rows(h);
         if self.tab == 2 {
             for (i, items) in [&cfg.game_dirs, &cfg.exclude_exes].into_iter().enumerate() {
@@ -1967,7 +2036,7 @@ impl Ui {
                 let x = 30 + i as i32 * (b + 14);
                 d.text(
                     x + 6,
-                    309,
+                    RULE_HEADER,
                     b - 12,
                     if i == 0 {
                         "自動検出するゲームフォルダ"
@@ -1976,12 +2045,12 @@ impl Ui {
                     },
                     FG,
                 );
-                d.fill(x, 340, b, h - 420, BG);
-                let n = ((h - 420) / ROW).max(1) as usize;
+                d.fill(x, RULE_FIRST, b, h - RULE_FIRST - RULE_BOTTOM_MARGIN, BG);
+                let n = rule_visible_rows(h);
                 self.rule_top[i] = self.rule_top[i].min(items.len().saturating_sub(n));
                 self.displayed_rules[i].clear();
                 for (j, s) in items.iter().enumerate().skip(self.rule_top[i]).take(n) {
-                    let y = 340 + (j - self.rule_top[i]) as i32 * ROW;
+                    let y = RULE_FIRST + (j - self.rule_top[i]) as i32 * ROW;
                     let r = c.area(x, y, b, ROW);
                     if self.rule[i].as_ref() == Some(s) {
                         c.fill(r, 0x834d28, 0)
@@ -2018,7 +2087,7 @@ impl Ui {
                 if i == 0 {
                     d.check(
                         x + 170,
-                        309,
+                        RULE_HEADER,
                         b - 173,
                         "自動検出を有効",
                         AutoDirs,
@@ -2925,7 +2994,12 @@ impl Ui {
             })
             .filter(|s| !s.is_empty());
         let help = "Tab / Shift+Tab：移動\n矢印：タブ・一覧・スライダーを操作\nEnter / Space：実行・選択\nShift+F10：ゲーム一覧のメニュー";
-        detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"))
+        let mut help = detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"));
+        if let Some(recovery) = &self.recovery_notice {
+            help.push_str("\n\n更新からの復旧：");
+            help.push_str(recovery);
+        }
+        help
     }
 
     fn pointer_drag_active(&self) -> bool {
@@ -6177,6 +6251,6 @@ mod tests {
         assert_eq!(percentage(0.259), 26);
         assert_eq!(percentage(1.02), 100);
         assert_eq!(scaled(520, 144), 780);
-        assert_eq!(visible_rows(675), 6);
+        assert_eq!(visible_rows(675), 8);
     }
 }

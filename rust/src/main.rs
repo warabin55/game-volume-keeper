@@ -200,16 +200,15 @@ mod app {
         }
     }
 
-    pub fn launch() -> Result<(), String> {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if let Some(result) = update_install::dispatch(&args) {
+    pub fn launch(args: &[OsString]) -> Result<(), String> {
+        if let Some(result) = update_install::dispatch(args) {
             return result;
         }
         if args.len() == 1 && args[0] == "--version" {
             println!("GameVolumeKeeper Rust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        if args.len() == 1 && args[0] == "--probe" {
+        if super::is_probe(args) {
             let mut backend = audio::AudioBackend::new()?;
             let (sessions, covered) = backend.scan_with_coverage()?;
             let catalog = backend.authoritative_active_endpoint_ids();
@@ -230,14 +229,14 @@ mod app {
         if update_install::competing_launch().map_err(|e| e.to_string())? {
             return Ok(());
         }
-        let flags = launch_flags(&args)?;
+        let flags = launch_flags(args)?;
         if flags.provisional != update_install::is_provisional() {
             return Err("Invalid provisional update restart".into());
         }
         let mut interactive_exit = false;
         let mut suppress_exit_warning = false;
         let result = launch_ui(
-            &args,
+            args,
             &flags,
             &mut interactive_exit,
             &mut suppress_exit_warning,
@@ -481,16 +480,61 @@ mod app {
     }
 }
 
+#[cfg(windows)]
+fn is_probe(args: &[std::ffi::OsString]) -> bool {
+    args.len() == 1 && args[0] == "--probe"
+}
+
+#[cfg(windows)]
+fn write_launch_error(
+    config_path: &std::path::Path,
+    args: &[std::ffi::OsString],
+    error: &str,
+) -> std::io::Result<()> {
+    let path = config_path.with_file_name(if is_probe(args) {
+        "probe-error.log"
+    } else {
+        "run-error.log"
+    });
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, error)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn failed_probe_preserves_launch_diagnostics() {
+    let dir = std::env::temp_dir().join(format!(
+        "gvk-probe-log-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.json");
+    write_launch_error(&config, &[], "original startup error").unwrap();
+    write_launch_error(&config, &["--probe".into()], "probe error").unwrap();
+    let launch = std::fs::read_to_string(dir.join("run-error.log"));
+    let probe = std::fs::read_to_string(dir.join("probe-error.log"));
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(launch.unwrap(), "original startup error");
+    assert_eq!(probe.unwrap(), "probe error");
+}
+
 fn main() {
     #[cfg(windows)]
-    if let Err(err) = app::launch() {
-        eprintln!("{err}");
-        let path = config::default_path().with_file_name("run-error.log");
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if let Err(err) = app::launch(&args) {
+            eprintln!("{err}");
+            if let Err(log_error) = write_launch_error(&config::default_path(), &args, &err) {
+                eprintln!("Could not write the diagnostic log: {log_error}");
+            }
+            std::process::exit(1);
         }
-        let _ = std::fs::write(path, &err);
-        std::process::exit(1);
     }
 
     #[cfg(not(windows))]
