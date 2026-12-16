@@ -35,6 +35,9 @@ const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT;
 const RULE_HEADER: i32 = LIST_TOP + 7;
 const RULE_FIRST: i32 = LIST_TOP + 38;
 const RULE_BOTTOM_MARGIN: i32 = 80;
+const RULE_LEFT: i32 = 30;
+const RULE_BUTTON_BOTTOM: i32 = 68;
+const ADD_RULE_WIDTH: i32 = 112;
 const FIRST: i32 = LIST_TOP + 45;
 const AUTO_INCREASE_CHECK: (i32, i32, i32) = (35, SETTINGS_OPTIONS_Y, 253);
 use crate::{config::normalize_path, dialogs, startup, update};
@@ -1915,8 +1918,7 @@ impl Ui {
             rect(check_x, check_y, check_width, 30),
             rect(30, h - 95, 73, 30),
             rect(279, h - 95, 152, 30),
-            rect(214, h - 68, 177, 30),
-            rect(w - 45, -32, 45, 32),
+            rect(RULE_LEFT, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, 30),
         ];
         let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         dialogs::anchors(&anchors.map(|r| RECT {
@@ -2170,7 +2172,7 @@ impl Ui {
         if self.tab == 2 {
             for (i, items) in [&cfg.game_dirs, &cfg.exclude_exes].into_iter().enumerate() {
                 let b = (w - 74) / 2;
-                let x = 30 + i as i32 * (b + 14);
+                let x = RULE_LEFT + i as i32 * (b + 14);
                 d.text(
                     x + 6,
                     RULE_HEADER,
@@ -2198,8 +2200,8 @@ impl Ui {
                 }
                 d.btn(
                     x,
-                    h - 68,
-                    112,
+                    h - RULE_BUTTON_BOTTOM,
+                    ADD_RULE_WIDTH,
                     if i == 0 {
                         "フォルダ追加"
                     } else {

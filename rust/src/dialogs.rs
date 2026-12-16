@@ -27,14 +27,13 @@ const DIM: u32 = 0xc2afaa;
 const BLUE: u32 = 0xde6734;
 const LIGHT: u32 = 0xffb388;
 const PANEL: u32 = 0x453c36;
-const GUIDE_STEPS: usize = 6;
+const GUIDE_STEPS: usize = 5;
 const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
     "自動で音量を上げるか選ぶ",
     "ゲーム音を再計測する",
     "裏画面のゲームだけ消音する",
-    "ゲームの対象フォルダを選ぶ",
-    "× で閉じ方を選ぶ",
+    "自動検出されないゲームを追加する",
 ];
 
 fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
@@ -48,8 +47,7 @@ fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
     "「自動調整で音量アップを許可」は初期値OFFです。ONにすると、無音は除き、小さい音が続いたときに少しずつ上げます。上限は100%です。".into(),
     format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。手動固定は再計測するまで維持されます。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
-    "Steam などのゲームは起動時に自動検出します。移動や追加後は「自動検出を有効」を一度オフにしてからオンにします。ほかのゲームは「フォルダ追加」で登録できます。".into(),
-    "「トレイに最小化」で音量調整を続けるか、「アプリを終了」で停止します。どちらの場合も、次回の Windows 起動時に自動起動するかを選べます。".into(),
+    "自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。".into(),
     ]
 }
 
@@ -1159,7 +1157,7 @@ mod tests {
     #[test]
     fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
         let text = steps("");
-        assert_eq!(text.len(), 6);
+        assert_eq!(text.len(), 5);
         assert!(text[0].contains("目標を超える音だけ下げ"));
         assert!(!text[0].contains("音量アップを許可"));
         assert!(text[1].contains("「自動調整で音量アップを許可」は初期値OFF"));
@@ -1168,7 +1166,7 @@ mod tests {
         assert!(text[2].contains("手動固定は再計測するまで維持"));
         assert_eq!(
             (0..GUIDE_STEPS).map(guide_tab).collect::<Vec<_>>(),
-            [Some(0), Some(0), Some(0), Some(0), Some(2), None],
+            [Some(0), Some(0), Some(0), Some(0), Some(2)],
         );
     }
 
@@ -1250,6 +1248,9 @@ mod tests {
             *step = GUIDE_STEPS - 1;
         }
         assert_eq!(w.buttons()[0].3, "完了");
+        assert!(w.help_text().contains("チュートリアル 5 / 5"));
+        assert!(w.help_text().contains("フォルダ追加"));
+        assert!(!w.help_text().contains("トレイに最小化"));
         assert!(w.help_text().contains("現在の項目：完了"));
         assert!(matches!(w.activate(2), Effect::None));
         assert!(matches!(w.page, Page::Guide { step, .. } if step == GUIDE_STEPS - 2));
