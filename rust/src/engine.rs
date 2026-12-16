@@ -745,7 +745,7 @@ impl Controller {
                         self.relinquish_raise_for_game(&path, ss);
                     }
                 } else {
-                    self.cfg.exclude_exes.retain(|s| normalize_path(s) != path);
+                    self.cfg.exclude_exes.retain(|s| s != value);
                 }
             }
             _ => return false,
@@ -5072,7 +5072,7 @@ mod tests {
         c.scanned(&ss);
         assert!(c.cfg.games.contains_key(&p));
         assert!(excluded(&c.cfg, &p));
-        c.change(Command::RemoveIgnore("EXAMPLE.exe".into()), &ss);
+        c.change(Command::RemoveIgnore("example.exe".into()), &ss);
         c.scanned(&ss);
         assert!(c.cfg.games.contains_key(&p));
         c.change(Command::RemoveDir("C:/GVKTest".into()), &ss);
@@ -6456,17 +6456,35 @@ mod tests {
     fn removing_builtin_system_exclusion_does_not_require_exe_extension() {
         let mut c = state();
         c.cfg.exclude_exes = vec!["system".into(), "test.exe".into()];
-        c.change(Command::RemoveIgnore("SYSTEM".into()), &[]);
+        c.change(Command::RemoveIgnore("system".into()), &[]);
         assert_eq!(c.cfg.exclude_exes, vec!["test.exe"]);
         c.change(Command::AddIgnore("system".into()), &[]);
         assert_eq!(c.cfg.exclude_exes, vec!["test.exe"]);
     }
 
     #[test]
-    fn removing_an_exclusion_only_removes_exact_normalized_rule() {
+    fn removes_only_selected_exclusion_spelling_after_reload() {
+        let first = r"C:\One\Game.exe";
+        let second = "c:/one/game.exe";
+        let mut c = state();
+        c.cfg.exclude_exes = vec![first.into(), second.into()];
+        let path = config::fixture_dir("exclude-spelling").join("config.json");
+        config::save(&path, &c.cfg).unwrap();
+        c.cfg = config::load(&path).unwrap();
+        c.change(Command::RemoveIgnore(first.into()), &[]);
+        config::save(&path, &c.cfg).unwrap();
+        c.cfg = config::load(&path).unwrap();
+        assert_eq!(c.cfg.exclude_exes, vec![second]);
+        assert!(excluded(&c.cfg, &normalize_path(first)));
+        c.change(Command::RemoveIgnore(second.into()), &[]);
+        assert!(!excluded(&c.cfg, &normalize_path(first)));
+    }
+
+    #[test]
+    fn removing_an_exclusion_keeps_the_same_basename_rule() {
         let mut c = state();
         c.cfg.exclude_exes = vec![EXE.into(), "example.exe".into()];
-        c.change(Command::RemoveIgnore(EXE.to_ascii_uppercase()), &[]);
+        c.change(Command::RemoveIgnore(EXE.into()), &[]);
         assert_eq!(c.cfg.exclude_exes, vec!["example.exe"]);
     }
 

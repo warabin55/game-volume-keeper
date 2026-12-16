@@ -1674,6 +1674,7 @@ fn other_exclusion_paths(v: &View, paths: &[String], change: ExclusionChange) ->
     fn basename(path: &str) -> &str {
         path.rsplit('\\').next().unwrap_or_default()
     }
+    let raw_paths = paths;
     let paths: BTreeSet<_> = paths.iter().map(|p| normalize_path(p)).collect();
     let names: BTreeSet<_> = paths.iter().map(|p| basename(p)).collect();
     let before: BTreeSet<_> = v
@@ -1693,7 +1694,15 @@ fn other_exclusion_paths(v: &View, paths: &[String], change: ExclusionChange) ->
         ExclusionChange::ReAdd => {
             after.retain(|r| !paths.contains(r) && !names.contains(r.as_str()))
         }
-        ExclusionChange::RemoveRule => after.retain(|r| !paths.contains(r)),
+        ExclusionChange::RemoveRule => {
+            after = v
+                .settings
+                .exclude_exes
+                .iter()
+                .filter(|rule| !raw_paths.contains(rule))
+                .map(|rule| normalize_path(rule))
+                .collect();
+        }
     }
     let is_excluded =
         |rules: &BTreeSet<String>, p: &str| rules.contains(p) || rules.contains(basename(p));
@@ -2743,7 +2752,11 @@ impl Ui {
             }
             Some((
                 _,
-                a @ (Action::Undo | Action::Measure | Action::DelDir | Action::DelIgnore),
+                a @ (Action::Undo
+                | Action::Measure
+                | Action::Unlock
+                | Action::DelDir
+                | Action::DelIgnore),
             )) => {
                 if let Some(press) = self.row_press(a) {
                     unsafe { SetCapture(self.hwnd) };
@@ -5002,6 +5015,7 @@ mod tests {
     #[test]
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
+            Action::Unlock,
             Action::Undo,
             Action::Measure,
             Action::DelDir,
@@ -5107,6 +5121,49 @@ mod tests {
                 foreground_feedback: None,
                 popup_trace: None,
             };
+            if action == Action::Unlock {
+                let path = normalize_path(r"C:\Games\test.exe");
+                ui.view.as_mut().unwrap().settings.games.insert(
+                    path.clone(),
+                    crate::config::GameSettings {
+                        enabled: true,
+                        manual_volume: Some(0.0),
+                        ..Default::default()
+                    },
+                );
+                ui.tab = 1;
+                ui.selected = vec![path.clone()];
+                for mode in 0..4 {
+                    ui.click(20, 20);
+                    assert!(
+                        matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                        "Unlock executed on button-down"
+                    );
+                    ui.key(u32::from(VK_RETURN), &mut None);
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                    if mode == 1 {
+                        ui.selected.clear();
+                    } else if mode == 2 {
+                        ui.cancel_drag();
+                        unsafe { ReleaseCapture() };
+                    }
+                    let x = if mode == 0 { 80 } else { 20 };
+                    ui.finish_drag(x, x);
+                    if mode == 3 {
+                        assert!(
+                            matches!(command_rx.try_recv(), Ok(Command::Unlock(p)) if p == path)
+                        );
+                    }
+                    ui.finish_drag(20, 20);
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                    ui.selected = vec![path.clone()];
+                }
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(matches!(command_rx.try_recv(), Ok(Command::Unlock(p)) if p == path));
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                unsafe { DestroyWindow(hwnd) };
+                continue;
+            }
             if action == Action::DelDir {
                 for (from, key, expected) in [
                     (0, VK_HOME, 0),
@@ -5980,6 +6037,10 @@ mod tests {
         assert_eq!(
             other_exclusion_paths(&v, &["foo.exe".into()], ExclusionChange::RemoveRule),
             vec![b.clone()]
+        );
+        v.settings.exclude_exes.push("FOO.EXE".into());
+        assert!(
+            other_exclusion_paths(&v, &["foo.exe".into()], ExclusionChange::RemoveRule).is_empty()
         );
         v.settings.exclude_exes.push(b);
         assert!(other_exclusion_paths(&v, &[a], ExclusionChange::ReAdd).is_empty());
