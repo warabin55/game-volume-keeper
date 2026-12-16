@@ -1563,9 +1563,13 @@ impl Controller {
         }
     }
     fn release_volume_undo(&mut self, path: &str, key: &str) {
+        self.temporary.remove(key);
+        self.release_undo_checkpoint(path, key);
+    }
+
+    fn release_undo_checkpoint(&mut self, path: &str, key: &str) {
         self.pending_undo.remove(key);
         self.deferred_undo.remove(key);
-        self.temporary.remove(key);
         if let Some(entries) = self.undo.get_mut(path) {
             entries.remove(key);
         }
@@ -2506,6 +2510,32 @@ impl ObservedScan {
     }
 }
 
+fn refresh_external_observation(
+    scan: ObservedScan,
+    state: &mut Controller,
+    refresh: impl FnOnce() -> Result<ObservedScan, String>,
+) -> Result<ObservedScan, String> {
+    if !scan.fresh_catalog
+        && !state.cfg.bypass
+        && scan
+            .sessions
+            .iter()
+            .any(|s| state.observed_external_volume(s))
+    {
+        // Revoke exact Undo ownership on observed evidence, even if refresh
+        // fails or the level returns to its previous value before refresh.
+        for s in scan.sessions.iter().filter(|s| controllable(s)) {
+            if state.observed_external_volume(s) {
+                state.release_undo_checkpoint(&normalize_path(&s.exe_path), &s.key);
+            }
+        }
+        // Persistent game settings require fresh inventory and mixer values.
+        refresh()
+    } else {
+        Ok(scan)
+    }
+}
+
 fn observe_scan(
     scan: Result<ObservedScan, String>,
     state: &mut Controller,
@@ -2661,18 +2691,9 @@ pub fn run(
             // An output can still start between this scan and the end of capture.
             let fresh = !state.remeasure.is_empty() || !state.pending_volume_feedback.is_empty();
             let scan = ObservedScan::collect(&mut audio, fresh).and_then(|scan| {
-                let external_change = !state.cfg.bypass
-                    && scan
-                        .sessions
-                        .iter()
-                        .any(|s| state.observed_external_volume(s));
-                if !fresh && external_change {
-                    // Re-read both the endpoints and the exact mixer observations
-                    // before promoting a session edit to persistent game settings.
+                refresh_external_observation(scan, &mut state, || {
                     ObservedScan::collect(&mut audio, true)
-                } else {
-                    Ok(scan)
-                }
+                })
             });
             if let Some((observed, confirmed)) = observe_scan(scan, &mut state) {
                 sessions = observed;
@@ -2901,6 +2922,61 @@ mod tests {
                     if sibling { &[0.6][..] } else { &[] }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn observed_external_change_revokes_exact_undo_before_inventory_refresh() {
+        assert_observed_external_change_revokes_exact_undo(false);
+    }
+
+    #[test]
+    fn observed_external_change_revokes_exact_undo_when_inventory_refresh_fails() {
+        assert_observed_external_change_revokes_exact_undo(true);
+    }
+
+    fn assert_observed_external_change_revokes_exact_undo(fail: bool) {
+        {
+            let path = normalize_path(EXE);
+            let mut c = state();
+            let mut a = session("a", false);
+            let mut b = session("b", false);
+            for s in [&mut a, &mut b] {
+                s.volume = 0.4;
+                c.applied.insert(s.key.clone(), 0.4);
+                c.undo
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(s.key.clone(), (1., 0.4));
+            }
+            let scan = |sessions, fresh_catalog| ObservedScan {
+                sessions,
+                complete: HashSet::from(["device".into()]),
+                catalog: Some(HashSet::from(["device".into(), "other".into()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog,
+            };
+            let mut changed = a.clone();
+            changed.volume = 0.5;
+            let observed =
+                refresh_external_observation(scan(vec![changed, b.clone()], false), &mut c, || {
+                    if fail {
+                        Err("temporary scan failure".into())
+                    } else {
+                        Ok(scan(vec![a.clone(), b.clone()], true))
+                    }
+                });
+            assert_eq!(observe_scan(observed, &mut c).is_none(), fail);
+            if fail {
+                observe_scan(Ok(scan(vec![a.clone(), b.clone()], false)), &mut c);
+            }
+            assert!(
+                c.undo_baseline(&a, &path).is_none(),
+                "refresh failed: {fail}"
+            );
+            assert_eq!(c.undo_baseline(&b, &path), Some(1.));
+            assert_eq!(c.cfg.games[&path].manual_volume, None);
+            assert!(c.session_override.is_empty());
         }
     }
 

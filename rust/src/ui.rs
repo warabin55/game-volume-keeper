@@ -1437,6 +1437,10 @@ fn local_hotkey(payload: LPARAM) -> Option<u16> {
     }
 }
 
+fn dialog_help_forward(key: u16, owner_thread: u32, dialog_thread: u32) -> bool {
+    key == VK_F1 && owner_thread != 0 && owner_thread == dialog_thread
+}
+
 fn native_close(mods: u32, key: u32) -> bool {
     mods & !MOD_NOREPEAT == MOD_ALT && key == u32::from(VK_F4)
 }
@@ -3757,7 +3761,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let fg = GetForegroundWindow();
             if !fg.is_null() && fg != hwnd && GetAncestor(fg, GA_ROOTOWNER) == hwnd {
                 // Do not turn an owned dialog's keyboard commands into mixer changes.
-                if key == VK_F1 {
+                // A shell picker owns a separate STA: never wait on its message loop.
+                if dialog_help_forward(
+                    key,
+                    GetWindowThreadProcessId(hwnd, null_mut()),
+                    GetWindowThreadProcessId(fg, null_mut()),
+                ) {
                     SendMessageW(fg, WM_KEYDOWN, usize::from(key), 0);
                 }
                 return 0;
@@ -5381,6 +5390,14 @@ mod tests {
         assert_eq!(bar.top_for(110, 10), 20);
         assert_eq!(bar.top_for(160, 10), 40);
         assert_eq!(bar.top_for(170, 10), 40);
+    }
+
+    #[test]
+    fn dialog_help_is_forwarded_only_on_the_same_known_thread() {
+        assert!(dialog_help_forward(VK_F1, 10, 10));
+        assert!(!dialog_help_forward(VK_F1, 10, 20));
+        assert!(!dialog_help_forward(VK_F1, 0, 0));
+        assert!(!dialog_help_forward(VK_F10, 10, 10));
     }
 
     #[test]
