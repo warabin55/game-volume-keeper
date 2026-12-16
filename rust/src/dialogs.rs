@@ -116,6 +116,7 @@ enum Page {
     Close {
         autostart: bool,
         can_autostart: bool,
+        unavailable: Option<&'static str>,
     },
 }
 struct Window {
@@ -211,7 +212,12 @@ pub fn tutorial(parent: HWND, remeasure: &str) {
         },
     );
 }
-pub fn confirm_close(parent: HWND, autostart: bool, can_autostart: bool) {
+pub fn confirm_close(
+    parent: HWND,
+    autostart: bool,
+    can_autostart: bool,
+    unavailable: Option<&'static str>,
+) {
     open(
         parent,
         "GameVolumeKeeper",
@@ -219,6 +225,7 @@ pub fn confirm_close(parent: HWND, autostart: bool, can_autostart: bool) {
         Page::Close {
             autostart,
             can_autostart,
+            unavailable,
         },
     );
 }
@@ -608,6 +615,7 @@ impl Window {
             Page::Close {
                 autostart: auto,
                 can_autostart,
+                unavailable,
             } => {
                 caption(c, "設定画面を閉じますか？");
                 body(
@@ -631,11 +639,11 @@ impl Window {
                 }
                 c.label(
                     c.area(50, 83, 392, 34),
-                    if *can_autostart {
+                    unavailable.unwrap_or(if *can_autostart {
                         "Windows 起動時に自動起動（次回自動起動）"
                     } else {
                         "Windows 起動時に自動起動（制御モードで変更可能）"
-                    },
+                    }),
                     FG,
                     false,
                     false,
@@ -744,6 +752,7 @@ impl Window {
             Page::Close {
                 autostart: auto,
                 can_autostart,
+                ..
             } => {
                 if i == 3 {
                     if !*can_autostart {
@@ -1049,6 +1058,7 @@ mod tests {
                 page: Page::Close {
                     autostart: true,
                     can_autostart,
+                    unavailable: None,
                 },
             };
             assert_eq!(window.hit(30, 95), can_autostart.then_some(3));
@@ -1080,6 +1090,7 @@ mod tests {
                     page: Page::Close {
                         autostart: false,
                         can_autostart: true,
+                        unavailable: None,
                     },
                 };
                 window.message(WM_KEYDOWN, usize::from(key), 0);
@@ -1144,6 +1155,7 @@ mod tests {
             page: Page::Close {
                 autostart: false,
                 can_autostart: true,
+                unavailable: None,
             },
         };
         assert!(

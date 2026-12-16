@@ -311,7 +311,7 @@ struct Ui {
     capture: Option<usize>,
     hover: Option<(Action, Instant)>,
     tip_visible: bool,
-    autostart: bool,
+    autostart: startup::Status,
     offer_startup_default: bool,
     notice: String,
     recovery_notice: Option<String>,
@@ -343,6 +343,10 @@ struct PopupTrace {
     remeasuring: bool,
     state: &'static str,
 }
+fn should_log_popup_trace(previous: Option<&PopupTrace>, next: &PopupTrace) -> bool {
+    previous != Some(next)
+}
+
 type PopupState = (i32, i32, i32, i32, String);
 
 fn update_popup_state(
@@ -892,7 +896,7 @@ fn range(id: usize) -> (f64, f64) {
         _ => (0., 100.),
     }
 }
-fn tip(a: Action) -> &'static str {
+fn tip(a: Action, live: bool) -> &'static str {
     use Action::*;
     match a {
         Reset(_) => "再計測ホットキーを初期値（Ctrl+Alt+F11）に戻します。",
@@ -910,7 +914,12 @@ fn tip(a: Action) -> &'static str {
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
         Undo => "直前の自動調整前の音量に戻します。",
         Measure => "選択したアプリの音量を測り直します。",
-        Reference => "選択したアプリ（先頭の 1 件）の計測音量を新しい目標音量にします。",
+        Reference if live => {
+            "選択した操作可能な再生セッションのうち、一覧で先頭の 1 件の計測値と現在音量を使って、全体の目標音量を設定します。"
+        }
+        Reference => {
+            "選択した操作可能なゲームのうち、一覧で先頭の 1 件の計測値と記憶音量を使って、全体の目標音量を設定します。"
+        }
         Check => "GitHub の最新版を確認します。",
         Install => "更新内容を確認し、同意した場合のみ更新します。",
         Tips => "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
@@ -921,6 +930,7 @@ fn tip(a: Action) -> &'static str {
         Remove => {
             "選択したゲームの記憶を削除します。一覧で選択した行にフォーカスがあれば Delete キーでも操作できます。"
         }
+        Enable if live => "選択したアプリを音量管理の対象に追加し、有効にします。",
         Enable => "選択したゲームの音量管理を有効/無効に切り替えます。",
         AddDir => "自動検出するゲームフォルダを追加します。",
         AddIgnore => "選んだ実行ファイルと同じ名前を除外します。",
@@ -2025,10 +2035,12 @@ impl Ui {
             w - 438,
             SETTINGS_OPTIONS_Y,
             202,
-            "Windows 起動時に自動起動",
+            self.autostart
+                .unavailable_label()
+                .unwrap_or("Windows 起動時に自動起動"),
             Startup,
-            self.autostart,
-            armed,
+            self.autostart.checked(),
+            armed && self.autostart.editable(),
         );
         d.btn(
             w - 231,
@@ -2325,7 +2337,7 @@ impl Ui {
             && let Some(a) = d.hover
             && let Some((r, _)) = d.hits.iter().find(|(_, b)| *b == a)
         {
-            let msg = tip(a);
+            let msg = tip(a, self.tab == 0);
             if !msg.is_empty() {
                 c.tooltip(*r, c.area(0, 0, w, h), msg);
             }
@@ -2470,6 +2482,7 @@ impl Ui {
         }
     }
     fn show(&mut self) {
+        self.autostart = startup::status();
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
@@ -3022,7 +3035,13 @@ impl Ui {
                     Slider(_) => format!("手動音量：{}%", self.current),
                     Bind(_) => hotkey_help(&self.spec, v.armed, self.key_registered),
                     Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
-                    Startup => format!("Windows 起動時に自動起動：{}", on(self.autostart)),
+                    Startup => self
+                        .autostart
+                        .unavailable_label()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            format!("Windows 起動時に自動起動：{}", on(self.autostart.checked()))
+                        }),
                     AllowAutoVolumeIncrease => format!(
                         "自動調整で音量アップを許可：{}",
                         on(cfg.allow_auto_volume_increase)
@@ -3039,7 +3058,7 @@ impl Ui {
                     .to_string(),
                     DelDir => removal_help("対象フォルダ", self.rule[0].as_deref()),
                     DelIgnore => removal_help("除外ルール", self.rule[1].as_deref()),
-                    _ => tip(a).into(),
+                    _ => tip(a, self.tab == 0).into(),
                 })
             })
             .filter(|s| !s.is_empty());
@@ -3188,13 +3207,31 @@ impl Ui {
         let _ = self.tx.send(cmd);
     }
     fn startup(&mut self, on: bool) -> bool {
-        if !self.view.as_ref().is_some_and(|v| v.armed) || self.autostart == on {
+        let previous = self.autostart;
+        self.autostart = startup::status();
+        if !self.view.as_ref().is_some_and(|v| v.armed) {
+            return true;
+        }
+        if previous != self.autostart || !self.autostart.editable() {
+            self.notice = self
+                .autostart
+                .unavailable_label()
+                .unwrap_or("自動起動の登録状態が変わりました。")
+                .into();
+            self.invalidate();
+            return false;
+        }
+        if self.autostart.checked() == on {
             return true;
         }
         self.invalidate();
         match startup::set_enabled(on, true) {
             Ok(b) => {
-                self.autostart = b;
+                self.autostart = if b {
+                    startup::Status::ThisInstallation
+                } else {
+                    startup::Status::Off
+                };
                 true
             }
             Err(e) => {
@@ -3258,7 +3295,8 @@ impl Ui {
         let cfg = &v.settings;
         match a {
             Startup => {
-                if self.startup(!self.autostart) && std::mem::take(&mut self.offer_startup_default)
+                if self.startup(!self.autostart.checked())
+                    && std::mem::take(&mut self.offer_startup_default)
                 {
                     self.send(Command::SaveStartupChoice);
                 }
@@ -3676,7 +3714,6 @@ impl Ui {
                     (3, v.bypass, "バイパス（一時停止）"),
                     (7, false, "アクティブゲームを再計測"),
                     (8, false, "起動中の対象ゲームをすべて再計測"),
-                    (5, self.autostart, "Windows 起動時に自動起動"),
                 ] {
                     AppendMenuW(
                         menu,
@@ -3686,6 +3723,27 @@ impl Ui {
                     );
                 }
             }
+            let status = startup::status();
+            self.autostart = status;
+            AppendMenuW(
+                menu,
+                (if status.checked() {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                }) | if status.editable() && self.view.as_ref().is_some_and(|v| v.armed) {
+                    0
+                } else {
+                    MF_GRAYED
+                },
+                5,
+                wide(
+                    status
+                        .unavailable_label()
+                        .unwrap_or("Windows 起動時に自動起動"),
+                )
+                .as_ptr(),
+            );
             let snapshot = update::status();
             let menu_action = update_action(&snapshot);
             let label = match snapshot {
@@ -3871,12 +3929,24 @@ impl Ui {
                     self.send(Command::CompleteTutorial);
                 }
                 Close { exit, autostart } => {
-                    if self.startup(autostart) {
-                        if std::mem::take(&mut self.offer_startup_default) {
-                            self.send(Command::SaveStartupChoice);
+                    let previous_status = self.autostart;
+                    let has_choice =
+                        previous_status.editable() && self.view.as_ref().is_some_and(|v| v.armed);
+                    let applied = !has_choice || self.startup(autostart);
+                    if !applied {
+                        unsafe {
+                            MessageBoxW(
+                                self.hwnd,
+                                wide(&self.notice).as_ptr(),
+                                wide("Windows 自動起動").as_ptr(),
+                                MB_OK | MB_ICONWARNING,
+                            );
                         }
-                        self.action(if exit { Action::Exit } else { Action::Hide });
                     }
+                    if applied && has_choice && std::mem::take(&mut self.offer_startup_default) {
+                        self.send(Command::SaveStartupChoice);
+                    }
+                    self.action(if exit { Action::Exit } else { Action::Hide });
                 }
                 Folder(p) => self.send(Command::AddDir(p)),
                 Exe(p) => {
@@ -4003,15 +4073,13 @@ impl Ui {
             }
             if let Some(m) = measurement {
                 let phase = m.waiting.unwrap_or("measuring");
-                if self.popup_trace.as_ref().is_none_or(|prev| {
-                    prev.pid != m.pid || prev.state != phase || prev.remeasuring != m.remeasuring
-                }) {
-                    let next = PopupTrace {
-                        pid: m.pid,
-                        path: normalize_path(&m.exe_path),
-                        remeasuring: m.remeasuring,
-                        state: phase,
-                    };
+                let next = PopupTrace {
+                    pid: m.pid,
+                    path: normalize_path(&m.exe_path),
+                    remeasuring: m.remeasuring,
+                    state: phase,
+                };
+                if should_log_popup_trace(self.popup_trace.as_ref(), &next) {
                     if let Some(old) = self
                         .popup_trace
                         .as_ref()
@@ -4269,10 +4337,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             // Opening the dialog can send a reentrant WM_KILLFOCUS
                             // while STATE is already borrowed. Restore hotkeys first.
                             ui.prepare_close_dialog();
+                            ui.autostart = startup::status();
+                            let armed = ui.view.as_ref().is_some_and(|v| v.armed);
+                            let can_autostart = armed && ui.autostart.editable();
                             dialogs::confirm_close(
                                 ui.hwnd,
-                                ui.autostart || ui.offer_startup_default,
-                                ui.view.as_ref().is_some_and(|v| v.armed),
+                                ui.autostart.checked()
+                                    || (can_autostart
+                                        && ui.autostart == startup::Status::Off
+                                        && ui.offer_startup_default),
+                                can_autostart,
+                                ui.autostart.unavailable_label(),
                             );
                         }
                     }
@@ -4776,7 +4851,7 @@ pub fn run(
             capture: None,
             hover: None,
             tip_visible: false,
-            autostart: startup::enabled().unwrap_or(false),
+            autostart: startup::status(),
             offer_startup_default,
             notice: String::new(),
             recovery_notice: None,
@@ -4970,7 +5045,7 @@ mod tests {
                 capture: None,
                 hover: None,
                 tip_visible: false,
-                autostart: false,
+                autostart: startup::Status::Off,
                 offer_startup_default: false,
                 notice: String::new(),
                 recovery_notice: None,
@@ -5571,6 +5646,22 @@ mod tests {
     }
 
     #[test]
+    fn overlay_trace_logs_path_changes_without_logging_normalized_duplicates() {
+        let trace = |path| PopupTrace {
+            pid: 123,
+            path: normalize_path(path),
+            remeasuring: true,
+            state: "measuring",
+        };
+        let first = trace("C:/Games/Game.exe");
+        let equivalent = trace(r"c:\games\.\game.exe");
+        let replacement = trace("C:/Other/Game.exe");
+        assert!(should_log_popup_trace(None, &first));
+        assert!(!should_log_popup_trace(Some(&first), &equivalent));
+        assert!(should_log_popup_trace(Some(&first), &replacement));
+    }
+
+    #[test]
     fn overlay_hide_diagnostics_distinguish_focus_from_completion() {
         let trace = PopupTrace {
             pid: 123,
@@ -5792,7 +5883,7 @@ mod tests {
             r"対象フォルダを削除：C:\Games"
         );
         assert_eq!(removal_help("除外ルール", None), "除外ルールを削除：未選択");
-        assert!(!tip(Action::Steam).is_empty());
+        assert!(!tip(Action::Steam, false).is_empty());
     }
 
     #[test]
@@ -5834,6 +5925,26 @@ mod tests {
         );
         v.settings.exclude_exes.push(b);
         assert!(other_exclusion_paths(&v, &[a], ExclusionChange::ReAdd).is_empty());
+    }
+
+    #[test]
+    fn reference_and_enable_help_describe_each_tab() {
+        assert_eq!(
+            tip(Action::Reference, true),
+            "選択した操作可能な再生セッションのうち、一覧で先頭の 1 件の計測値と現在音量を使って、全体の目標音量を設定します。"
+        );
+        assert_eq!(
+            tip(Action::Reference, false),
+            "選択した操作可能なゲームのうち、一覧で先頭の 1 件の計測値と記憶音量を使って、全体の目標音量を設定します。"
+        );
+        assert_eq!(
+            tip(Action::Enable, true),
+            "選択したアプリを音量管理の対象に追加し、有効にします。"
+        );
+        assert_eq!(
+            tip(Action::Enable, false),
+            "選択したゲームの音量管理を有効/無効に切り替えます。"
+        );
     }
 
     #[test]
@@ -5892,6 +6003,14 @@ mod tests {
         v.sessions[1].remeasure_block = Some("再計測できる対象ゲームの音声がありません");
         assert!(selected_row_command(&v, true, second, Action::Measure, 0.).is_none());
         assert!(selected_row_command(&v, false, second, Action::Measure, 0.).is_some());
+        v.sessions[0].enabled = false;
+        let in_display_order = entries(&v, 0);
+        let selected = ["first", "second"];
+        let first_eligible = in_display_order
+            .iter()
+            .filter(|row| selected.contains(&row.key.as_str()))
+            .find(|row| row_eligible(&v, true, row, Action::Reference));
+        assert_eq!(first_eligible.map(|row| row.key.as_str()), Some("second"));
     }
 
     #[test]

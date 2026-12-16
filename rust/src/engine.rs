@@ -2505,6 +2505,9 @@ fn refresh_external_observation(
             .iter()
             .any(|s| state.observed_external_volume(s))
     {
+        // Only observed releases carry over from the discarded snapshot.
+        // Missing rows alone do not prove the mute owner is gone.
+        state.mutes.reconcile(&scan.sessions, &HashSet::new());
         // Revoke exact Undo ownership on observed evidence, even if refresh
         // fails or the level returns to its previous value before refresh.
         let covered = scan
@@ -4315,6 +4318,55 @@ mod tests {
             c.apply(&m, &mut replacement, &fg(), false);
             assert!(replacement[0].muted);
             assert_eq!(*m.mutes.borrow(), vec![true]);
+        }
+    }
+
+    #[test]
+    fn discarded_scan_revokes_observed_mute_release_without_inferring_absence() {
+        for fail_refresh in [false, true] {
+            let mut c = state();
+            let m = Mock::default();
+            let mut a = session("a", false);
+            let mut b = session("b", false);
+            let mut absent = session("absent", false);
+            c.mutes.apply(&m, &mut a, true).unwrap();
+            c.mutes.apply(&m, &mut absent, true).unwrap();
+            c.applied.insert(b.key.clone(), b.volume);
+            b.volume = 0.2;
+            let mut released = a.clone();
+            released.muted = false;
+            let scan = |sessions, fresh_catalog| ObservedScan {
+                sessions,
+                complete: HashSet::from([a.device_id.clone()]),
+                catalog: Some(HashSet::from([a.device_id.clone()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog,
+            };
+            let result = refresh_external_observation(
+                scan(vec![released, b.clone()], false),
+                &mut c,
+                || {
+                    if fail_refresh {
+                        Err("refresh failed".into())
+                    } else {
+                        Ok(scan(vec![a.clone(), b.clone(), absent.clone()], true))
+                    }
+                },
+            );
+            assert_eq!(observe_scan(result, &mut c).is_none(), fail_refresh);
+            let (sessions, _, _) = scan(vec![a.clone(), b, absent.clone()], true).observe(&mut c);
+            assert_eq!(sessions.len(), 3);
+            c.mutes.apply(&m, &mut a, false).unwrap();
+            c.mutes.apply(&m, &mut absent, false).unwrap();
+            assert!(
+                a.muted,
+                "external mute must survive; refresh failed: {fail_refresh}"
+            );
+            assert!(
+                !absent.muted,
+                "absence in discarded scan is not evidence of release"
+            );
+            assert_eq!(*m.mutes.borrow(), vec![true, true, false]);
         }
     }
 

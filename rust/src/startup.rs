@@ -1,8 +1,8 @@
 //! Per-user sign-in for the native build. Never migrate the Python Run value.
 use std::{
     ffi::c_void,
-    fs, io,
-    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    io,
+    os::windows::ffi::OsStrExt,
     path::{Component, Path, Prefix},
     ptr::null_mut,
 };
@@ -156,62 +156,46 @@ pub fn enabled() -> Result<bool, String> {
     }
 }
 
-fn old_exe(cmd: &[u16]) -> Option<String> {
-    let action = wide(ACTION);
-    let path =
-        String::from_utf16(cmd.strip_prefix(&[34])?.strip_suffix(action.as_slice())?).ok()?;
-    let p = Path::new(&path);
-    let mut components = p.components();
-    if !matches!(components.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
-        || !matches!(components.next(), Some(Component::RootDir))
-        || !path.get(2..)?.starts_with('\\')
-        || path.get(3..)?.split('\\').any(|part| {
-            part.is_empty()
-                || part.ends_with(['.', ' '])
-                || part
-                    .chars()
-                    .any(|ch| ch.is_control() || "/:\"<>|?*".contains(ch))
-        })
-        || !p.extension()?.to_str()?.eq_ignore_ascii_case("exe")
-        || command(p).ok()?.as_slice() != cmd
-    {
-        return None;
-    }
-    Some(path)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Off,
+    ThisInstallation,
+    OtherInstallation,
+    Unavailable,
 }
 
-fn stale(
-    cmd: &[u16],
-    local: impl FnOnce(&str) -> bool,
-    inspect: impl Fn(&Path) -> io::Result<bool>,
-) -> bool {
-    let Some(path) = old_exe(cmd) else {
-        return false;
-    };
-    if !local(&path[..3]) {
-        return false;
-    }
-    let mut prefixes: Vec<_> = Path::new(&path)
-        .ancestors()
-        .filter(|p| p.has_root())
-        .collect();
-    prefixes.pop(); // The drive root has already been checked.
-    for prefix in prefixes.into_iter().rev() {
-        match inspect(prefix) {
-            Ok(false) => {}
-            Ok(true) => return false, // Never traverse a reparse point.
-            Err(e) => return matches!(e.raw_os_error(), Some(2 | 3)),
+impl Status {
+    fn from_registration(registration: Result<Option<bool>, String>) -> Self {
+        match registration {
+            Ok(None) => Self::Off,
+            Ok(Some(true)) => Self::ThisInstallation,
+            Ok(Some(false)) => Self::OtherInstallation,
+            Err(_) => Self::Unavailable,
         }
     }
-    false // The previous executable still exists.
+
+    pub fn checked(self) -> bool {
+        self == Self::ThisInstallation
+    }
+
+    pub fn editable(self) -> bool {
+        matches!(self, Self::Off | Self::ThisInstallation)
+    }
+
+    pub fn unavailable_label(self) -> Option<&'static str> {
+        match self {
+            Self::OtherInstallation => Some("自動起動：別の配置で登録済み"),
+            Self::Unavailable => Some("自動起動：状態を確認できません"),
+            _ => None,
+        }
+    }
 }
 
-fn stale_registration(cmd: &[u16]) -> bool {
-    stale(
-        cmd,
-        |root| unsafe { GetDriveTypeW(wide(root).as_ptr()) == 3 },
-        |path| fs::symlink_metadata(path).map(|meta| meta.file_attributes() & 0x400 != 0),
-    )
+pub fn status() -> Status {
+    Status::from_registration(read().and_then(|value| {
+        let current = current_command()?;
+        Ok(value.map(|cmd| same_registration(&cmd, &current)))
+    }))
 }
 
 pub fn no_registration() -> bool {
@@ -227,10 +211,7 @@ pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
     let current = previous
         .as_deref()
         .is_some_and(|cmd| same_registration(cmd, &data));
-    if !current
-        && let Some(cmd) = previous.as_deref()
-        && (!on || !stale_registration(cmd))
-    {
+    if !current && previous.is_some() {
         return Err(OTHER_INSTALLATION.into());
     }
     if (on && current) || (!on && previous.is_none()) {
@@ -271,6 +252,7 @@ pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn exact_quoted_command() {
         let cmd = command(Path::new(r"C:\Games & 音量\My App.exe")).unwrap();
@@ -326,48 +308,17 @@ mod tests {
     }
 
     #[test]
-    fn only_confirmed_missing_fixed_drive_startup_is_replaceable() {
-        let value = command(Path::new(r"C:\Old\GameVolumeKeeper.exe")).unwrap();
-        assert!(stale(
-            &value,
-            |root| root == "C:\\",
-            |path| {
-                if path.file_name().unwrap() == "GameVolumeKeeper.exe" {
-                    Err(io::Error::from_raw_os_error(2))
-                } else {
-                    Ok(false)
-                }
-            }
-        ));
-        assert!(!stale(&value, |_| true, |_| Ok(false)));
-        assert!(!stale(
-            &value,
-            |_| true,
-            |_| Err(io::Error::from_raw_os_error(5))
-        ));
-        assert!(!stale(
-            &value,
-            |_| true,
-            |path| {
-                assert_eq!(path, Path::new(r"C:\Old"));
-                Ok(true)
-            }
-        ));
-        assert!(!stale(
-            &value,
-            |_| false,
-            |_| panic!("remote drive inspected")
-        ));
-        for malformed in [
-            wide(r#""\\host\share\app.exe" --armed --background"#),
-            wide(r#""C:\Old\..\app.exe" --armed --background"#),
-            wide(r#""C:\Old\app.exe" --preview"#),
+    fn startup_status_does_not_present_other_or_unknown_as_editable_off() {
+        for (read, editable, checked, unavailable) in [
+            (Ok(None), true, false, false),
+            (Ok(Some(true)), true, true, false),
+            (Ok(Some(false)), false, false, true),
+            (Err("access denied".into()), false, false, true),
         ] {
-            assert!(!stale(
-                &malformed,
-                |_| panic!("invalid path inspected"),
-                |_| unreachable!()
-            ));
+            let status = Status::from_registration(read);
+            assert_eq!(status.checked(), checked);
+            assert_eq!(status.editable(), editable);
+            assert_eq!(status.unavailable_label().is_some(), unavailable);
         }
     }
 }
