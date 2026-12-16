@@ -4342,6 +4342,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             let can_autostart = armed && ui.autostart.editable();
                             dialogs::confirm_close(
                                 ui.hwnd,
+                                armed,
                                 ui.autostart.checked()
                                     || (can_autostart
                                         && ui.autostart == startup::Status::Off

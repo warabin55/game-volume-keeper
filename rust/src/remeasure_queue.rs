@@ -54,6 +54,14 @@ impl Queue {
         self.requests.remove(index)
     }
 
+    pub(crate) fn narrow_scope(&mut self, mut restrict: impl FnMut(&Request) -> bool) {
+        for request in &mut self.requests {
+            if !request.session_only && restrict(request) {
+                request.session_only = true;
+            }
+        }
+    }
+
     pub(crate) fn retain(&mut self, keep: impl FnMut(&Request) -> bool) {
         self.requests.retain(keep);
     }

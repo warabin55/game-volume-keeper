@@ -657,6 +657,7 @@ impl Controller {
                 {
                     self.clear_request(&path);
                     let message = "再計測を中止しました（目標音量が変更されました）";
+                    self.reasons.insert(path.clone(), message.into());
                     if let Some(pid) = pid {
                         self.feedback(pid, message);
                     } else {
@@ -1468,11 +1469,9 @@ impl Controller {
         }
         for key in finished {
             if let Some(candidate) = self.pending_volume_feedback.remove(&key) {
-                self.result_feedback(
-                    candidate.pid,
-                    candidate.hotkey,
-                    "音量を反映できませんでした（音声セッションが終了）",
-                );
+                let message = "音量を反映できませんでした（音声セッションが終了）";
+                self.reasons.insert(candidate.path, message.into());
+                self.result_feedback(candidate.pid, candidate.hotkey, message);
             }
         }
         // An observed sibling permanently narrows an in-flight exact request,
@@ -1482,6 +1481,10 @@ impl Controller {
                 .iter()
                 .any(|s| s.key != *key && normalize_path(&s.exe_path) == *path);
         }
+        self.remeasure_queue.narrow_scope(|request| {
+            ss.iter()
+                .any(|s| s.key != request.key && normalize_path(&s.exe_path) == request.path)
+        });
         let tracked = &self.session_devices;
         self.managed_session_seen
             .retain(|key| tracked.contains_key(key));
@@ -1797,6 +1800,7 @@ impl Controller {
             for (_, _, session_only) in self.scoped_remeasure.values_mut() {
                 *session_only = true;
             }
+            self.remeasure_queue.narrow_scope(|_| true);
             for candidate in self.pending_volume_feedback.values_mut() {
                 candidate.session_only = true;
             }
@@ -2151,8 +2155,6 @@ impl Controller {
                                 reported: false,
                             },
                         );
-                        self.status = "計測完了・音量を反映中".into();
-                        self.reasons.insert(p.clone(), self.status.clone());
                         break;
                     }
                     self.session_loudness
@@ -2329,7 +2331,20 @@ impl Controller {
                     .get(&p)
                     .is_some_and(|(pid, key, _)| *pid == s.pid && *key == s.key)
             {
-                Some("この再生セッションを再計測中".into())
+                let reason = if self.cfg.bypass {
+                    "再計測一時停止（バイパス中も制限時間は進みます）"
+                } else if !s.active
+                    || s.muted
+                    || s.volume <= 0.
+                    || self.uncertain_capture(s.pid)
+                    || self.retry.contains_key(&p)
+                    || v.progress.get(&p).is_none_or(|n| *n == 0)
+                {
+                    "再計測待ち（音声待ち）"
+                } else {
+                    "この再生セッションを再計測中"
+                };
+                Some(reason.into())
             } else if session_fixed {
                 Some("この再生セッションの音量を固定".into())
             } else {
@@ -2385,6 +2400,17 @@ impl Controller {
                 "再計測中"
             };
             v.reasons.insert(path.clone(), reason.into());
+        }
+        for candidate in self.pending_volume_feedback.values() {
+            v.reasons
+                .insert(candidate.path.clone(), "計測完了・音量を反映中".into());
+        }
+        if self
+            .pending_volume_feedback
+            .values()
+            .any(|candidate| !candidate.reported)
+        {
+            v.status = "計測完了・音量を反映中".into();
         }
         if let Some(pending) = self.pending_overlay(ss, fg) {
             v.overlay = Some(pending);
@@ -3038,6 +3064,59 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn r57_status_ended_candidate_clears_applying_reason() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        let row = session("a", false);
+        c.scanned(std::slice::from_ref(&row));
+        c.pending_volume_feedback.insert(
+            row.key.clone(),
+            ScopedCandidate {
+                session_only: false,
+                path: path.clone(),
+                pid: row.pid,
+                volume: 0.5,
+                expected: row.volume,
+                lufs: -26.,
+                hotkey: false,
+                deadline: Instant::now() + Duration::from_secs(5),
+                reported: false,
+            },
+        );
+        assert_eq!(
+            c.view(std::slice::from_ref(&row), &background()).reasons[&path],
+            "計測完了・音量を反映中"
+        );
+        c.scanned_with_coverage(&[], &HashSet::from([row.device_id]));
+        assert!(c.pending_volume_feedback.is_empty());
+        assert!(c.view(&[], &background()).reasons[&path].contains("音声セッションが終了"));
+    }
+
+    #[test]
+    fn r57_status_waiting_identifies_only_the_requested_session() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        let a = session("a", false);
+        let mut b = session("b", false);
+        b.pid += 1;
+        let rows = [a, b];
+        c.scanned(&rows);
+        c.change(Command::RemeasureSession("a".into()), &rows);
+        c.retry
+            .insert(path, Instant::now() + Duration::from_secs(5));
+        let v = c.view(&rows, &background());
+        assert!(v.overlay.is_none());
+        assert!(
+            v.sessions[0]
+                .session_reason
+                .as_deref()
+                .unwrap()
+                .contains("音声待ち")
+        );
+        assert!(v.sessions[1].session_reason.is_none());
+    }
+
     #[test]
     fn first_mixer_write_conflict_preserves_external_zero() {
         for (complete, sibling) in [(true, false), (false, false), (true, true)] {
@@ -4490,6 +4569,12 @@ mod tests {
                 c.global_target(target, false);
                 if outstanding(&c) == stale {
                     mismatches.push((origin, individual_target, target));
+                }
+                if stale {
+                    assert!(
+                        c.view(&ss, &background()).reasons[&path]
+                            .contains("目標音量が変更されました")
+                    );
                 }
                 assert_eq!(c.cfg.games[&path].manual_volume, Some(0.2));
                 assert!(c.foreground_feedback.is_none());
@@ -6038,6 +6123,32 @@ mod tests {
             c.scanned(std::slice::from_ref(&a));
             c.record_inventory_coverage(true);
             assert_eq!(c.scoped_remeasure[&p].2, mode != "complete", "{mode}");
+        }
+    }
+
+    #[test]
+    fn queued_scope_keeps_intermediate_evidence() {
+        for mode in ["sibling", "partial", "single"] {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            let a = session("a", false);
+            let mut sibling = session("b", false);
+            sibling.pid += 1;
+            let single = std::slice::from_ref(&a);
+            c.scanned(single);
+            c.change(Command::Remeasure(path.clone()), single);
+            c.begin_session_measurement(&a, single, false, None);
+            assert!(c.remeasure_queue.has_path(&path));
+            if mode == "sibling" {
+                c.scanned(&[a.clone(), sibling]);
+            } else if mode == "partial" {
+                c.record_inventory_coverage(false);
+            }
+            c.scanned(single);
+            c.record_inventory_coverage(true);
+            c.clear_request(&path);
+            c.start_ready_measurements(single);
+            assert_eq!(c.scoped_remeasure[&path].2, mode != "single", "{mode}");
         }
     }
 

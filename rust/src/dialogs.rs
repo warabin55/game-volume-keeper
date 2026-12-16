@@ -114,6 +114,7 @@ enum Page {
         text: [String; GUIDE_STEPS],
     },
     Close {
+        armed: bool,
         autostart: bool,
         can_autostart: bool,
         unavailable: Option<&'static str>,
@@ -214,6 +215,7 @@ pub fn tutorial(parent: HWND, remeasure: &str) {
 }
 pub fn confirm_close(
     parent: HWND,
+    armed: bool,
     autostart: bool,
     can_autostart: bool,
     unavailable: Option<&'static str>,
@@ -223,12 +225,21 @@ pub fn confirm_close(
         "GameVolumeKeeper",
         190,
         Page::Close {
+            armed,
             autostart,
             can_autostart,
             unavailable,
         },
     );
 }
+fn close_behavior(armed: bool) -> &'static str {
+    if armed {
+        "トレイに最小化すると、ゲームの音量調整を続けます。"
+    } else {
+        "プレビューではゲームの音量を変更しません。"
+    }
+}
+
 fn guide_tab(step: usize) -> Option<usize> {
     match step {
         0..=3 => Some(0),
@@ -613,19 +624,13 @@ impl Window {
                 );
             }
             Page::Close {
+                armed,
                 autostart: auto,
                 can_autostart,
                 unavailable,
             } => {
                 caption(c, "設定画面を閉じますか？");
-                body(
-                    c,
-                    if *can_autostart {
-                        "トレイに最小化すると、ゲームの音量調整を続けます。"
-                    } else {
-                        "プレビューではゲームの音量を変更しません。"
-                    },
-                );
+                body(c, close_behavior(*armed));
                 if self.focus == 3 {
                     c.fill(c.area(20, 89, 23, 23), LIGHT, 6);
                 }
@@ -682,10 +687,21 @@ impl Window {
                 ),
                 "",
             ),
-            Page::Close { autostart, .. } => {
+            Page::Close {
+                armed,
+                autostart,
+                unavailable,
+                ..
+            } => {
                 let value = if *autostart { "オン" } else { "オフ" };
                 (
-                    format!("設定画面を閉じますか？\nWindows 起動時に自動起動：{value}"),
+                    format!(
+                        "設定画面を閉じますか？\n{}\n{}",
+                        close_behavior(*armed),
+                        unavailable
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Windows 起動時に自動起動：{value}"))
+                    ),
                     "",
                 )
             }
@@ -1056,6 +1072,7 @@ mod tests {
                 pressed: None,
                 balloon: Cell::new(None),
                 page: Page::Close {
+                    armed: true,
                     autostart: true,
                     can_autostart,
                     unavailable: None,
@@ -1088,6 +1105,7 @@ mod tests {
                     pressed,
                     balloon: Cell::new(None),
                     page: Page::Close {
+                        armed: true,
                         autostart: false,
                         can_autostart: true,
                         unavailable: None,
@@ -1153,6 +1171,7 @@ mod tests {
             pressed: None,
             balloon: Cell::new(None),
             page: Page::Close {
+                armed: true,
                 autostart: false,
                 can_autostart: true,
                 unavailable: None,
@@ -1167,6 +1186,31 @@ mod tests {
         w.focus = 1;
         assert!(w.help_text().contains("現在の項目：アプリを終了"));
         assert!(w.help_text().contains("自動起動：オン"));
+    }
+
+    #[test]
+    fn close_help_does_not_report_unavailable_startup_as_off() {
+        for unavailable in [
+            "自動起動：別の配置で登録済み",
+            "自動起動：状態を確認できません",
+        ] {
+            let window = Window {
+                parent: null_mut(),
+                hwnd: null_mut(),
+                focus: 0,
+                pressed: None,
+                balloon: Cell::new(None),
+                page: Page::Close {
+                    armed: true,
+                    autostart: false,
+                    can_autostart: false,
+                    unavailable: Some(unavailable),
+                },
+            };
+            assert!(window.help_text().contains(unavailable));
+            assert!(window.help_text().contains("ゲームの音量調整を続けます"));
+            assert!(!window.help_text().contains("自動起動：オフ"));
+        }
     }
 
     #[test]
