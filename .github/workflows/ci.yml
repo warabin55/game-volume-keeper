@@ -52,7 +52,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata' }
           $versions = @($meta.packages | Where-Object name -CEQ 'game-volume-keeper-rust' | ForEach-Object version)
           if ($versions.Count -ne 1 -or $versions[0] -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$') { throw 'Expected stable or alpha version' }
-          $tag = "rust-v$($versions[0])"
+          # The last legacy-tagged release teaches old clients both tag formats.
+          if ($versions[0] -ceq '0.3.2') {
+            $tag = 'rust-v0.3.2'
+          } else {
+            if ([version]($versions[0].Split('-')[0]) -lt [version]'0.3.3') { throw 'Plain tags require version 0.3.3 or newer' }
+            $tag = "v$($versions[0])"
+          }
           if ($tag.Length -gt 96 -or ($env:GITHUB_REF_TYPE -eq 'tag' -and ![string]::Equals($env:GITHUB_REF_NAME, $tag, [StringComparison]::Ordinal))) { throw 'Tag must match Cargo version exactly' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - run: cargo +stable fmt --check

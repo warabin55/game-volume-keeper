@@ -25,7 +25,7 @@ body:
     id: version
     attributes:
       label: バージョン / Version
-      placeholder: "例: rust-v0.3.0 / main"
+      placeholder: "例: v0.3.3 / main"
     validations:
       required: true
 

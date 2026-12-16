@@ -10,7 +10,7 @@ use std::{
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const REPO: &str = "warabin55/game-volume-keeper";
-const PREFIX: &str = "rust-v";
+const LEGACY_PREFIX: &str = "rust-v";
 const EXE: &str = "GameVolumeKeeper-Rust.exe";
 const SUM: &str = "GameVolumeKeeper-Rust.exe.sha256";
 const MAX_EXE: usize = 64 * 1024 * 1024;
@@ -27,7 +27,9 @@ pub struct Release {
 }
 impl Release {
     pub fn version(&self) -> &str {
-        &self.tag[PREFIX.len()..]
+        self.tag
+            .trim_start_matches(LEGACY_PREFIX)
+            .trim_start_matches('v')
     }
     pub fn tag(&self) -> &str {
         &self.tag
@@ -60,7 +62,15 @@ fn parse(entry: &Value) -> Option<(Version, Release)> {
     if tag.len() > 96 {
         return None;
     }
-    let version = Version::parse(tag.strip_prefix(PREFIX)?).ok()?;
+    let version = if let Some(legacy) = tag.strip_prefix(LEGACY_PREFIX) {
+        Version::parse(legacy).ok()?
+    } else {
+        let plain = Version::parse(tag.strip_prefix('v')?).ok()?;
+        if (plain.major, plain.minor, plain.patch) < (0, 3, 3) {
+            return None; // Earlier plain tags belong to the Python channel.
+        }
+        plain
+    };
     if !version.build.is_empty()
         || entry["draft"] != false
         || entry["prerelease"].as_bool()? == version.pre.is_empty()
@@ -130,7 +140,7 @@ fn best_across_pages(
 
 pub fn check() -> Result<Option<Release>> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-    // /latest is the Python channel and excludes prereleases. Request numbered
+    // /latest excludes prereleases and may point to another channel. Request numbered
     // pages on the fixed origin, never following server-provided pagination URLs.
     let deadline = Instant::now() + Duration::from_secs(30);
     best_across_pages(&current, |page| {
@@ -390,7 +400,7 @@ mod tests {
                 visited.push(page);
                 Ok(match page {
                     1 => {
-                        let mut page = vec![entry("v99.0.0"); RELEASE_PAGE_SIZE];
+                        let mut page = vec![entry("v0.2.5"); RELEASE_PAGE_SIZE];
                         if early {
                             page[47] = entry("rust-v0.3.0-alpha.2");
                         }
@@ -423,7 +433,7 @@ mod tests {
         let mut count = 0;
         let failure = best_across_pages(&current, |_| {
             count += 1;
-            Ok(vec![entry("v99.0.0"); RELEASE_PAGE_SIZE])
+            Ok(vec![entry("v0.2.5"); RELEASE_PAGE_SIZE])
         });
         assert!(failure.unwrap_err().contains("page limit"));
         assert_eq!(count, MAX_RELEASE_PAGES);
@@ -441,7 +451,7 @@ mod tests {
     fn newer_rust_channel_only() {
         let now = Version::parse("0.3.0-alpha.1").unwrap();
         let releases = [
-            entry("v99.0.0"),
+            entry("v0.2.5"),
             entry("rust-v0.3.0-alpha.10"),
             entry("rust-v0.3.0-alpha.2"),
         ];
@@ -449,7 +459,7 @@ mod tests {
         assert!(best(&releases, &Version::parse("0.2.0").unwrap()).is_none());
         assert!(best(&[entry("rust-v0.3.0-alpha.1")], &now).is_none());
         for tag in [
-            "v1.0.0",
+            "v0.3.2",
             "rust-v1.2",
             "rust-v1.0.0/../",
             "rust-v1.0.0+build",
@@ -458,6 +468,58 @@ mod tests {
             assert!(parse(&entry(tag)).is_none());
         }
     }
+    #[test]
+    fn bridge_accepts_plain_tags_without_reopening_python_channel() {
+        let mut python = entry("v0.3.3");
+        python["assets"][0]["name"] = json!("GameVolumeKeeper.exe");
+        let releases = [
+            entry("rust-v0.3.2"),
+            entry("v0.3.2"),
+            entry("v0.3.3-alpha.1"),
+            entry("v0.3.3"),
+            entry("v0.3.4-alpha.1"),
+        ];
+        assert!(
+            parse(&python).is_none(),
+            "A plain tag alone is not sufficient"
+        );
+        // Simulate the old client's tag filter during the bridge release.
+        let bridge = best(&[releases[0].clone()], &Version::new(0, 3, 1)).unwrap();
+        assert_eq!(bridge.tag(), "rust-v0.3.2");
+        let next = best(&releases, &Version::new(0, 3, 2)).unwrap();
+        assert_eq!(next.tag(), "v0.3.3");
+        assert_eq!(next.version(), "0.3.3");
+        assert_eq!(
+            best(
+                &[entry("v0.3.3-alpha.1")],
+                &Version::parse("0.3.3-alpha.0").unwrap()
+            )
+            .unwrap()
+            .tag(),
+            "v0.3.3-alpha.1"
+        );
+        assert!(best(&releases, &Version::new(0, 3, 3)).is_none());
+        for tag in [bridge.tag(), next.tag()] {
+            let hash = "a".repeat(64);
+            let mut valid = entry(tag);
+            valid["assets"][0]["digest"] = json!(format!("sha256:{hash}"));
+            let release = parse(&valid).unwrap().1;
+            assert_eq!(
+                release.url(),
+                format!("https://github.com/{REPO}/releases/tag/{tag}")
+            );
+            assert_eq!(release.digest.as_deref(), Some(hash.as_str()));
+            assert_eq!(
+                checksum(format!("{hash}  {EXE}\n").as_bytes()).unwrap(),
+                hash
+            );
+            assert!(checksum(format!("{hash}  GameVolumeKeeper.exe\n").as_bytes()).is_err());
+            valid["assets"][1]["browser_download_url"] =
+                json!(format!("https://github.com{}", path("rust-v0.3.0", SUM)));
+            assert!(parse(&valid).is_none());
+        }
+    }
+
     #[test]
     fn channel_flag_must_match_semver() {
         let stable = Version::parse("0.2.0").unwrap();
