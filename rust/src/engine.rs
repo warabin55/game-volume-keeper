@@ -122,6 +122,22 @@ pub(crate) fn excluded(cfg: &Settings, path: &str) -> bool {
         rule == name || rule == path
     })
 }
+struct ExclusionRules(HashSet<String>);
+impl ExclusionRules {
+    fn new(cfg: &Settings) -> Self {
+        Self(
+            cfg.exclude_exes
+                .iter()
+                .map(|rule| normalize_path(rule))
+                .collect(),
+        )
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        self.0.contains(path) || self.0.contains(path.rsplit('\\').next().unwrap_or(""))
+    }
+}
+
 fn controllable(s: &AudioSession) -> bool {
     valid(s) && s.can_control()
 }
@@ -355,6 +371,7 @@ struct Controller {
     // A temporary change may only be reverted while the exact mixer value is still ours.
     temporary: HashMap<String, (f32, f32, f32)>,
     applied: HashMap<String, f32>,
+    managed_session_seen: HashSet<String>,
     first_write_conflicts: HashMap<String, f32>,
     allowed_raise: HashMap<String, f32>,
     streams: HashMap<String, Stream>,
@@ -1459,6 +1476,8 @@ impl Controller {
                 .any(|s| s.key != *key && normalize_path(&s.exe_path) == *path);
         }
         let tracked = &self.session_devices;
+        self.managed_session_seen
+            .retain(|key| tracked.contains_key(key));
         self.guard.retain(|_, (key, _)| tracked.contains_key(key));
         self.applied.retain(|k, _| tracked.contains_key(k));
         self.first_write_conflicts
@@ -1586,6 +1605,18 @@ impl Controller {
     }
 
     fn apply(&mut self, m: &impl Mixer, ss: &mut [AudioSession], fg: &Foreground, exit: bool) {
+        let rules = ExclusionRules::new(&self.cfg);
+        self.apply_with_rules(m, ss, fg, exit, &rules);
+    }
+
+    fn apply_with_rules(
+        &mut self,
+        m: &impl Mixer,
+        ss: &mut [AudioSession],
+        fg: &Foreground,
+        exit: bool,
+        rules: &ExclusionRules,
+    ) {
         if !self.armed {
             return;
         }
@@ -1617,7 +1648,7 @@ impl Controller {
             let game = self.cfg.games.get(&path).filter(|g| {
                 g.enabled
                     && self.cfg.level_setup_completed
-                    && !excluded(&self.cfg, &path)
+                    && !rules.matches(&path)
                     && !self.cfg.bypass
                     && !exit
             });
@@ -1682,6 +1713,16 @@ impl Controller {
                 continue;
             }
             let changed_volume = !same_mixer_volume(value, s.volume);
+            let initial_remembered_decrease = !self.managed_session_seen.contains(&s.key)
+                && pending_before.is_none()
+                && guard.is_none()
+                && !self.session_override.contains_key(&s.key)
+                && game.is_some_and(|g| {
+                    g.manual_volume.is_none()
+                        && g.fixed_volume.is_some()
+                        && g.measured_lufs.is_some()
+                })
+                && value < original;
             if changed_volume || pending_before.is_some() {
                 if let Err(e) = m.volume(&s.key, s.volume, value) {
                     if matches!(e, VolumeWriteError::ExternalChange) {
@@ -1702,6 +1743,13 @@ impl Controller {
                         entries.remove(&s.key);
                     }
                     self.reasons.insert(undo_path, "調整前に戻して固定".into());
+                }
+                if changed_volume && initial_remembered_decrease && !adjustment {
+                    self.undo
+                        .entry(path.clone())
+                        .or_default()
+                        .entry(s.key.clone())
+                        .or_insert((original, value));
                 }
                 if changed_volume && managed && !exit && adjustment {
                     let adjusted = guard.unwrap_or(base).min(base);
@@ -1727,6 +1775,7 @@ impl Controller {
                 self.temporary.remove(&s.key);
             }
             if managed {
+                self.managed_session_seen.insert(s.key.clone());
                 self.applied.insert(s.key.clone(), s.volume);
             } else {
                 self.applied.remove(&s.key);
@@ -1891,6 +1940,7 @@ impl Controller {
         ss: &[AudioSession],
         active_counts: &HashMap<u32, usize>,
         now: Instant,
+        rules: &ExclusionRules,
     ) {
         let mut by_path: HashMap<String, Vec<&str>> = HashMap::new();
         for s in ss.iter().filter(|s| {
@@ -1904,7 +1954,7 @@ impl Controller {
             let path = normalize_path(&s.exe_path);
             let explicit = self.remeasure.contains(&path);
             if !self.scoped_remeasure.contains_key(&path)
-                && !excluded(&self.cfg, &path)
+                && !rules.matches(&path)
                 && self.cfg.games.get(&path).is_some_and(|g| {
                     g.enabled
                         && (explicit
@@ -1934,7 +1984,7 @@ impl Controller {
         }
     }
 
-    fn measure(&mut self, ss: &[AudioSession]) {
+    fn measure(&mut self, ss: &[AudioSession], rules: &ExclusionRules) {
         if !self.armed || self.cfg.bypass || !self.cfg.level_setup_completed {
             return;
         }
@@ -1963,7 +2013,7 @@ impl Controller {
             self.clear_request(&path);
             self.reasons.insert(path, message.into());
         }
-        self.choose_game_capture(ss, &active_counts, Instant::now());
+        self.choose_game_capture(ss, &active_counts, Instant::now(), rules);
         let total = self.cfg.sample_count.max(10);
         for s in ss
             .iter()
@@ -1990,7 +2040,7 @@ impl Controller {
             {
                 continue;
             }
-            if excluded(&self.cfg, &p) {
+            if rules.matches(&p) {
                 continue;
             }
             let Some(g) = self
@@ -2148,15 +2198,8 @@ impl Controller {
     }
 
     fn view(&self, ss: &[AudioSession], fg: &Foreground) -> View {
-        let excludes: HashSet<_> = self
-            .cfg
-            .exclude_exes
-            .iter()
-            .map(|p| normalize_path(p))
-            .collect();
-        let is_excluded = |p: &str| {
-            excludes.contains(p) || excludes.contains(p.rsplit('\\').next().unwrap_or(""))
-        };
+        let rules = ExclusionRules::new(&self.cfg);
+        let is_excluded = |p: &str| rules.matches(p);
         let mut game_blocks = HashMap::new();
         let mut v = View {
             settings: self.cfg.clone(),
@@ -2604,6 +2647,37 @@ impl EpicDiscovery {
     }
 }
 
+fn submit_settings_if_due(
+    state: &mut Controller,
+    saver: &mut worker_io::ConfigWriter,
+    now: Instant,
+    save_at: &mut Instant,
+) -> bool {
+    if !state.dirty || now < *save_at {
+        return false;
+    }
+    *save_at = now + Duration::from_millis(500);
+    match saver.submit(&state.cfg) {
+        Ok(true) => state.dirty = false,
+        Ok(false) => {}
+        Err(e) => return state.observe_save_result(Some(Err(e))),
+    }
+    false
+}
+
+fn before_session_scan<T>(
+    state: &mut Controller,
+    saver: &mut worker_io::ConfigWriter,
+    now: Instant,
+    save_at: &mut Instant,
+    changed: &mut bool,
+    scan: impl FnOnce(&mut Controller) -> T,
+) -> T {
+    // Hand due settings to the writer before synchronous driver calls.
+    *changed |= submit_settings_if_due(state, saver, now, save_at);
+    scan(state)
+}
+
 pub fn run(
     path: PathBuf,
     armed: bool,
@@ -2692,11 +2766,20 @@ pub fn run(
             // Narrow the inventory-staleness window while explicitly measuring.
             // An output can still start between this scan and the end of capture.
             let fresh = !state.remeasure.is_empty() || !state.pending_volume_feedback.is_empty();
-            let scan = ObservedScan::collect(&mut audio, fresh).and_then(|scan| {
-                refresh_external_observation(scan, &mut state, || {
-                    ObservedScan::collect(&mut audio, true)
-                })
-            });
+            let scan = before_session_scan(
+                &mut state,
+                &mut saver,
+                now,
+                &mut save_at,
+                &mut changed,
+                |state| {
+                    ObservedScan::collect(&mut audio, fresh).and_then(|scan| {
+                        refresh_external_observation(scan, state, || {
+                            ObservedScan::collect(&mut audio, true)
+                        })
+                    })
+                },
+            );
             if let Some((observed, confirmed)) = observe_scan(scan, &mut state) {
                 sessions = observed;
                 confirmed_coverage = confirmed;
@@ -2778,22 +2861,16 @@ pub fn run(
             if confirmed_coverage {
                 state.confirm_scoped_results(&audio, &mut sessions);
             }
-            state.apply(&audio, &mut sessions, &fg, false);
+            let rules = ExclusionRules::new(&state.cfg);
+            state.apply_with_rules(&audio, &mut sessions, &fg, false, &rules);
             state.start_ready_measurements(&sessions);
             let pending_before = state.pending_volume_feedback.len();
-            state.measure(&sessions);
+            state.measure(&sessions, &rules);
             if state.pending_volume_feedback.len() > pending_before {
                 scan_at = Instant::now();
             }
         }
-        if state.dirty && now >= save_at {
-            match saver.submit(&state.cfg) {
-                Ok(true) => state.dirty = false,
-                Ok(false) => {}
-                Err(e) => changed |= state.observe_save_result(Some(Err(e))),
-            }
-            save_at = now + Duration::from_millis(500);
-        }
+        changed |= submit_settings_if_due(&mut state, &mut saver, now, &mut save_at);
         if publish_view && (now >= publish_at || changed) {
             let mut next = state.view(&sessions, &fg);
             next.healthy = healthy;
@@ -3061,6 +3138,37 @@ mod tests {
         assert!(state.view(&[], &Foreground::default()).save_error.is_none());
         assert_eq!(state.status, "unrelated operation");
         assert!(state.observe_save_result(err()), "same error can recur");
+    }
+
+    #[test]
+    fn accepted_settings_reach_writer_before_session_scan_returns() {
+        let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+        let mut saver = worker_io::ConfigWriter::spawn(move |cfg| {
+            saved_tx.send(cfg.target_lufs).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let mut state = Controller::default();
+        let mut changed = false;
+        let now = Instant::now();
+        let mut save_at = now;
+        state.global_target(-45., false);
+        before_session_scan(
+            &mut state,
+            &mut saver,
+            now,
+            &mut save_at,
+            &mut changed,
+            |_| {
+                assert_eq!(saved_rx.recv_timeout(Duration::from_secs(2)), Ok(-45.));
+            },
+        );
+        state.global_target(-46., false);
+        saver
+            .enqueue_final(&state.cfg, state.dirty)
+            .finish(None)
+            .unwrap();
+        assert_eq!(saved_rx.try_recv(), Ok(-46.));
     }
 
     #[test]
@@ -3355,10 +3463,34 @@ mod tests {
         let guard = 10f32.powf(-3. / 20.);
         c.guard.insert(p.clone(), ("a".into(), guard));
         c.apply(&Mock::default(), &mut ss, &fg(), false);
-        c.measure(&ss); // A muted session supplies no capture samples.
+        c.measure(&ss, &ExclusionRules::new(&c.cfg)); // A muted session supplies no capture samples.
         assert_eq!(c.guard[&p], ("a".into(), guard));
         c.apply(&Mock::default(), &mut ss, &fg(), false);
         assert_eq!(ss[0].volume, guard);
+    }
+
+    #[test]
+    fn exclusion_rules_are_equivalent_at_each_command_boundary() {
+        let mut c = state();
+        let inputs = [
+            r"C:\One\éditeur.exe",
+            r"C:\Two\éditeur.exe",
+            r"C:\One\game.exe",
+        ];
+        for entries in [
+            vec![],
+            vec!["ÉDITEUR.exe"],
+            vec![r" C:/One/./ÉDITEUR.exe "],
+            vec![r"C:\One\ÉDITEUR.exe", "GAME.EXE"],
+            vec!["GAME.EXE"],
+        ] {
+            c.cfg.exclude_exes = entries.into_iter().map(str::to_owned).collect();
+            let rules = ExclusionRules::new(&c.cfg);
+            for input in inputs {
+                let path = normalize_path(input);
+                assert_eq!(rules.matches(&path), excluded(&c.cfg, &path));
+            }
+        }
     }
 
     #[test]
@@ -3439,24 +3571,49 @@ mod tests {
         let deadline = now + remeasure_timeout(60);
         c.remeasure.insert(path.clone());
         c.remeasure_deadlines.insert(path.clone(), deadline);
-        c.choose_game_capture(&[b.clone(), a.clone()], &counts, now);
+        c.choose_game_capture(
+            &[b.clone(), a.clone()],
+            &counts,
+            now,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "a");
         c.retry.insert(path.clone(), now + GAME_CAPTURE_SLICE * 2);
         c.baseline.insert(path.clone(), 0.5);
-        c.choose_game_capture(&[a.clone(), b.clone()], &counts, now + GAME_CAPTURE_SLICE);
+        c.choose_game_capture(
+            &[a.clone(), b.clone()],
+            &counts,
+            now + GAME_CAPTURE_SLICE,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "b");
         assert!(!c.retry.contains_key(&path));
         assert!(!c.baseline.contains_key(&path));
         assert_eq!(c.remeasure_deadlines[&path], deadline);
         c.clear_measurement_job(&path);
         assert!(c.game_capture_choice.is_empty());
-        c.choose_game_capture(&[a.clone(), b.clone()], &counts, now);
+        c.choose_game_capture(
+            &[a.clone(), b.clone()],
+            &counts,
+            now,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "a"); // Initial automatic path.
-        c.choose_game_capture(&[a.clone(), b.clone()], &counts, now + GAME_CAPTURE_SLICE);
+        c.choose_game_capture(
+            &[a.clone(), b.clone()],
+            &counts,
+            now + GAME_CAPTURE_SLICE,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "b");
         c.change(Command::RemeasureForeground(a.pid), &[a.clone(), b.clone()]);
         assert!(c.scoped_remeasure.contains_key(&path));
-        c.choose_game_capture(&[a, b], &counts, now + GAME_CAPTURE_SLICE * 2);
+        c.choose_game_capture(
+            &[a, b],
+            &counts,
+            now + GAME_CAPTURE_SLICE * 2,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert!(c.game_capture_choice.is_empty()); // Exact hotkey path.
     }
 
@@ -3473,18 +3630,33 @@ mod tests {
         let counts = HashMap::from([(a.pid, 1), (b.pid, 1)]);
         let now = Instant::now();
         c.cfg.games.get_mut(&path).unwrap().fixed_volume = Some(0.5);
-        c.choose_game_capture(&sessions, &counts, now);
+        c.choose_game_capture(&sessions, &counts, now, &ExclusionRules::new(&c.cfg));
         assert_eq!(
             c.game_capture_choice.get(&path).map(|x| x.key.as_str()),
             Some("a")
         );
-        c.choose_game_capture(&sessions, &counts, now + GAME_CAPTURE_SLICE);
+        c.choose_game_capture(
+            &sessions,
+            &counts,
+            now + GAME_CAPTURE_SLICE,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "b");
         c.session_override.insert(b.key, 0.5);
-        c.choose_game_capture(&sessions, &counts, now + GAME_CAPTURE_SLICE);
+        c.choose_game_capture(
+            &sessions,
+            &counts,
+            now + GAME_CAPTURE_SLICE,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert_eq!(c.game_capture_choice[&path].key, "a");
         c.cfg.games.get_mut(&path).unwrap().manual_volume = Some(0.5);
-        c.choose_game_capture(&sessions, &counts, now + GAME_CAPTURE_SLICE);
+        c.choose_game_capture(
+            &sessions,
+            &counts,
+            now + GAME_CAPTURE_SLICE,
+            &ExclusionRules::new(&c.cfg),
+        );
         assert!(!c.game_capture_choice.contains_key(&path));
     }
 
@@ -4928,6 +5100,62 @@ mod tests {
         c.change(Command::Remeasure(EXE.into()), &ss);
         assert!(!c.remeasure.contains(&p));
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.3));
+    }
+
+    #[test]
+    fn remembered_auto_volume_records_only_the_new_session_successful_decrease() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        let game = c.cfg.games.get_mut(&path).unwrap();
+        game.fixed_volume = Some(0.4);
+        game.measured_lufs = Some(-24.);
+        let m = Mock::default();
+        let mut ss = [session("new", false), session("already-quiet", false)];
+        ss[1].volume = 0.4;
+        m.fail_volume_once.set(true);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert!(!c.undo.contains_key(&path));
+        assert_eq!(ss[0].volume, 0.8);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.4);
+        assert_eq!(
+            c.undo.get(&path).and_then(|u| u.get("new")),
+            Some(&(0.8, 0.4))
+        );
+        assert!(!c.undo[&path].contains_key("already-quiet"));
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(c.undo[&path]["new"], (0.8, 0.4));
+        c.change(Command::UndoSession("new".into()), &ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!([ss[0].volume, ss[1].volume], [0.8, 0.4]);
+    }
+
+    #[test]
+    fn remembered_application_does_not_replace_existing_undo_or_record_manual_fix() {
+        let path = normalize_path(EXE);
+        let m = Mock::default();
+        for manual in [false, true] {
+            let mut c = state();
+            let game = c.cfg.games.get_mut(&path).unwrap();
+            game.measured_lufs = Some(-24.);
+            if manual {
+                game.manual_volume = Some(0.4);
+            } else {
+                game.fixed_volume = Some(0.4);
+                c.undo
+                    .entry(path.clone())
+                    .or_default()
+                    .insert("new".into(), (0.9, 0.4));
+            }
+            let mut sessions = [session("new", false)];
+            c.apply(&m, &mut sessions, &fg(), false);
+            assert_eq!(sessions[0].volume, 0.4);
+            if manual {
+                assert!(!c.undo.contains_key(&path));
+            } else {
+                assert_eq!(c.undo[&path]["new"], (0.9, 0.4));
+            }
+        }
     }
 
     #[test]

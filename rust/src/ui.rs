@@ -2877,8 +2877,8 @@ impl Ui {
                 self.set_focus(Some(Action::Tab(next)));
                 self.action(Action::Tab(next));
             }
-            Some(a @ Action::Rule(group, i)) => {
-                if self.tab != 2 || !self.hits.iter().any(|(_, action)| *action == a) {
+            Some(Action::Rule(group, i)) => {
+                if self.tab != 2 {
                     return;
                 }
                 let items = if group == 0 {
@@ -2886,13 +2886,19 @@ impl Ui {
                 } else {
                     &v.settings.exclude_exes
                 };
-                let page = self
-                    .hits
-                    .iter()
-                    .filter(|(_, a)| matches!(a, Action::Rule(g, _) if *g == group))
-                    .count()
-                    .max(1);
-                let i = advance(i, items.len(), page);
+                let mut visible = self.hits.iter().filter_map(|(_, action)| match action {
+                    Action::Rule(g, j) if *g == group && *j < items.len() => Some(*j),
+                    _ => None,
+                });
+                let Some(first) = visible.next() else { return };
+                let (last, page) = visible.fold((first, 1), |(_, page), j| (j, page + 1));
+                let mut next = advance(i, items.len(), page);
+                // A wheel scroll does not change the selected rule. Resume relative
+                // movement within the visible rows when its old focus is offscreen.
+                if !(first..=last).contains(&i) && !matches!(vk, VK_HOME | VK_END) {
+                    next = next.clamp(first, last);
+                }
+                let i = next;
                 self.rule[group] = items.get(i).cloned();
                 self.rule_top[group] = self.rule_top[group].clamp(i.saturating_sub(page - 1), i);
                 self.focus = Some(Action::Rule(group, i));
@@ -5040,6 +5046,53 @@ mod tests {
                 ui.set_focus(None);
             }
             if rule {
+                let items = vec![
+                    "first".into(),
+                    "second".into(),
+                    "third".into(),
+                    "fourth".into(),
+                    "fifth".into(),
+                ];
+                let settings = &mut ui.view.as_mut().unwrap().settings;
+                let saved_items = if group == 0 {
+                    std::mem::replace(&mut settings.game_dirs, items)
+                } else {
+                    std::mem::replace(&mut settings.exclude_exes, items)
+                };
+                let saved_hits = std::mem::replace(
+                    &mut ui.hits,
+                    (1..=3)
+                        .map(|i| (rect(0, 0, 50, 50), Action::Rule(group, i)))
+                        .collect(),
+                );
+                for (key, expected) in [
+                    (VK_DOWN, 1),
+                    (VK_UP, 1),
+                    (VK_HOME, 0),
+                    (VK_END, 4),
+                    (VK_NEXT, 3),
+                    (VK_PRIOR, 1),
+                ] {
+                    ui.rule_top[group] = 1;
+                    ui.set_focus(Some(Action::Rule(group, 0)));
+                    ui.rule[group] = Some("first".into());
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                    ui.key(u32::from(key), &mut None);
+                    assert_eq!(
+                        ui.focus,
+                        Some(Action::Rule(group, expected)),
+                        "group={group}, key={key}"
+                    );
+                    assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                }
+                let settings = &mut ui.view.as_mut().unwrap().settings;
+                if group == 0 {
+                    settings.game_dirs = saved_items;
+                } else {
+                    settings.exclude_exes = saved_items;
+                }
+                ui.hits = saved_hits;
+                ui.rule_top[group] = 0;
                 ui.rule[group] = Some(original.into());
                 ui.displayed_rules[group] = vec![original.into(), other.into()];
                 ui.click(20, 20);
