@@ -375,6 +375,8 @@ struct Controller {
     remeasure_queue: remeasure_queue::Queue,
     pending_volume_feedback: HashMap<String, ScopedCandidate>,
     foreground_feedback: Option<(u64, u32, String)>,
+    foreground_feedback_serial: u64,
+    completion_feedback_path: Option<String>,
     scoped_remeasure: HashMap<String, (u32, String, bool)>,
     session_override: HashMap<String, f32>,
     session_devices: HashMap<String, KnownSession>,
@@ -740,11 +742,16 @@ impl Controller {
     fn feedback(&mut self, pid: u32, message: impl Into<String>) {
         let message = message.into();
         self.status = message.clone();
-        let serial = self
-            .foreground_feedback
-            .as_ref()
-            .map_or(1, |(n, _, _)| n.wrapping_add(1));
-        self.foreground_feedback = Some((serial, pid, message));
+        self.foreground_feedback_serial = self.foreground_feedback_serial.wrapping_add(1);
+        self.foreground_feedback = Some((self.foreground_feedback_serial, pid, message));
+        self.completion_feedback_path = None;
+    }
+
+    fn clear_previous_completion(&mut self, path: &str) {
+        if self.completion_feedback_path.as_deref() == Some(path) {
+            self.foreground_feedback = None;
+            self.completion_feedback_path = None;
+        }
     }
 
     fn hotkey_measurement_pid(&self, path: &str, key: Option<&str>) -> Option<u32> {
@@ -937,6 +944,7 @@ impl Controller {
             self.guard.remove(&path);
         }
         self.clear_measurement_job(&path);
+        self.clear_previous_completion(&path);
         self.remeasure.insert(path.clone());
         self.scoped_remeasure
             .insert(path.clone(), (s.pid, s.key.clone(), session_only));
@@ -1333,6 +1341,7 @@ impl Controller {
                     self.allowed_raise.remove(&s.key);
                 }
                 self.clear_measurement(&path);
+                self.clear_previous_completion(&path);
                 self.remeasure.insert(path.clone());
                 self.remeasure_deadlines.insert(
                     path.clone(),
@@ -1919,7 +1928,7 @@ impl Controller {
                 "ゲームの記憶音量に保存"
             };
             self.reasons
-                .insert(c.path, format!("再計測完了（{scope}）"));
+                .insert(c.path.clone(), format!("再計測完了（{scope}）"));
             self.result_feedback(
                 c.pid,
                 c.hotkey,
@@ -1929,6 +1938,9 @@ impl Controller {
                     c.lufs
                 ),
             );
+            if c.hotkey {
+                self.completion_feedback_path = Some(c.path);
+            }
         }
     }
 
@@ -2609,6 +2621,68 @@ fn restore_on_exit<M: Mixer>(
     Err(format!("終了時にミキサーを復元できませんでした: {error}"))
 }
 
+struct EpicDiscovery {
+    worker: Option<std::thread::JoinHandle<HashSet<String>>>,
+    requested: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Default for EpicDiscovery {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            requested: true,
+            retry_at: None,
+        }
+    }
+}
+
+impl EpicDiscovery {
+    fn request(&mut self) {
+        self.requested = true;
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.requested = true;
+        self.retry_at = Some(now + Duration::from_secs(5));
+    }
+
+    fn tick(
+        &mut self,
+        enabled: bool,
+        now: Instant,
+        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<HashSet<String>>>,
+    ) -> Option<HashSet<String>> {
+        let mut result = None;
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            match self.worker.take().expect("finished worker").join() {
+                Ok(exes) if enabled && !self.requested => result = Some(exes),
+                Ok(_) => {}
+                Err(_) => self.failed(now),
+            }
+        }
+        if enabled
+            && self.requested
+            && self.worker.is_none()
+            && self.retry_at.is_none_or(|deadline| now >= deadline)
+        {
+            match spawn() {
+                Ok(worker) => {
+                    self.worker = Some(worker);
+                    self.requested = false;
+                    self.retry_at = None;
+                }
+                Err(_) => self.failed(now),
+            }
+        }
+        result
+    }
+}
+
 pub fn run(
     path: PathBuf,
     armed: bool,
@@ -2624,8 +2698,7 @@ pub fn run(
     let mut audio = AudioBackend::new()?;
     let mut saver = worker_io::ConfigWriter::start(path.clone())?;
     let mut steam = worker_io::SteamDiscovery::default();
-    let mut epic_scan = None;
-    let mut epic_requested = false;
+    let mut epic = EpicDiscovery::default();
 
     let mut removed_during_discovery = HashSet::new();
     let mut sessions = Vec::new();
@@ -2731,6 +2804,10 @@ pub fn run(
             }
             changed = true;
             match c {
+                Command::ToggleAutoDetect if !state.cfg.auto_detect_dirs => {
+                    epic.request();
+                    state.change(c, if healthy { &sessions } else { &[] });
+                }
                 Command::DiscoverSteam => {
                     if let Err(e) = steam.request() {
                         state.status = e;
@@ -2767,29 +2844,17 @@ pub fn run(
             removed_during_discovery.clear();
         }
 
-        if !provisional && state.cfg.auto_detect_dirs && !epic_requested {
-            epic_requested = true;
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("epic-discovery".into())
-                .spawn(move || {
-                    let _ = tx.send(config::discover_epic_exes());
-                })
-                .is_ok()
-            {
-                epic_scan = Some(rx);
-            }
-        }
-        if let Some(scan) = &epic_scan {
-            match scan.try_recv() {
-                Ok(exes) => {
-                    state.epic_exes = exes;
-                    scan_at = Instant::now();
-                    epic_scan = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => epic_scan = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
+        if let Some(exes) = epic.tick(
+            !provisional && state.cfg.auto_detect_dirs,
+            Instant::now(),
+            || {
+                std::thread::Builder::new()
+                    .name("epic-discovery".into())
+                    .spawn(config::discover_epic_exes)
+            },
+        ) {
+            state.epic_exes = exes;
+            scan_at = Instant::now();
         }
         state.expire_remeasurements();
         if healthy {
@@ -4285,6 +4350,84 @@ mod tests {
         assert!(c.remeasure.contains(&p));
     }
     #[test]
+    fn epic_reenable_replaces_stale_result_without_overlapping_workers() {
+        let now = Instant::now();
+        let mut discovery = EpicDiscovery::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        assert_eq!(
+            discovery.tick(true, now, || std::thread::Builder::new().spawn(move || {
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                HashSet::from(["old".to_owned()])
+            })),
+            None
+        );
+        assert_eq!(discovery.tick(false, now, || panic!("disabled")), None);
+        discovery.request();
+        assert_eq!(discovery.tick(true, now, || panic!("overlap")), None);
+        release.send(()).unwrap();
+        wait_for_epic_worker(&discovery);
+        assert_eq!(
+            discovery.tick(true, now, || std::thread::Builder::new()
+                .spawn(|| HashSet::from(["new".to_owned()]))),
+            None
+        );
+        wait_for_epic_worker(&discovery);
+        assert_eq!(
+            discovery.tick(true, now, || panic!("unsolicited scan")),
+            Some(HashSet::from(["new".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn epic_worker_failure_retries_with_backoff_and_only_while_enabled() {
+        let now = Instant::now();
+        let mut discovery = EpicDiscovery::default();
+        assert_eq!(
+            discovery.tick(true, now, || Err(std::io::Error::other(
+                "mock spawn failure"
+            ))),
+            None
+        );
+        assert_eq!(
+            discovery.tick(true, now + Duration::from_secs(4), || panic!(
+                "retry too early"
+            )),
+            None
+        );
+        let retry = now + Duration::from_secs(5);
+        assert_eq!(discovery.tick(false, retry, || panic!("disabled")), None);
+        assert_eq!(
+            discovery.tick(true, retry, || std::thread::Builder::new()
+                .spawn(|| panic!("mock worker failure"))),
+            None
+        );
+        wait_for_epic_worker(&discovery);
+        assert_eq!(
+            discovery.tick(true, retry, || panic!("worker failure needs backoff")),
+            None
+        );
+        let retry = retry + Duration::from_secs(5);
+        assert_eq!(
+            discovery.tick(true, retry, || std::thread::Builder::new()
+                .spawn(HashSet::new)),
+            None
+        );
+        wait_for_epic_worker(&discovery);
+        assert_eq!(
+            discovery.tick(true, retry, || panic!("unsolicited scan")),
+            Some(HashSet::new())
+        );
+    }
+
+    fn wait_for_epic_worker(discovery: &EpicDiscovery) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !discovery.worker.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < until, "mock scan did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
     fn epic_detection_is_exact_opt_out_and_exclusion_aware() {
         let exe = r"C:\Games\Foo\Bin\Foo.exe";
         let sibling = r"C:\Games\Foo\Bin\Other.exe";
@@ -4640,6 +4783,37 @@ mod tests {
                 .unwrap()
                 .allow_auto_volume_increase
         );
+    }
+
+    #[test]
+    fn accepted_remeasure_retires_only_the_same_games_prior_completion() {
+        let s = session("test", false);
+        let path = normalize_path(&s.exe_path);
+        let sessions = std::slice::from_ref(&s);
+        let mut c = state();
+        c.feedback(s.pid, "prior completion");
+        c.completion_feedback_path = Some(path.clone());
+        let prior_serial = c.foreground_feedback_serial;
+        assert!(c.view(sessions, &fg()).overlay.is_none());
+        c.change(Command::RemeasureForeground(s.pid), sessions);
+        let view = c.view(sessions, &fg());
+        assert!(view.overlay.unwrap().remeasuring);
+        assert!(view.foreground_feedback.is_none());
+        c.change(Command::RemeasureForeground(s.pid), sessions);
+        assert!(
+            c.foreground_feedback
+                .as_ref()
+                .unwrap()
+                .2
+                .contains("再計測中")
+        );
+        assert_ne!(c.foreground_feedback_serial, prior_serial);
+
+        let mut c = state();
+        c.feedback(s.pid + 1, "other game completion");
+        c.completion_feedback_path = Some("another.exe".into());
+        c.change(Command::RemeasureForeground(s.pid), sessions);
+        assert_eq!(c.foreground_feedback.unwrap().2, "other game completion");
     }
 
     #[test]

@@ -3615,6 +3615,8 @@ impl Ui {
                     .is_none_or(|(old, _, _, _)| old != id)
             {
                 self.foreground_feedback = Some((*id, *pid, message.clone(), Instant::now()));
+            } else if v.foreground_feedback.is_none() {
+                self.foreground_feedback = None;
             }
             let register = self.view.as_ref().is_none_or(|old| old.armed != v.armed);
             if self.view.as_ref().is_none_or(|old| old.status != v.status) && !v.status.is_empty() {
@@ -3770,13 +3772,18 @@ impl Ui {
                 .filter(|(_, target, _, at)| {
                     pid != 0 && *target == pid && at.elapsed() < Duration::from_millis(2600)
                 });
+            let measurement = measurement.filter(|_| feedback.is_none());
             if measurement.is_none()
                 && let Some(previous) = self.popup_trace.take()
             {
                 overlay_log(
                     "hide",
                     &previous,
-                    popup_hide_reason(self.view.as_ref(), &previous, pid),
+                    if feedback.is_some() {
+                        "feedback_displayed"
+                    } else {
+                        popup_hide_reason(self.view.as_ref(), &previous, pid)
+                    },
                 );
             }
             if measurement.is_none() && feedback.is_none() {
