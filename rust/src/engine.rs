@@ -371,6 +371,7 @@ struct Controller {
     session_override: HashMap<String, f32>,
     session_devices: HashMap<String, KnownSession>,
     active_endpoint_catalog: Option<HashSet<String>>,
+    reference_inventory_complete: bool,
     capture_uncertainty: HashSet<Option<u32>>,
     remeasure_deadlines: HashMap<String, Instant>,
     game_capture_choice: HashMap<String, GameCaptureChoice>,
@@ -1088,7 +1089,12 @@ impl Controller {
                         self.invalidate_session_measurement(&path, &s.key);
                     }
                     Command::TargetFromSession(_) => {
-                        let lone = !self.has_same_game_sibling(&path, &s.key, ss);
+                        let lone = !self.session_only_scope(
+                            &path,
+                            &s.key,
+                            ss,
+                            self.reference_inventory_complete,
+                        );
                         let level = self.session_loudness.get(&s.key).copied().or_else(|| {
                             if lone {
                                 self.cfg.games[&path].measured_lufs
@@ -1377,8 +1383,11 @@ impl Controller {
             );
         }
         let known_endpoints = self.active_endpoint_catalog.as_ref();
-        let complete_inventory =
-            fresh_catalog && known_endpoints.is_some_and(|ids| ids.is_subset(complete));
+        // Normal scans use a bounded-age authoritative endpoint catalog.
+        // A reference can reuse it only if every endpoint was scanned successfully.
+        self.reference_inventory_complete =
+            known_endpoints.is_some_and(|ids| ids.is_subset(complete));
+        let complete_inventory = fresh_catalog && self.reference_inventory_complete;
         self.session_devices
             .retain(|key, (device, seen, path, _, active)| {
                 live.contains(key)
@@ -2513,6 +2522,7 @@ fn observe_scan(
         Err(e) => {
             state.record_inventory_coverage(false);
             state.active_endpoint_catalog = None;
+            state.reference_inventory_complete = false;
             state.status = e;
             state.streams.clear();
             None
@@ -5545,6 +5555,49 @@ mod tests {
     }
 
     #[test]
+    fn session_reference_requires_complete_inventory_only_for_game_fallback() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        c.cfg.games.get_mut(&path).unwrap().measured_lufs = Some(-20.);
+        let mut s = session("a", false);
+        s.volume = 0.5;
+        let observe = |c: &mut Controller, partial: bool| {
+            let mut catalog = HashSet::from(["device".into()]);
+            if partial {
+                catalog.insert("other endpoint".into());
+            }
+            observe_scan(
+                Ok(ObservedScan {
+                    sessions: vec![s.clone()],
+                    complete: HashSet::from(["device".into()]),
+                    catalog: Some(catalog),
+                    uncertainty: HashSet::new(),
+                    fresh_catalog: false,
+                }),
+                c,
+            )
+            .unwrap()
+            .0
+        };
+        let reference = Command::TargetFromSession("a".into());
+        let before = c.cfg.target_lufs;
+        let ss = observe(&mut c, true);
+        c.change(reference.clone(), &ss);
+        assert_eq!(c.cfg.target_lufs, before);
+        let ss = observe(&mut c, false);
+        c.change(reference.clone(), &ss);
+        assert_eq!(c.cfg.target_lufs, -26.);
+        c.cfg.target_lufs = before;
+        assert!(observe_scan(Err("scan failed".into()), &mut c).is_none());
+        c.change(reference.clone(), &ss);
+        assert_eq!(c.cfg.target_lufs, before);
+        let ss = observe(&mut c, true);
+        c.session_loudness.insert("a".into(), -30.);
+        c.change(reference, &ss);
+        assert_eq!(c.cfg.target_lufs, -36.);
+    }
+
+    #[test]
     fn reference_fallback_ignores_authoritatively_disconnected_sibling() {
         let mut c = state();
         let path = normalize_path(EXE);
@@ -5558,6 +5611,7 @@ mod tests {
         c.change(Command::TargetFromSession("a".into()), &ss[..1]);
         assert_eq!(c.cfg.target_lufs, before);
         c.active_endpoint_catalog = Some(HashSet::from(["device".into()]));
+        c.scanned_with_coverage(&ss[..1], &HashSet::from(["device".into()]));
         c.change(Command::TargetFromSession("a".into()), &ss[..1]);
         assert_ne!(c.cfg.target_lufs, before);
         assert!(c.temporary.contains_key("b"));

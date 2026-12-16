@@ -340,12 +340,15 @@ fn popup_hide_reason(view: Option<&View>, trace: &PopupTrace, foreground: u32) -
         return "audio_scan_failed";
     }
     let path = &trace.path;
-    if view
-        .reasons
-        .get(path)
-        .is_some_and(|s| matches!(s.as_str(), "再計測完了" | "計測完了"))
-    {
-        return "measurement_complete";
+    match view.reasons.get(path).map(String::as_str) {
+        Some(
+            "計測完了"
+            | "再計測完了"
+            | "再計測完了（この再生セッションのみ）"
+            | "再計測完了（ゲームの記憶音量に保存）",
+        ) => return "measurement_complete",
+        Some("計測完了・音量を反映中") => return "applying",
+        _ => {}
     }
     if view
         .settings
@@ -680,7 +683,9 @@ fn tip(a: Action) -> &'static str {
         }
         Bypass => "自動音量調整を一時停止します。もう一度押すと再開します。",
         Row(_) => "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
-        All => "全ゲームの手動固定を解除し、現在の目標音量で音量を再計算します。",
+        All => {
+            "除外中のゲームと再生セッションの0%固定はそのままに、対象ゲームの手動固定を解除して音量を再計算します。ゲーム別の目標音量があればそちらを優先します。"
+        }
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
         Undo => "直前の自動調整前の音量に戻します。",
         Measure => "選択したアプリの音量を測り直します。",
@@ -2575,7 +2580,11 @@ impl Ui {
                 }
             }
             Some(Action::Tab(i)) => {
-                let next = (i + if forward { 1 } else { 2 }) % 3;
+                let next = match vk {
+                    VK_HOME => 0,
+                    VK_END => 2,
+                    _ => (i + if forward { 1 } else { 2 }) % 3,
+                };
                 self.set_focus(Some(Action::Tab(next)));
                 self.action(Action::Tab(next));
             }
@@ -4580,6 +4589,42 @@ mod tests {
                 foreground_feedback: None,
                 popup_trace: None,
             };
+            if action == Action::DelDir {
+                for (from, key, expected) in [
+                    (0, VK_HOME, 0),
+                    (1, VK_HOME, 0),
+                    (2, VK_HOME, 0),
+                    (0, VK_END, 2),
+                    (1, VK_END, 2),
+                    (2, VK_END, 2),
+                    (0, VK_LEFT, 2),
+                    (2, VK_RIGHT, 0),
+                ] {
+                    ui.tab = from;
+                    ui.selected = vec!["session".into()];
+                    ui.top = 4;
+                    ui.current = 37;
+                    ui.set_focus(Some(Action::Tab(from)));
+                    ui.key(u32::from(key), &mut None);
+                    assert_eq!(ui.tab, expected, "from={from}, key={key}");
+                    assert_eq!(ui.focus, Some(Action::Tab(expected)));
+                    if from == expected {
+                        assert_eq!(ui.selected, ["session"]);
+                        assert_eq!(ui.top, 4);
+                        assert_eq!(ui.current, 37);
+                    } else {
+                        assert!(ui.selected.is_empty());
+                        assert_eq!(ui.top, 0);
+                        assert_eq!(ui.current, manual_default(expected));
+                    }
+                }
+                ui.tab = 2;
+                ui.selected = vec!["session".into()];
+                ui.top = 0;
+                ui.current = 100;
+                ui.hits = vec![(rect(0, 0, 50, 50), action)];
+                ui.set_focus(None);
+            }
             if rule {
                 ui.rule[group] = Some(original.into());
                 ui.displayed_rules[group] = vec![original.into(), other.into()];
@@ -5051,6 +5096,25 @@ mod tests {
             popup_hide_reason(Some(&v), &trace, 123),
             "measurement_complete"
         );
+        for (label, expected) in [
+            (
+                "再計測完了（この再生セッションのみ）",
+                "measurement_complete",
+            ),
+            (
+                "再計測完了（ゲームの記憶音量に保存）",
+                "measurement_complete",
+            ),
+            ("計測完了・音量を反映中", "applying"),
+            ("再計測を中止しました", "target_changed"),
+        ] {
+            v.reasons.insert(trace.path.clone(), label.into());
+            assert_eq!(
+                popup_hide_reason(Some(&v), &trace, 123),
+                expected,
+                "{label}"
+            );
+        }
         v.bypass = true;
         assert_eq!(popup_hide_reason(Some(&v), &trace, 123), "control_disabled");
     }
