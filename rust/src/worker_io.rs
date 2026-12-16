@@ -157,40 +157,6 @@ impl FinalWrite {
         result
     }
 }
-#[derive(Default)]
-pub(super) struct SteamDiscovery {
-    worker: Option<JoinHandle<Vec<String>>>,
-}
-
-impl SteamDiscovery {
-    pub(super) fn is_running(&self) -> bool {
-        self.worker.is_some()
-    }
-    pub(super) fn request(&mut self) -> Result<(), String> {
-        if self.worker.is_none() {
-            self.worker = Some(
-                thread::Builder::new()
-                    .name("gvk-steam-discovery".into())
-                    .spawn(config::discover_steam_game_dirs)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn poll(&mut self) -> Option<Result<Vec<String>, String>> {
-        if !self.worker.as_ref()?.is_finished() {
-            return None;
-        }
-        Some(
-            self.worker
-                .take()?
-                .join()
-                .map_err(|_| "Steam ライブラリの検索に失敗しました".into()),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

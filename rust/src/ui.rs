@@ -99,7 +99,6 @@ enum Action {
     AutoDirs,
     AddDir,
     DelDir,
-    Steam,
     AddIgnore,
     DelIgnore,
 }
@@ -128,7 +127,6 @@ fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<A
             | AutoDirs
             | AddDir
             | DelDir
-            | Steam
             | AddIgnore
             | DelIgnore,
         ) => Some(Tab(destination)),
@@ -945,9 +943,8 @@ fn tip(a: Action, live: bool) -> &'static str {
         Enable => "選択したゲームの音量管理を有効/無効に切り替えます。",
         AddDir => "自動検出するゲームフォルダを追加します。",
         AddIgnore => "選んだ実行ファイルと同じ名前を除外します。",
-        Steam => "Steam ライブラリのフォルダを再検出します。",
         AutoDirs => {
-            "対象フォルダ（Steam を含む）と Epic Games Launcher の起動情報から、ゲームを自動検出します。"
+            "対象フォルダや Steam などのゲームを自動検出します。オフからオンにすると再検索します。"
         }
         Ignore => "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。",
         Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
@@ -2234,7 +2231,6 @@ impl Ui {
                         cfg.auto_detect_dirs,
                         true,
                     );
-                    d.btn(x + 184, h - 68, 177, "Steam フォルダを再検出", Steam, true);
                 }
             }
         } else {
@@ -2693,7 +2689,6 @@ impl Ui {
                 | Action::Bypass
                 | Action::Reset(_)
                 | Action::AutoDirs
-                | Action::Steam
                 | Action::HideIgnored
                 | Action::ShowExcluded
         )
@@ -2733,7 +2728,7 @@ impl Ui {
                 registered: self.key_registered,
             }),
             Action::AutoDirs => Some(SettingPress::Toggle(cfg.auto_detect_dirs)),
-            Action::Steam | Action::OpenMixer => Some(SettingPress::Request),
+            Action::OpenMixer => Some(SettingPress::Request),
             Action::HideIgnored | Action::ShowExcluded => {
                 Some(SettingPress::Toggle(cfg.hide_ignored))
             }
@@ -3640,7 +3635,6 @@ impl Ui {
                 }
             }
             AutoDirs => self.send(Command::ToggleAutoDetect),
-            Steam => self.send(Command::DiscoverSteam),
             Rule(i, j) => {
                 if let Some(item) = self.current_painted_rule(
                     i,
@@ -6401,7 +6395,6 @@ mod tests {
             r"対象フォルダを削除：C:\Games"
         );
         assert_eq!(removal_help("除外ルール", None), "除外ルールを削除：未選択");
-        assert!(!tip(Action::Steam, false).is_empty());
     }
 
     #[test]

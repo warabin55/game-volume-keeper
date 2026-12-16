@@ -2,8 +2,7 @@
 #[path = "discovery.rs"]
 mod discovery;
 #[cfg(windows)]
-pub(crate) use discovery::discover_epic_exes;
-pub use discovery::discover_steam_game_dirs;
+pub(crate) use discovery::{LauncherInventory, discover_launchers};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

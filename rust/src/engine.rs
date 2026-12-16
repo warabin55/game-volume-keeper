@@ -85,7 +85,6 @@ pub enum Command {
     TargetFromGame(String),
     AddDir(String),
     RemoveDir(String),
-    DiscoverSteam,
     AddIgnore(String),
     RemoveIgnore(String),
     ToggleAutoDetect,
@@ -166,6 +165,14 @@ fn discovered_with_launcher(cfg: &Settings, path: &str, launcher_match: bool) ->
     let filename = path.rsplit('\\').next().unwrap_or("");
     !excluded(cfg, path)
         && ![
+            "launcher",
+            "launchhelper",
+            "webhelper",
+            "webview2",
+            "cef_helper",
+            "cefsubprocess",
+            "anticheat",
+            "anti_cheat",
             "crash",
             "unins",
             "setup",
@@ -367,7 +374,7 @@ impl GameCaptureChoice {
 
 #[derive(Default)]
 struct Controller {
-    epic_exes: HashSet<String>,
+    launchers: config::LauncherInventory,
     last_touch: HashMap<String, Instant>,
     slider_revision: u64,
     reasons: BTreeMap<String, String>,
@@ -741,15 +748,14 @@ impl Controller {
             Command::SaveStartupChoice => {}
             Command::ToggleAutoDetect => {
                 self.cfg.auto_detect_dirs = !self.cfg.auto_detect_dirs;
-                // Do not classify new games from an older Epic inventory while rescanning.
-                self.epic_exes.clear();
+                // Do not classify new games from an older launcher inventory while rescanning.
+                self.launchers = Default::default();
             }
             Command::AddDir(dir) => self.add_dir(dir),
             Command::RemoveDir(dir) => {
                 let d = normalize_path(dir);
                 self.cfg.game_dirs.retain(|s| normalize_path(s) != d);
             }
-            Command::DiscoverSteam => return false,
             Command::AddIgnore(value) | Command::RemoveIgnore(value) => {
                 let path = normalize_path(value);
                 let file = path.rsplit('\\').next().unwrap_or_default();
@@ -1594,7 +1600,7 @@ impl Controller {
             if !self.cfg.games.contains_key(&path)
                 && !self.forgotten.contains(&path)
                 && self.cfg.auto_detect_dirs
-                && discovered_with_launcher(&self.cfg, &path, self.epic_exes.contains(&path))
+                && discovered_with_launcher(&self.cfg, &path, self.launchers.matches(&path))
             {
                 self.cfg.games.insert(
                     path.clone(),
@@ -2718,13 +2724,13 @@ fn restore_on_exit<M: Mixer>(
     Err(format!("終了時にミキサーを復元できませんでした: {error}"))
 }
 
-struct EpicDiscovery {
-    worker: Option<std::thread::JoinHandle<HashSet<String>>>,
+struct LauncherDiscovery {
+    worker: Option<std::thread::JoinHandle<config::LauncherInventory>>,
     requested: bool,
     retry_at: Option<Instant>,
 }
 
-impl Default for EpicDiscovery {
+impl Default for LauncherDiscovery {
     fn default() -> Self {
         Self {
             worker: None,
@@ -2734,7 +2740,7 @@ impl Default for EpicDiscovery {
     }
 }
 
-impl EpicDiscovery {
+impl LauncherDiscovery {
     fn request(&mut self) {
         self.requested = true;
     }
@@ -2748,8 +2754,8 @@ impl EpicDiscovery {
         &mut self,
         enabled: bool,
         now: Instant,
-        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<HashSet<String>>>,
-    ) -> Option<HashSet<String>> {
+        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<config::LauncherInventory>>,
+    ) -> Option<config::LauncherInventory> {
         let mut result = None;
         if self
             .worker
@@ -2825,10 +2831,8 @@ pub fn run(
     };
     let mut audio = AudioBackend::new()?;
     let mut saver = worker_io::ConfigWriter::start(path.clone())?;
-    let mut steam = worker_io::SteamDiscovery::default();
-    let mut epic = EpicDiscovery::default();
+    let mut launchers = LauncherDiscovery::default();
 
-    let mut removed_during_discovery = HashSet::new();
     let mut sessions = Vec::new();
     let mut scan_at = Instant::now();
     let mut publish_at = scan_at;
@@ -2947,56 +2951,24 @@ pub fn run(
                     );
                     scan_at = Instant::now();
                 }
-                Command::ToggleAutoDetect if !state.cfg.auto_detect_dirs => {
-                    epic.request();
-                    state.change(c, if healthy { &sessions } else { &[] });
-                }
-                Command::DiscoverSteam => {
-                    if let Err(e) = steam.request() {
-                        state.status = e;
-                    } else {
-                        state.status = "Steam ライブラリを検索中…".into();
-                    }
-                }
-                Command::RemoveDir(ref dir) => {
-                    if steam.is_running() {
-                        removed_during_discovery.insert(normalize_path(dir));
+                _ => {
+                    if matches!(c, Command::ToggleAutoDetect) && !state.cfg.auto_detect_dirs {
+                        launchers.request();
                     }
                     state.change(c, if healthy { &sessions } else { &[] });
                 }
-                _ => state.change(c, if healthy { &sessions } else { &[] }),
             }
         }
-        if let Some(result) = steam.poll() {
-            changed = true;
-            match result {
-                Ok(dirs) => {
-                    let previous = state.cfg.game_dirs.len();
-                    for dir in dirs {
-                        if !removed_during_discovery.contains(&normalize_path(&dir)) {
-                            state.add_dir(&dir);
-                        }
-                    }
-                    state.status = format!(
-                        "Steam ライブラリを {} 件追加しました",
-                        state.cfg.game_dirs.len() - previous
-                    );
-                }
-                Err(e) => state.status = e,
-            }
-            removed_during_discovery.clear();
-        }
-
-        if let Some(exes) = epic.tick(
+        if let Some(inventory) = launchers.tick(
             !provisional && state.cfg.auto_detect_dirs,
             Instant::now(),
             || {
                 std::thread::Builder::new()
-                    .name("epic-discovery".into())
-                    .spawn(config::discover_epic_exes)
+                    .name("launcher-discovery".into())
+                    .spawn(config::discover_launchers)
             },
         ) {
-            state.epic_exes = exes;
+            state.launchers = inventory;
             scan_at = Instant::now();
         }
         state.expire_remeasurements();
@@ -4852,14 +4824,14 @@ mod tests {
         assert!(c.remeasure.contains(&p));
     }
     #[test]
-    fn epic_reenable_replaces_stale_result_without_overlapping_workers() {
+    fn launcher_reenable_replaces_stale_result_without_overlapping_workers() {
         let now = Instant::now();
-        let mut discovery = EpicDiscovery::default();
+        let mut discovery = LauncherDiscovery::default();
         let (release, wait) = std::sync::mpsc::channel();
         assert_eq!(
             discovery.tick(true, now, || std::thread::Builder::new().spawn(move || {
                 wait.recv_timeout(Duration::from_secs(2)).unwrap();
-                HashSet::from(["old".to_owned()])
+                config::LauncherInventory::from_dirs(["C:/Old".into()])
             })),
             None
         );
@@ -4867,23 +4839,23 @@ mod tests {
         discovery.request();
         assert_eq!(discovery.tick(true, now, || panic!("overlap")), None);
         release.send(()).unwrap();
-        wait_for_epic_worker(&discovery);
+        wait_for_launcher_worker(&discovery);
         assert_eq!(
             discovery.tick(true, now, || std::thread::Builder::new()
-                .spawn(|| HashSet::from(["new".to_owned()]))),
+                .spawn(|| config::LauncherInventory::from_dirs(["C:/New".into()]))),
             None
         );
-        wait_for_epic_worker(&discovery);
+        wait_for_launcher_worker(&discovery);
         assert_eq!(
             discovery.tick(true, now, || panic!("unsolicited scan")),
-            Some(HashSet::from(["new".to_owned()]))
+            Some(config::LauncherInventory::from_dirs(["C:/New".into()]))
         );
     }
 
     #[test]
-    fn epic_worker_failure_retries_with_backoff_and_only_while_enabled() {
+    fn launcher_worker_failure_retries_with_backoff_and_only_while_enabled() {
         let now = Instant::now();
-        let mut discovery = EpicDiscovery::default();
+        let mut discovery = LauncherDiscovery::default();
         assert_eq!(
             discovery.tick(true, now, || Err(std::io::Error::other(
                 "mock spawn failure"
@@ -4903,7 +4875,7 @@ mod tests {
                 .spawn(|| panic!("mock worker failure"))),
             None
         );
-        wait_for_epic_worker(&discovery);
+        wait_for_launcher_worker(&discovery);
         assert_eq!(
             discovery.tick(true, retry, || panic!("worker failure needs backoff")),
             None
@@ -4911,21 +4883,61 @@ mod tests {
         let retry = retry + Duration::from_secs(5);
         assert_eq!(
             discovery.tick(true, retry, || std::thread::Builder::new()
-                .spawn(HashSet::new)),
+                .spawn(config::LauncherInventory::default)),
             None
         );
-        wait_for_epic_worker(&discovery);
+        wait_for_launcher_worker(&discovery);
         assert_eq!(
             discovery.tick(true, retry, || panic!("unsolicited scan")),
-            Some(HashSet::new())
+            Some(config::LauncherInventory::default())
         );
     }
 
-    fn wait_for_epic_worker(discovery: &EpicDiscovery) {
+    fn wait_for_launcher_worker(discovery: &LauncherDiscovery) {
         let until = Instant::now() + Duration::from_secs(2);
         while !discovery.worker.as_ref().unwrap().is_finished() {
             assert!(Instant::now() < until, "mock scan did not finish");
             std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn launcher_roots_are_additive_but_respect_session_and_rule_filters() {
+        for (exe, expected) in [
+            ("D:/SteamApps/Common/Name/Title.exe", true),
+            ("E:/GOG/Title/Game.exe", true),
+            ("F:/XboxGames/Title/Content/Bin/Game.exe", true),
+            ("F:/XboxGames/Title/Content/GameLaunchHelper.exe", false),
+            ("F:/XboxGames/Title/Content2/Game.exe", false),
+            ("E:/GOG/Title/Launcher.exe", false),
+            ("E:/GOG/Title/UnityCrashHandler.exe", false),
+            ("E:/GOG/Title/Excluded.exe", false),
+            ("E:/GOG/Title/Blocked.exe", false),
+            ("C:/Manual/Game.exe", true),
+            ("C:/Other/Game.exe", false),
+        ] {
+            let mut c = state();
+            c.cfg.games.clear();
+            c.cfg.auto_detect_dirs = true;
+            c.cfg.game_dirs = vec!["C:/Manual".into()];
+            c.cfg.exclude_exes = vec!["Excluded.exe".into(), "E:/GOG/Title/Blocked.exe".into()];
+            c.launchers = config::LauncherInventory::from_dirs([
+                "D:/SteamApps/common/".into(),
+                "E:/GOG/Title".into(),
+                "F:/XboxGames/Title/Content".into(),
+                "C:/".into(),
+            ]);
+            c.scanned(&[]);
+            assert!(c.cfg.games.is_empty());
+            let mut s = session("game", false);
+            s.exe_path = exe.into();
+            c.scanned(&[s]);
+            assert_eq!(
+                c.cfg.games.contains_key(&normalize_path(exe)),
+                expected,
+                "{exe}"
+            );
+            assert_eq!(c.cfg.game_dirs, ["C:/Manual"]);
         }
     }
 
@@ -4943,7 +4955,7 @@ mod tests {
             c.cfg.auto_detect_dirs = auto;
             c.cfg.game_dirs.clear();
             c.cfg.games.clear();
-            c.epic_exes.insert(normalize_path(exe));
+            c.launchers.exes.insert(normalize_path(exe));
             if exclude {
                 c.cfg.exclude_exes.push("Foo.exe".into());
             }
@@ -4968,7 +4980,7 @@ mod tests {
         c.cfg
             .games
             .insert(normalize_path(saved), GameSettings::default());
-        c.epic_exes = [normalize_path(old), normalize_path(saved)].into();
+        c.launchers.exes = [normalize_path(old), normalize_path(saved)].into();
         let mut old_session = session("old-epic", false);
         old_session.exe_path = old.into();
         let mut manual_session = session("manual", false);
@@ -4983,7 +4995,7 @@ mod tests {
         assert!(c.cfg.games.contains_key(&normalize_path(saved)));
         assert!(c.cfg.games.contains_key(&normalize_path(manual)));
 
-        c.epic_exes = [normalize_path(fresh)].into();
+        c.launchers.exes = [normalize_path(fresh)].into();
         c.scanned(&[old_session, fresh_session]);
         assert!(!c.cfg.games.contains_key(&normalize_path(old)));
         assert!(c.cfg.games.contains_key(&normalize_path(fresh)));

@@ -1,5 +1,4 @@
-//! Startup-only Steam library discovery. Never launch Steam or follow VDF paths
-//! onto remote/removable drives. An explicitly configured directory list wins.
+//! Background launcher inventory. Never launch a client or scan entire drives.
 use super::normalize_path;
 use std::{
     collections::BTreeMap,
@@ -185,7 +184,7 @@ fn scan(drives: &[u8], mut roots: Vec<PathBuf>) -> Vec<String> {
     found.into_values().collect()
 }
 
-pub fn discover_steam_game_dirs() -> Vec<String> {
+fn discover_steam_game_dirs() -> Vec<String> {
     #[cfg(windows)]
     {
         scan(&win::fixed_drives(), win::steam_roots())
@@ -228,7 +227,7 @@ fn epic_exe(data: &[u8], drives: &[u8]) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn discover_epic_exes() -> std::collections::HashSet<String> {
+fn discover_epic_exes() -> std::collections::HashSet<String> {
     use std::os::windows::fs::MetadataExt;
     let mut found = std::collections::HashSet::new();
     let drives = win::fixed_drives();
@@ -281,28 +280,354 @@ pub(crate) fn discover_epic_exes() -> std::collections::HashSet<String> {
     found
 }
 
-pub(super) fn default_dirs() -> Vec<String> {
-    let mut dirs = discover_steam_game_dirs();
-    dirs.extend(
-        [
-            r"C:\SquareEnix",
-            r"C:\Riot Games",
-            r"C:\Program Files\Epic Games",
-            r"C:\Program Files (x86)\Epic Games",
-            r"C:\XboxGames",
-            r"C:\Program Files\Petit Planet Launcher\games",
-            r"C:\Program Files\HoYoPlay\games",
-        ]
+const GAME_INSTALLS: [&str; 2] = [
+    r"C:\Program Files\Petit Planet Launcher",
+    r"C:\YostarGames\AZUPRO_JP_Gamelauncher",
+];
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct LauncherInventory {
+    pub(crate) exes: std::collections::HashSet<String>,
+    dirs: std::collections::HashSet<String>,
+}
+
+impl LauncherInventory {
+    pub(crate) fn from_dirs(dirs: impl IntoIterator<Item = String>) -> Self {
+        let dirs = dirs
+            .into_iter()
+            .filter(|dir| local(dir, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+            .map(|dir| normalize_path(&dir))
+            .filter(|dir| Path::new(dir).file_name().is_some())
+            .collect();
+        Self {
+            dirs,
+            ..Default::default()
+        }
+    }
+
+    // The session path is already normalized. Only test whole ancestor names.
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        self.exes.contains(path)
+            || path
+                .match_indices('\\')
+                .any(|(n, _)| self.dirs.contains(&path[..n]))
+    }
+}
+
+fn game_installs(is_dir: impl Fn(&Path) -> bool) -> impl Iterator<Item = String> {
+    GAME_INSTALLS
         .into_iter()
-        .filter(|d| Path::new(d).is_dir())
-        .map(String::from),
-    );
-    dirs
+        .filter(move |dir| is_dir(Path::new(dir)))
+        .map(String::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_launchers() -> LauncherInventory {
+    let mut roots = discover_steam_game_dirs();
+    roots.extend(game_installs(Path::is_dir));
+    roots.extend(discover_gog_game_dirs());
+    roots.extend(discover_xbox_game_dirs());
+    let mut inventory = LauncherInventory::from_dirs(roots);
+    inventory.exes = discover_epic_exes();
+    inventory
+}
+
+// Registry keys are installation hints, not a stable API. Require the
+// matching per-title marker; never use a Galaxy or library root as a game.
+#[cfg(any(windows, test))]
+fn gog_install(
+    id: &str,
+    raw: &str,
+    drives: &[u8],
+    plain: impl Fn(&Path, bool) -> bool,
+) -> Option<String> {
+    let dir = raw.trim_end_matches(['/', '\\']).replace('/', "\\");
+    if id.is_empty()
+        || id.len() > 20
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || !local(&dir, drives)
+        || dir.chars().any(char::is_control)
+        || dir[3..]
+            .split('\\')
+            .any(|p| p.is_empty() || p.ends_with([' ', '.']))
+    {
+        return None;
+    }
+    let key = normalize_path(&dir);
+    let leaf = key.rsplit('\\').next()?;
+    if matches!(
+        leaf,
+        "galaxy"
+            | "gog galaxy"
+            | "gog.com"
+            | "games"
+            | "gog games"
+            | "gog"
+            | "program files"
+            | "program files (x86)"
+            | "windows"
+            | "users"
+            | "programdata"
+    ) {
+        return None;
+    }
+    let path = Path::new(&dir);
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !plain(ancestor, true) {
+            return None;
+        }
+    }
+    plain(&path.join(format!("goggame-{id}.info")), false).then_some(key)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_gog_game_dirs() -> Vec<String> {
+    use std::{
+        collections::BTreeSet,
+        os::windows::fs::MetadataExt,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::{Win32::System::Registry::*, core::w};
+
+    let drives = win::fixed_drives();
+    let mut dirs = BTreeSet::new();
+    let plain = |path: &Path, dir: bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.file_attributes() & 0x400 == 0 && if dir { m.is_dir() } else { m.is_file() }
+        })
+    };
+    for (view, read_view) in [
+        (KEY_WOW64_32KEY, RRF_SUBKEY_WOW6432KEY),
+        (KEY_WOW64_64KEY, RRF_SUBKEY_WOW6464KEY),
+    ] {
+        let mut key = null_mut();
+        // SAFETY: Static wide strings are NUL-terminated. Only enumerate
+        // product IDs; read PATH in the same view without expanding variables.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w!("SOFTWARE\\GOG.com\\Games"),
+                0,
+                KEY_ENUMERATE_SUB_KEYS | view,
+                &mut key,
+            )
+        } != 0
+        {
+            continue;
+        }
+        let mut buf = vec![0u16; 32768];
+        for index in 0..4096 {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            // SAFETY: key is open and len is the writable capacity in UTF-16 units.
+            if unsafe {
+                RegEnumKeyExW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            } != 0
+            {
+                break;
+            }
+            if len == 0 || len > 20 || !name[..len as usize].iter().all(|c| (48..=57).contains(c)) {
+                continue;
+            }
+            let mut bytes = (buf.len() * 2) as u32;
+            // SAFETY: RegEnumKeyExW terminated name, and bytes bounds buf.
+            if unsafe {
+                RegGetValueW(
+                    key,
+                    name.as_ptr(),
+                    w!("PATH"),
+                    RRF_RT_REG_SZ | read_view,
+                    null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            } != 0
+                || bytes < 4
+                || !bytes.is_multiple_of(2)
+            {
+                continue;
+            }
+            let id = String::from_utf16_lossy(&name[..len as usize]);
+            if let Ok(raw) = String::from_utf16(&buf[..bytes as usize / 2 - 1])
+                && let Some(dir) = gog_install(&id, &raw, &drives, plain)
+            {
+                dirs.insert(dir);
+            }
+        }
+        // SAFETY: Each successfully opened key is closed exactly once.
+        unsafe {
+            RegCloseKey(key);
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+// PC GDK flat-file installs default to <drive>:\XboxGames. Treat the
+// Content layout as a heuristic, not as a stable API. Never register the
+// library itself, WindowsApps, or paths taken from arbitrary config XML.
+#[cfg(windows)]
+pub(crate) fn discover_xbox_game_dirs() -> Vec<String> {
+    win::fixed_drives()
+        .into_iter()
+        .flat_map(|drive| xbox_titles(&PathBuf::from(format!(r"{}:\XboxGames", drive as char))))
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn xbox_titles(root: &Path) -> Vec<String> {
+    fn plain(path: &Path, dir: bool) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            if dir {
+                m.is_dir()
+            } else {
+                m.is_file() && m.len() > 0
+            }
+        })
+    }
+    if !plain(root, true) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .take(4096)
+        .flatten()
+        .filter_map(|entry| {
+            let game = entry.path();
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.ends_with(['.', ' ']) || name.contains([':', '\\', '/']) || !plain(&game, true)
+            {
+                return None;
+            }
+            let content = game.join("Content");
+            if !plain(&content, true) || !plain(&content.join("MicrosoftGame.config"), false) {
+                return None;
+            }
+            Some(content.to_str()?.to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn xbox_only_returns_marked_content_directories() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "gvk-xbox-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert!(xbox_titles(&root).is_empty());
+    fs::create_dir(&root).unwrap();
+    let valid = root.join("Example Game").join("Content");
+    fs::create_dir_all(&valid).unwrap();
+    fs::write(valid.join("MicrosoftGame.config"), "<Game/>").unwrap();
+    for bad in ["Unmarked", "Empty", "Folder", "Nested/Title"] {
+        fs::create_dir_all(root.join(bad).join("Content")).unwrap();
+    }
+    fs::write(root.join("Empty/Content/MicrosoftGame.config"), "").unwrap();
+    fs::create_dir(root.join("Folder/Content/MicrosoftGame.config")).unwrap();
+    fs::write(
+        root.join("Nested/Title/Content/MicrosoftGame.config"),
+        "<Game/>",
+    )
+    .unwrap();
+    fs::write(root.join("Unmarked/MicrosoftGame.config"), "<Game/>").unwrap();
+    let result = xbox_titles(&root);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(result, [valid.to_str().unwrap()]);
+}
+
+pub(super) fn default_dirs() -> Vec<String> {
+    [
+        r"C:\SquareEnix",
+        r"C:\Riot Games",
+        r"C:\Program Files\Epic Games",
+        r"C:\Program Files (x86)\Epic Games",
+        r"C:\Program Files\Petit Planet Launcher\games",
+        r"C:\Program Files\HoYoPlay\games",
+    ]
+    .into_iter()
+    .filter(|d| Path::new(d).is_dir())
+    .map(String::from)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gog_requires_a_local_title_with_matching_marker() {
+        let plain = |p: &Path, dir| dir || p.ends_with("goggame-123.info");
+        assert_eq!(
+            gog_install("123", r"D:/GOG Galaxy/Games/Foo/", b"D", plain).as_deref(),
+            Some(r"d:\gog galaxy\games\foo")
+        );
+        for id in ["", "Galaxy", "123/4", "124"] {
+            assert!(gog_install(id, r"D:\Games\Foo", b"D", plain).is_none());
+        }
+        for path in [
+            r"D:\",
+            r"D:\Games",
+            r"D:\GOG Galaxy",
+            r"D:\GOG Galaxy\Games",
+            r"D:\Games\..\Foo",
+            r"D:\Games\Foo.",
+            r"\\server\Foo",
+            r"X:\Games\Foo",
+            r"D:Foo",
+            r"D:\Foo:stream",
+        ] {
+            assert!(gog_install("123", path, b"D", plain).is_none());
+        }
+    }
+
+    #[test]
+    fn gog_stops_before_following_redirected_parents() {
+        assert!(
+            gog_install("123", r"D:\Link\Foo", b"D", |p, _| {
+                assert!(!p.ends_with("Foo"));
+                !p.ends_with("Link")
+            })
+            .is_none()
+        );
+    }
+    #[test]
+    fn launcher_install_roots_must_exist_and_match_complete_components() {
+        assert!(game_installs(|_| false).next().is_none());
+        let inventory = LauncherInventory::from_dirs(game_installs(|_| true));
+        for root in [
+            r"C:\Program Files\Petit Planet Launcher",
+            r"C:\YostarGames\AZUPRO_JP_Gamelauncher",
+        ] {
+            assert!(inventory.matches(&normalize_path(&format!("{root}/Title.exe"))));
+            assert!(inventory.matches(&normalize_path(&format!("{root}/bin/x64/Title.exe"))));
+            assert!(!inventory.matches(&normalize_path(&format!("{root}2/Title.exe"))));
+            assert!(!inventory.matches(&normalize_path(&format!("{root}/../Title.exe"))));
+        }
+    }
+
     #[test]
     fn epic_matches_exact_local_launch_executable() {
         let item = |install: &str, launch: &str, incomplete| {
