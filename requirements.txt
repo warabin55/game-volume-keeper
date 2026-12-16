@@ -1,5 +1,0 @@
-trayhost @ git+https://github.com/warabin55/trayhost.git@v0.3.6
-pycaw>=20240210
-comtypes>=1.4.0
-numpy>=1.26
-pytest>=8.0.0

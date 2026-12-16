@@ -16,8 +16,8 @@ body:
     attributes:
       label: 利用形態 / Install method
       options:
-        - リリース版単一 .exe (GameVolumeKeeper.exe)
-        - ソースから実行 (Python / trayhost)
+        - リリース版単一 .exe (GameVolumeKeeper-Rust.exe)
+        - ソースから実行 (Rust / Cargo)
     validations:
       required: true
 
@@ -25,7 +25,7 @@ body:
     id: version
     attributes:
       label: バージョン / Version
-      placeholder: "例: v0.1.0 / main"
+      placeholder: "例: rust-v0.3.0 / main"
     validations:
       required: true
 
@@ -50,7 +50,7 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: ログ抜粋 / Log excerpt (logs/game-volume-keeper.log)
+      label: ログ抜粋 / Log excerpt (%LOCALAPPDATA%\GameVolumeKeeper-Rust)
       description: 個人情報や不要なパスがあれば伏せたうえで、発生時刻付近のログを貼り付けてください。
       render: text
     validations:
