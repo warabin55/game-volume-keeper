@@ -1416,8 +1416,8 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
             .and_then(|g| g.manual_volume.or(g.fixed_volume))
             .map(percentage);
         let saved = vol.map_or("—".into(), |n| format!("{n}%"));
-        let lufs = g
-            .and_then(|g| g.measured_lufs)
+        let lufs = session
+            .map_or_else(|| g.and_then(|g| g.measured_lufs), |s| s.reference_lufs)
             .map_or("—".into(), |n| format!("{n:.1}"));
         let reason = match session {
             Some(s) => s.session_reason.clone(),
@@ -6031,6 +6031,7 @@ mod tests {
             identity_verified: true,
             key: "1".into(),
             exe_path: path.clone(),
+            reference_lufs: Some(-30.),
             volume: 0.375,
             active: true,
             ..Default::default()
@@ -6143,6 +6144,26 @@ mod tests {
         v.game_remeasure_block
             .insert(path.clone(), "再計測できる対象ゲームの音声がありません");
         assert!(!can_measure(&v, &path, None));
+    }
+
+    #[test]
+    fn active_lufs_does_not_borrow_game_value_for_unmeasured_session() {
+        let mut view = View::default();
+        let path = normalize_path(r"C:\Games\Example.exe");
+        view.settings
+            .games
+            .entry(path.clone())
+            .or_default()
+            .measured_lufs = Some(-20.);
+        view.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
+            exe_path: path,
+            ..Default::default()
+        });
+        assert_eq!(entries(&view, 0)[0].cells[4], "—");
+        view.sessions[0].reference_lufs = Some(-30.);
+        assert_eq!(entries(&view, 0)[0].cells[4], "-30.0");
+        assert_eq!(entries(&view, 1)[0].cells[3], "-20.0");
     }
 
     #[test]

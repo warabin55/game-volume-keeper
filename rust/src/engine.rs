@@ -41,6 +41,7 @@ pub struct View {
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub identity_verified: bool,
+    pub reference_lufs: Option<f64>,
     pub session_fixed: bool,
     pub session_reason: Option<String>,
     pub key: String,
@@ -804,6 +805,14 @@ impl Controller {
         !complete_inventory || self.has_same_game_sibling(path, key, live)
     }
 
+    fn session_reference_lufs(&self, path: &str, key: &str, ss: &[AudioSession]) -> Option<f64> {
+        self.session_loudness.get(key).copied().or_else(|| {
+            let measured = self.cfg.games.get(path)?.measured_lufs?;
+            (!self.session_only_scope(path, key, ss, self.reference_inventory_complete))
+                .then_some(measured)
+        })
+    }
+
     fn uncertain_capture(&self, pid: u32) -> bool {
         self.capture_uncertainty.contains(&None) || self.capture_uncertainty.contains(&Some(pid))
     }
@@ -912,8 +921,8 @@ impl Controller {
                         .get(key)
                         .is_some_and(|(_, _, exe, ..)| *exe == path)
             });
-        let session_only =
-            queued_scope.unwrap_or(false) || self.has_same_game_sibling(&path, &s.key, ss);
+        let session_only = queued_scope.unwrap_or(false)
+            || self.session_only_scope(&path, &s.key, ss, self.reference_inventory_complete);
         if busy || (queued_scope.is_none() && self.remeasure_queue.has_path(&path)) {
             let result = self.remeasure_queue.push(remeasure_queue::Request {
                 path,
@@ -1106,20 +1115,7 @@ impl Controller {
                         self.invalidate_session_measurement(&path, &s.key);
                     }
                     Command::TargetFromSession(_) => {
-                        let lone = !self.session_only_scope(
-                            &path,
-                            &s.key,
-                            ss,
-                            self.reference_inventory_complete,
-                        );
-                        let level = self.session_loudness.get(&s.key).copied().or_else(|| {
-                            if lone {
-                                self.cfg.games[&path].measured_lufs
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(level) = level {
+                        if let Some(level) = self.session_reference_lufs(&path, &s.key, ss) {
                             let base = self
                                 .temporary
                                 .get(&s.key)
@@ -1461,6 +1457,13 @@ impl Controller {
                 );
             }
         }
+        // An observed sibling permanently narrows an in-flight exact request,
+        // even if it closes before the measurement finishes.
+        for (path, (_, key, session_only)) in &mut self.scoped_remeasure {
+            *session_only |= ss
+                .iter()
+                .any(|s| s.key != *key && normalize_path(&s.exe_path) == *path);
+        }
         let tracked = &self.session_devices;
         self.guard.retain(|_, (key, _)| tracked.contains_key(key));
         self.applied.retain(|k, _| tracked.contains_key(k));
@@ -1750,9 +1753,21 @@ impl Controller {
                             .insert(s.key.clone(), (prior_before.unwrap_or(original), adjusted));
                     }
                 }
-                if !duck
-                    && guard.is_none()
+                if guard.is_none()
                     && changed_volume
+                    && self
+                        .deferred_undo
+                        .get(&s.key)
+                        .is_some_and(|(_, before, after)| {
+                            let audible = |base| {
+                                if duck {
+                                    ducked_volume(base, self.cfg.chat_factor, self.cfg.min_volume)
+                                } else {
+                                    base
+                                }
+                            };
+                            !same_mixer_volume(audible(*before), audible(*after))
+                        })
                     && let Some((p, before, after)) = self.deferred_undo.remove(&s.key)
                 {
                     self.undo
@@ -1800,6 +1815,9 @@ impl Controller {
     }
     fn record_inventory_coverage(&mut self, complete: bool) {
         if !complete {
+            for (_, _, session_only) in self.scoped_remeasure.values_mut() {
+                *session_only = true;
+            }
             for candidate in self.pending_volume_feedback.values_mut() {
                 candidate.session_only = true;
             }
@@ -2380,6 +2398,11 @@ impl Controller {
             };
             v.sessions.push(SessionView {
                 identity_verified: exact,
+                reference_lufs: if exact {
+                    self.session_reference_lufs(&p, &s.key, ss)
+                } else {
+                    None
+                },
                 session_fixed,
                 session_reason,
                 remeasure_block,
@@ -5234,6 +5257,54 @@ mod tests {
     }
 
     #[test]
+    fn deferred_scoped_undo_commits_when_chat_gain_reveals_adjustment() {
+        for external in [false, true] {
+            let mut c = state();
+            c.cfg.min_volume = 0.2;
+            let p = normalize_path(EXE);
+            let m = Mock::default();
+            let mut ss = [session("a", false)];
+            ss[0].volume = 0.3;
+            c.change(Command::ToggleChat, &ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            c.pending_volume_feedback.insert(
+                "a".into(),
+                ScopedCandidate {
+                    path: p.clone(),
+                    pid: ss[0].pid,
+                    volume: 0.7,
+                    expected: 0.2,
+                    lufs: -20.,
+                    hotkey: false,
+                    session_only: false,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reported: false,
+                },
+            );
+            c.confirm_scoped_results(&m, &mut ss);
+            c.change(Command::SetChatDb(-18., 1), &ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert!(c.deferred_undo.contains_key("a"));
+            assert!(c.undo_baseline(&ss[0], &p).is_none());
+            c.change(Command::SetChatDb(-6., 2), &ss);
+            m.fail_volume_once.set(true);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert!(c.deferred_undo.contains_key("a"));
+            assert!(c.undo_baseline(&ss[0], &p).is_none());
+            if external {
+                ss[0].volume = 0.4;
+                c.scanned(&ss);
+            }
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(
+                c.undo_baseline(&ss[0], &p),
+                if external { None } else { Some(0.3) },
+            );
+            assert!(!c.deferred_undo.contains_key("a"));
+        }
+    }
+
+    #[test]
     fn hotkey_completion_waits_for_verified_mixer_and_repeated_requests_preserve_target() {
         let mut c = state();
         let p = normalize_path(EXE);
@@ -5729,6 +5800,36 @@ mod tests {
     }
 
     #[test]
+    fn active_session_measurement_scope_never_broadens_after_uncertain_observations() {
+        for mode in [
+            "start partial",
+            "middle partial",
+            "middle sibling",
+            "complete",
+        ] {
+            let mut c = state();
+            let a = session("a", false);
+            let mut b = session("b", false);
+            b.pid += 1;
+            let p = normalize_path(EXE);
+            c.scanned(std::slice::from_ref(&a));
+            if mode == "start partial" {
+                c.reference_inventory_complete = false;
+            }
+            c.begin_session_measurement(&a, std::slice::from_ref(&a), false, None);
+            if mode == "middle partial" {
+                c.record_inventory_coverage(false);
+            }
+            if mode == "middle sibling" {
+                c.scanned(&[a.clone(), b]);
+            }
+            c.scanned(std::slice::from_ref(&a));
+            c.record_inventory_coverage(true);
+            assert_eq!(c.scoped_remeasure[&p].2, mode != "complete", "{mode}");
+        }
+    }
+
+    #[test]
     fn queued_session_scope_does_not_broaden_after_sibling_ends() {
         let mut c = state();
         let p = normalize_path(EXE);
@@ -5894,10 +5995,15 @@ mod tests {
         };
         let reference = Command::TargetFromSession("a".into());
         let before = c.cfg.target_lufs;
+        let shown = |c: &Controller, ss: &[AudioSession]| {
+            c.view(ss, &Foreground::default()).sessions[0].reference_lufs
+        };
         let ss = observe(&mut c, true);
+        assert_eq!(shown(&c, &ss), None);
         c.change(reference.clone(), &ss);
         assert_eq!(c.cfg.target_lufs, before);
         let ss = observe(&mut c, false);
+        assert_eq!(shown(&c, &ss), Some(-20.));
         c.change(reference.clone(), &ss);
         assert_eq!(c.cfg.target_lufs, -26.);
         c.cfg.target_lufs = before;
@@ -5906,6 +6012,7 @@ mod tests {
         assert_eq!(c.cfg.target_lufs, before);
         let ss = observe(&mut c, true);
         c.session_loudness.insert("a".into(), -30.);
+        assert_eq!(shown(&c, &ss), Some(-30.));
         c.change(reference, &ss);
         assert_eq!(c.cfg.target_lufs, -36.);
     }
