@@ -357,7 +357,7 @@ mod tests {
         ] {
             let mut meter = LoudnessMeter::new(rate, 8, 0x63f).unwrap();
             let mut pcm = vec![0.; rate as usize * 8];
-            for (i, frame) in pcm.chunks_exact_mut(8).enumerate() {
+            for (i, frame) in pcm.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 frame[active] = (0.1 * (TAU * hz as f64 * i as f64 / rate as f64).sin()) as f32;
             }
             let levels = meter.feed(&pcm);
