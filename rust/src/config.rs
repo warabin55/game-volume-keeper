@@ -570,13 +570,50 @@ pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+fn reserve_test_dir(candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    candidates
+        .into_iter()
+        .find(|dir| match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("fixture directory: {e}"),
+        })
+        .expect("could not reserve fixture directory")
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_dir(prefix: &str) -> PathBuf {
+    let parent = std::env::temp_dir();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid = std::process::id();
+    reserve_test_dir(
+        (0..128).map(|attempt| parent.join(format!("{prefix}-{pid}-{nonce}-{attempt}"))),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn occupied_fixture_does_not_block_next_candidate() {
+        let root = fixture_dir("gvk-fixture-reservation");
+        let occupied = root.join("occupied");
+        let next = root.join("next");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("sentinel"), b"preserve").unwrap();
+        let actual = reserve_test_dir([occupied.clone(), next.clone()]);
+        assert_eq!(actual, next);
+        assert_eq!(fs::read(occupied.join("sentinel")).unwrap(), b"preserve");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_chat_settings_round_trip() {
-        let dir = std::env::temp_dir().join(format!("gvk-legacy-chat-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = fixture_dir("gvk-legacy-chat");
         let path = dir.join("config.json");
         fs::write(
             &path,

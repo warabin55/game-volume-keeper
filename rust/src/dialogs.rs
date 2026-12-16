@@ -129,7 +129,7 @@ struct Window {
 type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
     static WINDOW:RefCell<Option<Window>>=const{RefCell::new(None)};
-    static RESULT:Cell<Option<DialogResult>>=const{Cell::new(None)};
+    static RESULT:RefCell<Option<DialogResult>>=const{RefCell::new(None)};
     static ANCHORS:Cell<[RECT;GUIDE_STEPS]>=Cell::new([RECT::default();GUIDE_STEPS]);
     static PICKER:RefCell<Option<Picker>>=const{RefCell::new(None)};
 }
@@ -145,8 +145,22 @@ pub fn poll() -> Option<DialogResult> {
         None
     })
 }
+#[test]
+fn pending_result_blocks_new_dialog_until_consumed_once() {
+    assert!(!active());
+    RESULT.with_borrow_mut(|result| *result = Some(DialogResult::Level(Some(-42.0))));
+    assert!(
+        active(),
+        "do not open and cancel a new dialog before polling"
+    );
+    assert!(matches!(poll(), Some(DialogResult::Level(Some(-42.0)))));
+    assert!(poll().is_none());
+    assert!(!active());
+}
+
 pub fn active() -> bool {
-    WINDOW.with(|w| w.try_borrow().map_or(true, |v| v.is_some()))
+    RESULT.with_borrow(Option::is_some)
+        || WINDOW.with(|w| w.try_borrow().map_or(true, |v| v.is_some()))
         || PICKER.with_borrow(Option::is_some)
 }
 pub fn route_guide_key(parent: HWND, key: WPARAM, flags: LPARAM) -> bool {
@@ -934,7 +948,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             Some((parent, Effect::Finish(result))) => {
                 WINDOW.with_borrow_mut(|w| w.take());
-                RESULT.set(result);
+                RESULT.with_borrow_mut(|pending| *pending = result);
                 EnableWindow(parent, 1);
                 DestroyWindow(hwnd);
                 SetActiveWindow(parent);

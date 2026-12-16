@@ -35,6 +35,7 @@ pub struct View {
     pub armed: bool,
     pub bypass: bool,
     pub status: String,
+    pub save_error: Option<String>,
     pub overlay: Option<OverlayView>,
 }
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -382,6 +383,7 @@ struct Controller {
     game_capture_choice: HashMap<String, GameCaptureChoice>,
     dirty: bool,
     status: String,
+    save_error: Option<String>,
 }
 pub(crate) fn local_timestamp() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -436,6 +438,19 @@ fn decision_volume(original: f32, calculated: f32, manual: bool, allow_increase:
 }
 
 impl Controller {
+    fn observe_save_result(&mut self, result: Option<Result<(), String>>) -> bool {
+        let Some(result) = result else {
+            return false;
+        };
+        let next = result.err();
+        self.dirty |= next.is_some();
+        if self.save_error == next {
+            return false;
+        }
+        self.save_error = next;
+        true
+    }
+
     // A rejected first write has an observation baseline, not a successful
     // write. Keep those separate so Undo/restoration never claims ownership.
     fn observed_external_volume(&self, s: &AudioSession) -> bool {
@@ -640,7 +655,7 @@ impl Controller {
             self.status = "基準にするには、ゲーム音量を0%より上げてください".into();
             return;
         }
-        let target = level + 20. * f64::from(base.max(0.005)).log10();
+        let target = level + 20. * f64::from(base).log10();
         self.global_target((target * 10.).round() / 10., false);
     }
 
@@ -1188,6 +1203,14 @@ impl Controller {
             .iter()
             .find(|s| valid(s) && normalize_path(&s.exe_path) == path);
         if let Command::SetEnabled(_, enabled) = c {
+            // Re-adding an already managed game is not a state transition.
+            // Preserve in-flight exact-session work for every sibling.
+            if enabled
+                && self.cfg.games.get(&path).is_some_and(|g| g.enabled)
+                && !excluded(&self.cfg, &path)
+            {
+                return;
+            }
             if let Some(s) = live.filter(|_| enabled) {
                 self.forgotten.remove(&path);
                 self.cfg
@@ -2197,6 +2220,7 @@ impl Controller {
             bypass: self.cfg.bypass,
             slider_revision: self.slider_revision,
             status: self.status.clone(),
+            save_error: self.save_error.clone(),
             ..Default::default()
         };
         for s in ss.iter().filter(|s| valid(s)) {
@@ -2629,11 +2653,7 @@ pub fn run(
         }
         let now = Instant::now();
         let mut changed = activated_now || pending.is_some();
-        if let Some(Err(e)) = saver.poll() {
-            state.dirty = true;
-            state.status = e;
-            changed = true;
-        }
+        changed |= state.observe_save_result(saver.poll());
         // Give periodic mixer and measurement work a turn even during UI drag floods.
         const MAX_COMMANDS_PER_TICK: usize = 32;
         let mut budget = MAX_COMMANDS_PER_TICK;
@@ -2770,7 +2790,7 @@ pub fn run(
             match saver.submit(&state.cfg) {
                 Ok(true) => state.dirty = false,
                 Ok(false) => {}
-                Err(e) => state.status = e,
+                Err(e) => changed |= state.observe_save_result(Some(Err(e))),
             }
             save_at = now + Duration::from_millis(500);
         }
@@ -3017,6 +3037,30 @@ mod tests {
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!(ss[1].volume, 1.);
         assert_eq!(*m.volumes.borrow(), [1.]);
+    }
+
+    #[test]
+    fn save_retry_is_observable() {
+        let mut state = Controller::default();
+        let err = || Some(Err("simulated sharing violation".to_owned()));
+        assert!(state.observe_save_result(err()));
+        assert!(state.dirty);
+        state.status = "unrelated operation".into();
+        assert!(!state.observe_save_result(err()));
+        assert_eq!(
+            state
+                .view(&[], &Foreground::default())
+                .save_error
+                .as_deref(),
+            Some("simulated sharing violation")
+        );
+        assert!(
+            state.observe_save_result(Some(Ok(()))),
+            "successful retry must publish recovery"
+        );
+        assert!(state.view(&[], &Foreground::default()).save_error.is_none());
+        assert_eq!(state.status, "unrelated operation");
+        assert!(state.observe_save_result(err()), "same error can recur");
     }
 
     #[test]
@@ -4512,6 +4556,38 @@ mod tests {
     }
 
     #[test]
+    fn reference_target_uses_positive_sub_half_percent_mixer_volume() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let mut s = session("a", false);
+        c.session_loudness.insert(s.key.clone(), -5.);
+        c.cfg.games.get_mut(&p).unwrap().measured_lufs = Some(-5.);
+        for (volume, expected) in [(0.0025, -57.), (0.005, -51.), (1., -5.), (0.0001, -60.)] {
+            s.volume = volume;
+            c.change(
+                Command::TargetFromSession(s.key.clone()),
+                std::slice::from_ref(&s),
+            );
+            assert_eq!(c.cfg.target_lufs, expected, "live {volume}");
+            c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(volume);
+            c.change(Command::TargetFromGame(EXE.into()), &[]);
+            assert_eq!(c.cfg.target_lufs, expected, "saved {volume}");
+        }
+        s.volume = 0.;
+        c.change(
+            Command::TargetFromSession(s.key.clone()),
+            std::slice::from_ref(&s),
+        );
+        assert_eq!(c.cfg.target_lufs, -60.);
+        assert!(c.status.contains("0%"));
+        c.status.clear();
+        c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(0.);
+        c.change(Command::TargetFromGame(EXE.into()), &[]);
+        assert_eq!(c.cfg.target_lufs, -60.);
+        assert!(c.status.contains("0%"));
+    }
+
+    #[test]
     fn reference_uses_saved_volume_and_clamps_lufs() {
         let mut c = state();
         let p = normalize_path(EXE);
@@ -4606,6 +4682,46 @@ mod tests {
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!(ss[0].volume, 0.4);
     }
+    #[test]
+    fn enabling_already_managed_game_preserves_exact_measurement_and_queue() {
+        let mut c = state();
+        let a = session("a", false);
+        let mut b = session("b", false);
+        b.pid += 1;
+        let ss = [a, b];
+        let p = normalize_path(EXE);
+        c.scanned(&ss);
+        c.begin_session_measurement(&ss[0], &ss, true, None);
+        c.begin_session_measurement(&ss[1], &ss, false, None);
+        let deadline = c.remeasure_deadlines[&p];
+        c.dirty = false;
+        c.change(Command::SetEnabled(p.clone(), true), &ss);
+        assert_eq!(c.remeasure_deadlines.get(&p), Some(&deadline));
+        assert_eq!(c.scoped_remeasure[&p].1, ss[0].key);
+        assert!(c.pending_hotkey.contains(&p));
+        assert!(c.remeasure_queue.has_path(&p));
+        assert!(!c.dirty);
+
+        c.clear_request(&p);
+        c.pending_volume_feedback.insert(
+            ss[0].key.clone(),
+            ScopedCandidate {
+                session_only: true,
+                path: p.clone(),
+                pid: ss[0].pid,
+                volume: 0.4,
+                expected: ss[0].volume,
+                lufs: -20.,
+                hotkey: true,
+                deadline,
+                reported: false,
+            },
+        );
+        c.change(Command::SetEnabled(p.clone(), true), &ss);
+        assert!(c.pending_volume_feedback.contains_key(&ss[0].key));
+        assert!(c.remeasure_queue.has_path(&p));
+    }
+
     #[test]
     fn explicit_readd_removes_matching_exclusions_and_retains_others() {
         let mut c = state();

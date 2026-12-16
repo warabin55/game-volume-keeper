@@ -282,8 +282,7 @@ mod tests {
     }
     #[test]
     fn recognizes_local_canonical_spelling_without_conflating_installations() {
-        let dir = std::env::temp_dir().join(format!("gvk-startup-path-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = crate::config::fixture_dir("gvk-startup-path");
         let original = dir.join("Example.exe");
         let alias = dir.join("Independent.exe");
         fs::write(&original, b"test").unwrap();

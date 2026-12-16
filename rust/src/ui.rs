@@ -474,11 +474,11 @@ fn manual_default(tab: usize) -> i32 {
 }
 
 fn selected_volume(rows: &[Entry], selected: &[String], preferred: &str) -> Option<i32> {
-    let volume = |key: &str| {
-        rows.iter()
-            .find(|r| r.actionable && r.key == key)
-            .map(|r| r.volume)
-    };
+    let mut volumes = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows.iter().filter(|r| r.actionable) {
+        volumes.entry(row.key.as_str()).or_insert(row.volume);
+    }
+    let volume = |key: &str| volumes.get(key).copied();
     selected
         .iter()
         .find(|key| *key == preferred)
@@ -948,8 +948,11 @@ fn display_notice<'a>(
     notice: &'a str,
     recovery: Option<&'a str>,
     fallback: &'a str,
+    save_error: Option<&'a str>,
 ) -> (&'a str, bool) {
-    if !notice.is_empty() {
+    if let Some(error) = save_error {
+        (error, true)
+    } else if !notice.is_empty() {
         (notice, false)
     } else if let Some(recovery) = recovery {
         (recovery, true)
@@ -963,18 +966,38 @@ fn display_notice<'a>(
 fn current_operation_notice_takes_priority_over_update_recovery() {
     let recovery = Some("旧版に戻しました");
     assert_eq!(
-        display_notice("登録できません", recovery, "計測不可"),
+        display_notice("登録できません", recovery, "計測不可", None),
         ("登録できません", false)
     );
     assert_eq!(
-        display_notice("", recovery, "計測不可"),
+        display_notice("", recovery, "計測不可", None),
         ("旧版に戻しました", true)
     );
     assert_eq!(
-        display_notice("保存できません", None, "計測不可"),
+        display_notice("保存できません", None, "計測不可", None),
         ("保存できません", false)
     );
-    assert_eq!(display_notice("", None, "計測不可"), ("計測不可", false));
+    assert_eq!(
+        display_notice("", None, "計測不可", None),
+        ("計測不可", false)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn save_error_remains_visible_until_writer_reports_recovery() {
+    let recovery = Some("旧版に戻しました");
+    let save = Some("設定を保存できません");
+    for notice in ["", "別の操作"] {
+        assert_eq!(
+            display_notice(notice, recovery, "計測不可", save),
+            ("設定を保存できません", true)
+        );
+    }
+    assert_eq!(
+        display_notice("", recovery, "計測不可", None),
+        ("旧版に戻しました", true)
+    );
 }
 
 fn removal_help(kind: &str, selected: Option<&str>) -> String {
@@ -1918,9 +1941,14 @@ impl Ui {
         );
         c.label(c.area(35, 69, 108, 30), "基本設定", FG, true, false);
         let (upd, lbl, can, action) = update_state();
-        let measure_notice = if self.tab != 2 && armed && !self.selected.is_empty() {
-            let data = entries(v, self.tab);
-            let mut selected = data.iter().filter(|row| self.selected.contains(&row.key));
+        let selection: std::collections::HashSet<_> =
+            self.selected.iter().map(String::as_str).collect();
+        let measure_notice = if self.tab != 2 && armed && !selection.is_empty() {
+            let data =
+                self.painted_rows_cache[self.tab].get_or_insert_with(|| entries(v, self.tab));
+            let mut selected = data
+                .iter()
+                .filter(|row| selection.contains(row.key.as_str()));
             selected.next().and_then(|row| {
                 let reason =
                     measure_block(v, &row.path, (self.tab == 0).then_some(row.key.as_str()))?;
@@ -1931,17 +1959,20 @@ impl Ui {
         } else {
             None
         };
-        let (notice, is_recovery) = display_notice(
+        let save_error = self.view.as_ref().and_then(|v| v.save_error.as_deref());
+        let save_notice = save_error.map(|e| format!("設定を保存できません: {e}"));
+        let (notice, highlighted) = display_notice(
             &self.notice,
             self.recovery_notice.as_deref(),
             measure_notice.unwrap_or(&upd),
+            save_notice.as_deref(),
         );
         d.text(
             145,
             69,
             w - 330,
             notice,
-            if is_recovery { YELLOW } else { DIM },
+            if highlighted { YELLOW } else { DIM },
         );
         d.btn(w - 178, 69, 143, &lbl, action, can);
         let k = w - 415;
@@ -2132,7 +2163,7 @@ impl Ui {
                 self.displayed_rows.push((idx, row.key.clone()));
                 let y = FIRST + ROW * (idx - self.top) as i32;
                 let r = c.area(30, y, b, ROW);
-                if self.selected.contains(&row.key) {
+                if selection.contains(row.key.as_str()) {
                     c.fill(r, 0x834d28, 0);
                 }
                 d.hits.push((r, Row(idx)));
@@ -2200,7 +2231,7 @@ impl Ui {
             let mut x = 30;
             let ok = armed && !self.selected.is_empty();
             let selected = data.iter().filter(|row| {
-                self.selected.contains(&row.key) && row.actionable && !row.path.is_empty()
+                selection.contains(row.key.as_str()) && row.actionable && !row.path.is_empty()
             });
             let enable_label = if !ok {
                 "有効/無効"
@@ -2286,7 +2317,7 @@ impl Ui {
                 Undo,
                 ok && data
                     .iter()
-                    .any(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, Undo)),
+                    .any(|r| selection.contains(r.key.as_str()) && row_eligible(v, live, r, Undo)),
             );
         }
         if self.tip_visible
@@ -2600,6 +2631,19 @@ impl Ui {
             self.invalidate();
         }
     }
+    fn prepare_close_dialog(&mut self) {
+        // Disabling the owner sends a synchronous WM_CANCELMODE while STATE
+        // is borrowed. Clear the interaction before that callback can be skipped.
+        self.cancel_drag();
+        unsafe {
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+        }
+        self.cancel_hotkey_capture();
+        self.notice.clear();
+    }
+
     fn cancel_drag(&mut self) {
         self.apply_all_pressed = false;
         self.volume_pressed = None;
@@ -2995,6 +3039,14 @@ impl Ui {
             .filter(|s| !s.is_empty());
         let help = "Tab / Shift+Tab：移動\n矢印：タブ・一覧・スライダーを操作\nEnter / Space：実行・選択\nShift+F10：ゲーム一覧のメニュー";
         let mut help = detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"));
+        if let Some(error) = self.view.as_ref().and_then(|v| v.save_error.as_deref()) {
+            help.push_str("\n\n設定を保存できません：");
+            help.push_str(error);
+            if !self.notice.is_empty() {
+                help.push_str("\n\n現在の通知：");
+                help.push_str(&self.notice);
+            }
+        }
         if let Some(recovery) = &self.recovery_notice {
             help.push_str("\n\n更新からの復旧：");
             help.push_str(recovery);
@@ -3705,10 +3757,13 @@ impl Ui {
                 crate::update_install::mark_ready();
                 self.ready = true;
             }
+            self.painted_rows_cache = [None, None];
             if !self.selected.is_empty() || self.focus_row.is_some() {
                 let rows = entries(&v, self.tab);
+                let keys: std::collections::HashSet<_> =
+                    rows.iter().map(|r| r.key.as_str()).collect();
                 let count = self.selected.len();
-                self.selected.retain(|k| rows.iter().any(|r| &r.key == k));
+                self.selected.retain(|k| keys.contains(k.as_str()));
                 if self.selected.len() != count {
                     self.current = selected_volume(
                         &rows,
@@ -3735,13 +3790,15 @@ impl Ui {
                 if self
                     .focus_row
                     .as_ref()
-                    .is_some_and(|key| !rows.iter().any(|r| &r.key == key))
+                    .is_some_and(|key| !keys.contains(key.as_str()))
                 {
                     self.set_focus(Some(Action::Tab(self.tab)));
                 }
+                if self.tab < 2 {
+                    self.painted_rows_cache[self.tab] = Some(rows);
+                }
             }
             self.slider_display.acknowledge(v.slider_revision);
-            self.painted_rows_cache = [None, None];
             self.view = Some(v);
             if register {
                 self.register();
@@ -4191,8 +4248,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if !dialogs::active() {
                             // Opening the dialog can send a reentrant WM_KILLFOCUS
                             // while STATE is already borrowed. Restore hotkeys first.
-                            ui.cancel_hotkey_capture();
-                            ui.notice.clear();
+                            ui.prepare_close_dialog();
                             dialogs::confirm_close(
                                 ui.hwnd,
                                 ui.autostart || ui.offer_startup_default,
@@ -4956,6 +5012,14 @@ mod tests {
                 ui.set_focus(None);
             }
             if action == Action::Undo {
+                ui.drag = Some((0, rect(0, 0, 100, 20), -40.));
+                ui.prepare_close_dialog();
+                ui.mouse(100, 10);
+                ui.finish_drag(100, 10);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "closing during a drag must not commit a changed target"
+                );
                 ui.drag = Some((1, rect(0, 0, 100, 20), 10.));
                 ui.hits = vec![(rect(0, 0, 50, 50), Action::Set)];
                 ui.set_focus(Some(Action::Set));
@@ -5565,6 +5629,39 @@ mod tests {
         let painted = [(0, "b".into()), (1, "a".into())];
         assert_eq!(painted_index(&painted, "a"), Some(1));
         assert_eq!(painted_index(&painted[..1], "a"), None);
+    }
+
+    #[test]
+    fn indexed_selection_matches_linear_reference() {
+        for n in [0, 1, 1000] {
+            let rows: Vec<_> = (0..n)
+                .map(|i| Entry {
+                    actionable: i % 7 == 0,
+                    key: (i / 2).to_string(),
+                    path: String::new(),
+                    volume: i % 101,
+                    enabled: true,
+                    mute: false,
+                    cells: Vec::new(),
+                })
+                .collect();
+            let selection: Vec<_> = (0..n).rev().map(|i| i.to_string()).collect();
+            for selected in [&selection[..], &selection[..selection.len().min(1)]] {
+                for preferred in ["missing", "10", "0"] {
+                    let volume = |key: &str| {
+                        rows.iter()
+                            .find(|r| r.actionable && r.key == key)
+                            .map(|r| r.volume)
+                    };
+                    let before = selected
+                        .iter()
+                        .find(|key| *key == preferred)
+                        .and_then(|key| volume(key))
+                        .or_else(|| selected.iter().rev().find_map(|key| volume(key)));
+                    assert_eq!(selected_volume(&rows, selected, preferred), before);
+                }
+            }
+        }
     }
 
     #[test]
