@@ -75,6 +75,15 @@ mod app {
         provisional: bool,
     }
 
+    fn first_run_startup_offer(
+        interactive_control: bool,
+        restart: bool,
+        config_missing: bool,
+        registration_missing: impl FnOnce() -> bool,
+    ) -> bool {
+        interactive_control && !restart && config_missing && registration_missing()
+    }
+
     fn launch_flags(args: &[OsString]) -> Result<LaunchFlags, String> {
         let watchdog = args.len() == 1 && args[0] == "--watchdog";
         let mut flags = LaunchFlags {
@@ -289,6 +298,12 @@ mod app {
         };
         let path = config::default_path();
         let _settings_lock = config::lock_directory(&path)?;
+        let offer_startup_default = first_run_startup_offer(
+            armed && !background,
+            flags.provisional || update_install::is_validated_restart(),
+            matches!(path.try_exists(), Ok(false)),
+            crate::startup::no_registration,
+        );
         let (command_tx, command_rx) = mpsc::channel();
         let (view_tx, view_rx) = crate::view_mailbox::mailbox();
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -304,8 +319,11 @@ mod app {
             view_rx,
             command_tx.clone(),
             finished_rx,
-            background,
-            armed,
+            ui::LaunchUi {
+                background,
+                armed,
+                offer_startup_default,
+            },
             interactive_exit,
             suppress_exit_warning,
         );
@@ -415,6 +433,24 @@ mod app {
                 check_import_reservation(Err(std::io::Error::other("event check failed"))),
                 Err("event check failed".into())
             );
+        }
+
+        #[test]
+        fn startup_offer_requires_a_new_interactive_controller_without_registration() {
+            assert!(first_run_startup_offer(true, false, true, || true));
+            assert!(!first_run_startup_offer(true, false, true, || false));
+            for (interactive, restart, missing) in [
+                (false, false, true),
+                (true, true, true),
+                (true, false, false),
+            ] {
+                assert!(!first_run_startup_offer(
+                    interactive,
+                    restart,
+                    missing,
+                    || { panic!("ineligible launch must not check registration") }
+                ));
+            }
         }
 
         fn parse(args: &[&str]) -> Result<LaunchFlags, String> {

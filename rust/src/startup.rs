@@ -214,6 +214,10 @@ fn stale_registration(cmd: &[u16]) -> bool {
     )
 }
 
+pub fn no_registration() -> bool {
+    matches!(read(), Ok(None))
+}
+
 pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
     if !armed {
         return Err("Preview cannot change Windows startup. Launch with --armed first.".into());

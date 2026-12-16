@@ -1,6 +1,8 @@
 //! Rust settings have their own file. Python files are read only on explicit import.
 #[path = "discovery.rs"]
 mod discovery;
+#[cfg(windows)]
+pub(crate) use discovery::discover_epic_exes;
 pub use discovery::discover_steam_game_dirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -196,6 +196,91 @@ pub fn discover_steam_game_dirs() -> Vec<String> {
     }
 }
 
+// Epic documents the default directory and .item files; the JSON fields are
+// launcher metadata, not a versioned API. Unsupported records fail closed.
+#[cfg(any(windows, test))]
+fn epic_exe(data: &[u8], drives: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Item {
+        install_location: String,
+        launch_executable: String,
+        #[serde(default, rename = "bIsIncompleteInstall")]
+        b_is_incomplete_install: bool,
+    }
+    let item: Item =
+        serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)).ok()?;
+    let install = item.install_location.trim_end_matches(['\\', '/']);
+    let launch = &item.launch_executable;
+    let first = launch.as_bytes().first().copied()?;
+    if item.b_is_incomplete_install
+        || !local(install, drives)
+        || matches!(first, b'\\' | b'/')
+        || launch.contains([':', '\0', '"', '*', '?', '<', '>', '|'])
+        || launch
+            .split(['\\', '/'])
+            .any(|part| part.is_empty() || part.ends_with(['.', ' ']))
+    {
+        return None;
+    }
+    let path = normalize_path(&format!("{install}\\{launch}"));
+    path.ends_with(".exe").then_some(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_epic_exes() -> std::collections::HashSet<String> {
+    use std::os::windows::fs::MetadataExt;
+    let mut found = std::collections::HashSet::new();
+    let drives = win::fixed_drives();
+    let Some(program_data) = std::env::var_os("ProgramData").map(PathBuf::from) else {
+        return found;
+    };
+    if !local(&program_data.to_string_lossy(), &drives) {
+        return found;
+    }
+    let plain = |path: &Path, dir: bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.file_attributes() & 0x400 == 0 && if dir { m.is_dir() } else { m.is_file() }
+        })
+    };
+    let manifest_dir = program_data.join(r"Epic\EpicGamesLauncher\Data\Manifests");
+    // No traversal through junctions or symbolic links to redirected stores.
+    for parent in manifest_dir
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if !plain(parent, true) {
+            return found;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(manifest_dir) else {
+        return found;
+    };
+    const MAX: u64 = 1024 * 1024;
+    for entry in entries.take(4096).flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.eq_ignore_ascii_case("item"))
+            || !plain(&path, false)
+        {
+            continue;
+        }
+        let Ok(file) = File::open(path) else { continue };
+        let mut data = Vec::new();
+        if file.take(MAX + 1).read_to_end(&mut data).is_ok()
+            && data.len() as u64 <= MAX
+            && let Some(exe) = epic_exe(&data, &drives)
+        {
+            found.insert(exe);
+        }
+    }
+    found
+}
+
 pub(super) fn default_dirs() -> Vec<String> {
     let mut dirs = discover_steam_game_dirs();
     dirs.extend(
@@ -218,6 +303,33 @@ pub(super) fn default_dirs() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn epic_matches_exact_local_launch_executable() {
+        let item = |install: &str, launch: &str, incomplete| {
+            serde_json::to_vec(&serde_json::json!({
+                "InstallLocation": install, "LaunchExecutable": launch,
+                "bIsIncompleteInstall": incomplete
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            epic_exe(&item(r"D:\My Games\Foo", r"Bin/Foo.EXE", false), b"CD").as_deref(),
+            Some(r"d:\my games\foo\bin\foo.exe")
+        );
+        for (install, launch, incomplete) in [
+            (r"D:\", "Foo.exe", false),
+            (r"D:\Games", "../Foo.exe", false),
+            (r"D:\Games", r"\Foo.exe", false),
+            (r"D:\Games", r"C:\Foo.exe", false),
+            (r"\\server\share\Foo", "Foo.exe", false),
+            (r"Z:\Games", "Foo.exe", false),
+            (r"D:\Games", "Foo.exe", true),
+            (r"D:\Games", "Foo.dll", false),
+        ] {
+            assert!(epic_exe(&item(install, launch, incomplete), b"CD").is_none());
+        }
+    }
+
     #[test]
     fn old_and_new_vdf() {
         let text = r#""libraryfolders" {

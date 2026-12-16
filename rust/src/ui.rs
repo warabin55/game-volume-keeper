@@ -128,6 +128,7 @@ thread_local! {
     static SESSION_END: RefCell<Option<SessionEnd>> = const { RefCell::new(None) };
     static UPDATE_CONFIRM: RefCell<Option<UpdateConfirm>> = const { RefCell::new(None) };
     static UPDATE_MODAL: Cell<bool> = const { Cell::new(false) };
+    static APPLY_ALL: Cell<Option<HWND>> = const { Cell::new(None) };
     static REMOVAL: RefCell<Option<Removal>> = const { RefCell::new(None) };
     static ROW_MENU: RefCell<Option<RowMenu>> = const { RefCell::new(None) };
     static ROW_MENU_MODAL: Cell<bool> = const { Cell::new(false) };
@@ -225,6 +226,33 @@ fn present_removal(present: impl FnOnce(&Removal) -> bool, resolve: impl FnOnce(
     }
 }
 
+const APPLY_ALL_WARNING: u32 = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+const APPLY_ALL_QUESTION: &str = "除外されていない記憶済みゲームすべての音量固定を解除し、目標音量に合わせて調整し直します。\n\nゲームごとの目標音量は残ります。ゲーム単位で0%に固定している場合も固定が解除され、音が出ることがあります。再生セッションだけを0%に固定している場合はその固定を保持します。\n\n続けますか？";
+
+fn present_apply_all(present: impl FnOnce(HWND) -> bool, resolve: impl FnOnce(HWND)) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REMOVAL_MODAL.with(|busy| busy.set(false));
+        }
+    }
+    if UPDATE_MODAL.with(Cell::get)
+        || REMOVAL_MODAL.with(Cell::get)
+        || ROW_MENU_MODAL.with(Cell::get)
+        || !STATE.with(|state| state.try_borrow_mut().is_ok())
+    {
+        return;
+    }
+    let Some(owner) = APPLY_ALL.take() else {
+        return;
+    };
+    REMOVAL_MODAL.with(|busy| busy.set(true));
+    let _reset = Reset;
+    if present(owner) {
+        resolve(owner);
+    }
+}
+
 fn removal_still_current(request: &Removal, view: &View, tab: usize, selected: &[String]) -> bool {
     view.activated
         && view.armed
@@ -263,6 +291,7 @@ struct Ui {
     hover: Option<(Action, Instant)>,
     tip_visible: bool,
     autostart: bool,
+    offer_startup_default: bool,
     notice: String,
     recovery_notice: Option<String>,
     update_text: String,
@@ -501,6 +530,56 @@ impl Canvas {
             DeleteObject(b);
         }
     }
+    fn tooltip(&self, hit: RECT, client: RECT, text: &str) {
+        unsafe {
+            let old = SelectObject(self.dc, self.body);
+            let text = wide(text);
+            let pad = scaled(9, self.dpi).max(1);
+            let edge = scaled(12, self.dpi).max(1);
+            let gap = scaled(4, self.dpi).max(1);
+            let available = (client.right - client.left - 2 * (edge + pad)).max(1);
+            let mut measured = RECT::default();
+            DrawTextW(
+                self.dc,
+                text.as_ptr(),
+                -1,
+                &mut measured,
+                DT_NOPREFIX | DT_SINGLELINE | DT_CALCRECT,
+            );
+            let flags = DT_NOPREFIX
+                | if measured.right <= available {
+                    DT_SINGLELINE
+                } else {
+                    measured = RECT {
+                        right: available,
+                        ..RECT::default()
+                    };
+                    DT_WORDBREAK
+                };
+            if flags & DT_WORDBREAK != 0 {
+                DrawTextW(
+                    self.dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut measured,
+                    flags | DT_CALCRECT,
+                );
+            }
+            let (outer, mut inner) = tooltip_layout(
+                hit,
+                client,
+                measured.right.min(available),
+                measured.bottom,
+                edge,
+                pad,
+                gap,
+            );
+            self.fill(outer, PANEL, 5);
+            SetTextColor(self.dc, FG);
+            DrawTextW(self.dc, text.as_ptr(), -1, &mut inner, flags);
+            SelectObject(self.dc, old);
+        }
+    }
     pub(crate) fn label(&self, mut r: RECT, s: &str, color: u32, bold: bool, center: bool) {
         unsafe {
             let old = SelectObject(self.dc, if bold { self.bold } else { self.body });
@@ -520,6 +599,105 @@ impl Canvas {
         }
     }
 }
+fn tooltip_layout(
+    hit: RECT,
+    client: RECT,
+    width: i32,
+    height: i32,
+    edge: i32,
+    pad: i32,
+    gap: i32,
+) -> (RECT, RECT) {
+    let w = width + 2 * pad;
+    let h = height + 2 * pad;
+    let x = hit
+        .left
+        .min(client.right - edge - w)
+        .max(client.left + edge);
+    let below = hit.bottom + gap;
+    let y = if below + h <= client.bottom - gap {
+        below
+    } else {
+        hit.top - gap - h
+    };
+    let y = y.max(client.top + gap);
+    let outer = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: (y + h).min(client.bottom),
+    };
+    (
+        outer,
+        RECT {
+            left: x + pad,
+            top: y + pad,
+            right: x + w - pad,
+            bottom: outer.bottom - pad,
+        },
+    )
+}
+
+#[test]
+fn tooltip_uses_measured_width_with_equal_padding_and_fits_at_corner() {
+    let client = RECT {
+        right: 350,
+        bottom: 200,
+        ..RECT::default()
+    };
+    let hit = RECT {
+        left: 316,
+        top: 172,
+        right: 345,
+        bottom: 196,
+    };
+    for (width, height) in [(52, 18), (310, 48)] {
+        let (outer, inner) = tooltip_layout(hit, client, width, height, 8, 9, 4);
+        assert_eq!(inner.right - inner.left, width);
+        assert_eq!(outer.right - inner.right, 9);
+        assert_eq!(inner.left - outer.left, 9);
+        assert!(outer.bottom < hit.top);
+        assert!(outer.right <= client.right - 8);
+    }
+}
+
+#[test]
+fn apply_all_is_cancel_default_and_resolves_exactly_once_after_yes() {
+    assert_eq!(APPLY_ALL_WARNING & MB_DEFMASK, MB_DEFBUTTON2);
+    let owner = 1usize as HWND;
+    APPLY_ALL.set(Some(owner));
+    STATE.with(|state| {
+        let _busy = state.borrow_mut();
+        present_apply_all(|_| panic!("presented under Ui borrow"), |_| unreachable!());
+    });
+    let calls = Cell::new(0);
+    present_apply_all(
+        |hwnd| {
+            assert_eq!(hwnd, owner);
+            assert!(STATE.with(|state| state.try_borrow_mut().is_ok()));
+            false
+        },
+        |_| calls.set(calls.get() + 1),
+    );
+    assert_eq!(calls.get(), 0);
+    APPLY_ALL.set(Some(owner));
+    present_apply_all(
+        |_| {
+            present_apply_all(|_| panic!("nested confirmation"), |_| unreachable!());
+            true
+        },
+        |hwnd| {
+            assert_eq!(hwnd, owner);
+            calls.set(calls.get() + 1);
+        },
+    );
+    present_apply_all(
+        |_| panic!("confirmation presented twice"),
+        |_| unreachable!(),
+    );
+    assert_eq!(calls.get(), 1);
+}
+
 fn canvas_dpi(dpi: i32, width: i32, height: i32) -> i32 {
     dpi.min(width * 96 / COMPACT_WIDTH)
         .min(height * 96 / COMPACT_HEIGHT)
@@ -704,7 +882,9 @@ fn tip(a: Action) -> &'static str {
         AddDir => "自動検出するゲームフォルダを追加します。",
         AddIgnore => "選んだ実行ファイルと同じ名前を除外します。",
         Steam => "Steam ライブラリのフォルダを再検出します。",
-        AutoDirs => "手動追加とSteam検出の両方の対象フォルダから、ゲームを自動検出します。",
+        AutoDirs => {
+            "対象フォルダ（Steam を含む）と Epic Games Launcher の起動情報から、ゲームを自動検出します。"
+        }
         Ignore => "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。",
         Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
         Set | Slider(_) => "スライダーの音量で、選択したアプリを手動固定します。",
@@ -2032,15 +2212,7 @@ impl Ui {
         {
             let msg = tip(a);
             if !msg.is_empty() {
-                let n = (msg.chars().count() as i32 * 13 + 22).min(w - 24);
-                let x = (r.left * 96 / c.dpi).min(w - n - 12);
-                let y = if r.bottom * 96 / c.dpi + 43 < h {
-                    r.bottom * 96 / c.dpi + 4
-                } else {
-                    r.top * 96 / c.dpi - 37
-                };
-                c.fill(c.area(x, y, n, 33), PANEL, 5);
-                d.text(x + 9, y + 1, n - 16, msg, FG);
+                c.tooltip(*r, c.area(0, 0, w, h), msg);
             }
         }
     }
@@ -2943,7 +3115,10 @@ impl Ui {
         let cfg = &v.settings;
         match a {
             Startup => {
-                self.startup(!self.autostart);
+                if self.startup(!self.autostart) && std::mem::take(&mut self.offer_startup_default)
+                {
+                    self.send(Command::SaveStartupChoice);
+                }
             }
             Tips => self.send(Command::ToggleTooltips),
             AllowAutoVolumeIncrease => self.send(Command::ToggleAllowAutoVolumeIncrease),
@@ -3075,7 +3250,16 @@ impl Ui {
             _ if !v.armed => return,
             Chat => self.send(Command::ToggleChat),
             Bypass => self.send(Command::ToggleBypass),
-            All => self.send(Command::ApplyAll),
+            All => {
+                if self.ready
+                    && v.activated
+                    && !UPDATE_MODAL.with(Cell::get)
+                    && !REMOVAL_MODAL.with(Cell::get)
+                    && !ROW_MENU_MODAL.with(Cell::get)
+                {
+                    APPLY_ALL.set(Some(self.hwnd));
+                }
+            }
             Remove if self.tab == 1 => {
                 if UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
                     return;
@@ -3536,6 +3720,9 @@ impl Ui {
                 }
                 Close { exit, autostart } => {
                     if self.startup(autostart) {
+                        if std::mem::take(&mut self.offer_startup_default) {
+                            self.send(Command::SaveStartupChoice);
+                        }
                         self.action(if exit { Action::Exit } else { Action::Hide });
                     }
                 }
@@ -3922,7 +4109,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             ui.notice.clear();
                             dialogs::confirm_close(
                                 ui.hwnd,
-                                ui.autostart,
+                                ui.autostart || ui.offer_startup_default,
                                 ui.view.as_ref().is_some_and(|v| v.armed),
                             );
                         }
@@ -4116,6 +4303,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
             },
         );
+        present_apply_all(
+            |owner| {
+                MessageBoxW(
+                    owner,
+                    wide(APPLY_ALL_QUESTION).as_ptr(),
+                    wide("全ゲームへ適用（固定解除）").as_ptr(),
+                    APPLY_ALL_WARNING,
+                ) == IDYES
+            },
+            |owner| {
+                if IsWindow(owner) == 0
+                    || !SESSION_END
+                        .with(|end| end.borrow().as_ref().is_some_and(|end| end.hwnd == owner))
+                {
+                    return;
+                }
+                STATE.with(|cell| {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(ui) = state.as_mut().filter(|ui| {
+                        ui.hwnd == owner
+                            && ui.ready
+                            && !ui.interactive_exit
+                            && !ui.suppress_exit_warning
+                    }) else {
+                        return;
+                    };
+                    let Ok(next) = newest_view(&ui.rx, ui.initial_view.take()) else {
+                        return;
+                    };
+                    ui.initial_view = next;
+                    if ui
+                        .initial_view
+                        .as_ref()
+                        .or(ui.view.as_ref())
+                        .is_some_and(|v| v.activated && v.armed)
+                    {
+                        ui.send(Command::ApplyAll);
+                    }
+                });
+            },
+        );
         present_removal(
             |request| {
                 MessageBoxW(
@@ -4202,15 +4432,25 @@ fn prepare_then_wait<T>(
     wait()
 }
 
+pub(crate) struct LaunchUi {
+    pub background: bool,
+    pub armed: bool,
+    pub offer_startup_default: bool,
+}
+
 pub fn run(
     rx: ViewReceiver,
     tx: Sender<Command>,
     finished: Receiver<()>,
-    background: bool,
-    armed: bool,
+    launch: LaunchUi,
     interactive_exit: &mut bool,
     suppress_exit_warning: &mut bool,
 ) -> Result<(), String> {
+    let LaunchUi {
+        background,
+        armed,
+        offer_startup_default,
+    } = launch;
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
@@ -4380,6 +4620,7 @@ pub fn run(
             hover: None,
             tip_visible: false,
             autostart: startup::enabled().unwrap_or(false),
+            offer_startup_default,
             notice: String::new(),
             recovery_notice: None,
             update_text: String::new(),
@@ -4575,6 +4816,7 @@ mod tests {
                 hover: None,
                 tip_visible: false,
                 autostart: false,
+                offer_startup_default: false,
                 notice: String::new(),
                 recovery_notice: None,
                 update_text: String::new(),

@@ -77,6 +77,7 @@ pub enum Command {
     SetHideIgnored(bool),
     CompleteTutorial,
     CompleteLevelSetup,
+    SaveStartupChoice,
     ApplyAll,
     Unlock(String),
     RemoveGame(String),
@@ -139,7 +140,12 @@ fn valid_game_dir(normalized: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn discovered(cfg: &Settings, path: &str) -> bool {
+    discovered_with_launcher(cfg, path, false)
+}
+
+fn discovered_with_launcher(cfg: &Settings, path: &str, launcher_match: bool) -> bool {
     let filename = path.rsplit('\\').next().unwrap_or("");
     !excluded(cfg, path)
         && ![
@@ -157,11 +163,12 @@ fn discovered(cfg: &Settings, path: &str) -> bool {
         ]
         .iter()
         .any(|token| filename.contains(token))
-        && cfg.game_dirs.iter().any(|dir| {
-            let d = normalize_path(dir);
-            let d = d.trim_end_matches('\\');
-            valid_game_dir(d) && path.strip_prefix(d).is_some_and(|s| s.starts_with('\\'))
-        })
+        && (launcher_match
+            || cfg.game_dirs.iter().any(|dir| {
+                let d = normalize_path(dir);
+                let d = d.trim_end_matches('\\');
+                valid_game_dir(d) && path.strip_prefix(d).is_some_and(|s| s.starts_with('\\'))
+            }))
 }
 fn remeasure_timeout(sample_count: usize) -> Duration {
     let windows = sample_count.clamp(10, 36000) as u64;
@@ -338,6 +345,7 @@ impl GameCaptureChoice {
 
 #[derive(Default)]
 struct Controller {
+    epic_exes: HashSet<String>,
     last_touch: HashMap<String, Instant>,
     slider_revision: u64,
     reasons: BTreeMap<String, String>,
@@ -691,6 +699,7 @@ impl Controller {
             Command::SetHideIgnored(v) => self.cfg.hide_ignored = *v,
             Command::CompleteTutorial => self.cfg.tutorial_completed = true,
             Command::CompleteLevelSetup => self.cfg.level_setup_completed = true,
+            Command::SaveStartupChoice => {}
             Command::ToggleAutoDetect => self.cfg.auto_detect_dirs = !self.cfg.auto_detect_dirs,
             Command::AddDir(dir) => self.add_dir(dir),
             Command::RemoveDir(dir) => {
@@ -1468,7 +1477,7 @@ impl Controller {
             if !self.cfg.games.contains_key(&path)
                 && !self.forgotten.contains(&path)
                 && self.cfg.auto_detect_dirs
-                && discovered(&self.cfg, &path)
+                && discovered_with_launcher(&self.cfg, &path, self.epic_exes.contains(&path))
             {
                 self.cfg.games.insert(
                     path.clone(),
@@ -2615,6 +2624,9 @@ pub fn run(
     let mut audio = AudioBackend::new()?;
     let mut saver = worker_io::ConfigWriter::start(path.clone())?;
     let mut steam = worker_io::SteamDiscovery::default();
+    let mut epic_scan = None;
+    let mut epic_requested = false;
+
     let mut removed_during_discovery = HashSet::new();
     let mut sessions = Vec::new();
     let mut scan_at = Instant::now();
@@ -2753,6 +2765,31 @@ pub fn run(
                 Err(e) => state.status = e,
             }
             removed_during_discovery.clear();
+        }
+
+        if !provisional && state.cfg.auto_detect_dirs && !epic_requested {
+            epic_requested = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("epic-discovery".into())
+                .spawn(move || {
+                    let _ = tx.send(config::discover_epic_exes());
+                })
+                .is_ok()
+            {
+                epic_scan = Some(rx);
+            }
+        }
+        if let Some(scan) = &epic_scan {
+            match scan.try_recv() {
+                Ok(exes) => {
+                    state.epic_exes = exes;
+                    scan_at = Instant::now();
+                    epic_scan = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => epic_scan = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         state.expire_remeasurements();
         if healthy {
@@ -4247,6 +4284,32 @@ mod tests {
         assert_eq!(c.session_override["a"], 0.42);
         assert!(c.remeasure.contains(&p));
     }
+    #[test]
+    fn epic_detection_is_exact_opt_out_and_exclusion_aware() {
+        let exe = r"C:\Games\Foo\Bin\Foo.exe";
+        let sibling = r"C:\Games\Foo\Bin\Other.exe";
+        for (auto, exclude, path, expected) in [
+            (true, false, exe, true),
+            (false, false, exe, false),
+            (true, true, exe, false),
+            (true, false, sibling, false),
+        ] {
+            let mut c = state();
+            c.cfg.auto_detect_dirs = auto;
+            c.cfg.game_dirs.clear();
+            c.cfg.games.clear();
+            c.epic_exes.insert(normalize_path(exe));
+            if exclude {
+                c.cfg.exclude_exes.push("Foo.exe".into());
+            }
+            let mut s = session("epic", false);
+            s.exe_path = path.into();
+            c.scanned(&[s]);
+            assert_eq!(c.cfg.games.contains_key(&normalize_path(path)), expected);
+            assert!(c.cfg.game_dirs.is_empty());
+        }
+    }
+
     #[test]
     fn auto_detection_requires_directory_boundary_and_honors_exclusions() {
         let mut cfg = Settings {
