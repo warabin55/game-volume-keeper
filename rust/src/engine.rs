@@ -373,6 +373,8 @@ struct Controller {
     applied: HashMap<String, f32>,
     managed_session_seen: HashSet<String>,
     first_write_conflicts: HashMap<String, f32>,
+    // A confirmation scan cannot erase narrower evidence for an exact instance.
+    external_session_only: HashMap<String, String>,
     allowed_raise: HashMap<String, f32>,
     streams: HashMap<String, Stream>,
     retry: HashMap<String, Instant>,
@@ -625,12 +627,13 @@ impl Controller {
         }
         let effective_changed = (target - self.cfg.target_lufs).abs() >= f64::EPSILON;
         self.cfg.target_lufs = target;
+        let rules = ExclusionRules::new(&self.cfg);
         if unlock {
             self.allowed_raise.retain(|key, _| {
                 self.session_devices
                     .get(key)
                     .is_none_or(|(_, _, path, ..)| {
-                        excluded(&self.cfg, path) || !self.cfg.games.contains_key(path)
+                        rules.matches(path) || !self.cfg.games.contains_key(path)
                     })
             });
         } else {
@@ -638,9 +641,7 @@ impl Controller {
         }
         let paths: Vec<_> = self.cfg.games.keys().cloned().collect();
         for path in paths {
-            if excluded(&self.cfg, &path)
-                || (!unlock && self.cfg.games[&path].target_lufs.is_some())
-            {
+            if rules.matches(&path) || (!unlock && self.cfg.games[&path].target_lufs.is_some()) {
                 continue;
             }
             if effective_changed && self.cfg.games[&path].target_lufs.is_none() {
@@ -682,7 +683,7 @@ impl Controller {
             self.status =
                 "ドライブや共有のルートではなく、ゲーム用のフォルダーを指定してください".into();
         } else if !self.cfg.game_dirs.iter().any(|s| normalize_path(s) == d) {
-            self.cfg.game_dirs.push(dir.trim().into());
+            self.cfg.game_dirs.push(dir.trim_ascii().into());
             self.dirty = true;
         }
     }
@@ -1157,6 +1158,7 @@ impl Controller {
                 self.baseline.clear();
                 self.applied.clear();
                 self.first_write_conflicts.clear();
+                self.external_session_only.clear();
                 // Bypass relinquishes ownership; do not reuse a pre-bypass checkpoint.
                 self.undo.clear();
                 self.pending_undo.clear();
@@ -1413,6 +1415,11 @@ impl Controller {
         self.reference_inventory_complete =
             known_endpoints.is_some_and(|ids| ids.is_subset(complete));
         let complete_inventory = fresh_catalog && self.reference_inventory_complete;
+        self.external_session_only.retain(|key, device| {
+            live.contains(key)
+                || (!complete.contains(device)
+                    && !known_endpoints.is_some_and(|ids| fresh_catalog && !ids.contains(device)))
+        });
         self.session_devices
             .retain(|key, (device, seen, path, _, active)| {
                 live.contains(key)
@@ -1512,6 +1519,7 @@ impl Controller {
                 self.dirty = true;
             }
             let external_volume = self.observed_external_volume(s);
+            let prior_session_only = self.external_session_only.remove(&s.key).is_some();
             self.first_write_conflicts.remove(&s.key);
             if excluded(&self.cfg, &path) || !self.cfg.level_setup_completed {
                 continue;
@@ -1568,7 +1576,8 @@ impl Controller {
                 if let Some(keys) = self.undo_retry.get_mut(&path) {
                     keys.remove(&s.key);
                 }
-                let session_only = self.session_only_scope(&path, &s.key, ss, complete_inventory);
+                let session_only = prior_session_only
+                    || self.session_only_scope(&path, &s.key, ss, complete_inventory);
                 if let Some(g) = self.cfg.games.get_mut(&path).filter(|g| g.enabled) {
                     // The mixer value the user chose is already the intended value.
                     let manual = s.volume;
@@ -2498,9 +2507,18 @@ fn refresh_external_observation(
     {
         // Revoke exact Undo ownership on observed evidence, even if refresh
         // fails or the level returns to its previous value before refresh.
+        let covered = scan
+            .catalog
+            .as_ref()
+            .is_some_and(|ids| ids.is_subset(&scan.complete));
         for s in scan.sessions.iter().filter(|s| controllable(s)) {
             if state.observed_external_volume(s) {
                 let path = normalize_path(&s.exe_path);
+                if state.session_only_scope(&path, &s.key, &scan.sessions, covered) {
+                    state
+                        .external_session_only
+                        .insert(s.key.clone(), s.device_id.clone());
+                }
                 if let Some((last, _, _)) = state.temporary.remove(&s.key) {
                     // Do not recover the old baseline or reapply a game pin
                     // if the refresh sees the old mixer value.
@@ -2924,6 +2942,42 @@ fn finish_shutdown(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinguishes_unicode_space_in_windows_names() {
+        let mut state = Controller::default();
+        state.cfg.game_dirs.clear();
+        let dir = r"C:\Games";
+        let wide_dir = format!("{dir}\u{3000}");
+        let exe = r"C:\Games\game.exe";
+        let wide_exe = "C:\\Games\\\u{3000}game.exe";
+        state.preference(&Command::AddDir(wide_dir.clone()), &[]);
+        assert_eq!(
+            state.cfg.game_dirs.as_slice(),
+            std::slice::from_ref(&wide_dir)
+        );
+        assert!(discovered(
+            &state.cfg,
+            &normalize_path(&format!("{wide_dir}\\game.exe"))
+        ));
+        assert!(!discovered(&state.cfg, &normalize_path(exe)));
+        state.preference(&Command::AddDir(format!("  {dir}  ")), &[]);
+        state.preference(&Command::AddDir(" \t ".into()), &[]);
+        state.preference(&Command::AddIgnore("\u{3000}game.exe".into()), &[]);
+        let path = config::fixture_dir("unicode-space").join("config.json");
+        config::save(&path, &state.cfg).unwrap();
+        state.cfg = config::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(state.cfg.game_dirs, [wide_dir.clone(), String::from(dir)]);
+        assert!(excluded(&state.cfg, &normalize_path(wide_exe)));
+        assert!(!excluded(&state.cfg, &normalize_path(exe)));
+        state.preference(&Command::RemoveIgnore("game.exe".into()), &[]);
+        assert!(excluded(&state.cfg, &normalize_path(wide_exe)));
+        state.preference(&Command::RemoveIgnore("\u{3000}game.exe".into()), &[]);
+        assert!(!excluded(&state.cfg, &normalize_path(wide_exe)));
+        state.preference(&Command::RemoveDir(wide_dir), &[]);
+        assert_eq!(state.cfg.game_dirs, [dir]);
+    }
+
     use super::*;
     use std::cell::{Cell, RefCell};
     #[derive(Default)]
@@ -3029,6 +3083,58 @@ mod tests {
     #[test]
     fn observed_external_change_revokes_exact_undo_when_inventory_refresh_fails() {
         assert_observed_external_change_revokes_exact_undo(true);
+    }
+
+    #[test]
+    fn external_refresh_does_not_broaden_scope() {
+        for (sibling, complete, fail) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            let path = normalize_path(EXE);
+            let mut c = state();
+            c.applied.insert("a".into(), 0.4);
+            let mut a = session("a", false);
+            a.volume = 0.5;
+            let mut rows = vec![a.clone()];
+            if sibling {
+                rows.push(session("b", false));
+            }
+            let scan = |sessions, fresh_catalog, complete| ObservedScan {
+                sessions,
+                complete: if complete {
+                    HashSet::from(["device".into()])
+                } else {
+                    HashSet::new()
+                },
+                catalog: Some(HashSet::from(["device".into()])),
+                uncertainty: HashSet::new(),
+                fresh_catalog,
+            };
+            let observation =
+                refresh_external_observation(scan(rows, false, complete), &mut c, || {
+                    if fail {
+                        Err("refresh failed".into())
+                    } else {
+                        Ok(scan(vec![a.clone()], true, true))
+                    }
+                });
+            assert_eq!(observe_scan(observation, &mut c).is_none(), fail);
+            if fail {
+                assert_eq!(c.cfg.games[&path].manual_volume, None);
+                assert!(!c.session_override.contains_key("a"));
+                observe_scan(Ok(scan(vec![a], true, true)), &mut c);
+            }
+            if sibling || !complete {
+                assert_eq!(c.cfg.games[&path].manual_volume, None);
+                assert_eq!(c.session_override.get("a"), Some(&0.5));
+            } else {
+                assert_eq!(c.cfg.games[&path].manual_volume, Some(0.5));
+                assert!(!c.session_override.contains_key("a"));
+            }
+        }
     }
 
     fn assert_observed_external_change_revokes_exact_undo(fail: bool) {

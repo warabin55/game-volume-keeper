@@ -159,7 +159,7 @@ impl Default for GameSettings {
 }
 
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim().replace('/', "\\").to_lowercase();
+    let path = path.trim_ascii().replace('/', "\\").to_lowercase();
     if path.contains('\0') {
         return String::new();
     }
@@ -234,7 +234,7 @@ fn validate(mut s: Settings) -> Result<Settings, String> {
     s.min_volume = s.min_volume.clamp(DEFAULT_MIN_VOLUME, MAX_MIN_VOLUME);
     s.game_dirs.retain(|v| !normalize_path(v).is_empty());
     s.exclude_exes
-        .retain(|v| !v.trim().is_empty() && !v.contains('\0'));
+        .retain(|v| !v.trim_ascii().is_empty() && !v.contains('\0'));
     let games = std::mem::take(&mut s.games);
     for (key, mut g) in games {
         let key = normalize_path(&key);

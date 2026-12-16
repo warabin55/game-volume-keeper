@@ -77,7 +77,7 @@ mod win {
             let end = buf.iter().position(|&c| c == 0)?;
             String::from_utf16(&buf[..end])
                 .ok()
-                .map(|s| PathBuf::from(s.trim()))
+                .map(|s| PathBuf::from(s.trim_ascii()))
         })
         .collect()
     }
@@ -121,7 +121,7 @@ fn libraries(text: &str, drives: &[u8]) -> Vec<PathBuf> {
                 if k.eq_ignore_ascii_case("path")
                     || (!k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
                 {
-                    let path = word.trim().replace("\\\\", "\\");
+                    let path = word.trim_ascii().replace("\\\\", "\\");
                     if local(&path, drives) {
                         out.push(PathBuf::from(path));
                     }
@@ -337,7 +337,7 @@ mod tests {
  "0" {"path" "C:\\Program Files (x86)\\Steam" "apps" {"123" "2048"}}
  "1" "D:\\SteamLibrary" // "path" "D:\\not a library"
  "2" { "PATH"
- "D:/Other Games" }
+ "D:/Other Games　" }
  "TimeNextStatsReport" "123"
  }"#;
         assert_eq!(
@@ -345,7 +345,7 @@ mod tests {
             vec![
                 PathBuf::from(r"C:\Program Files (x86)\Steam"),
                 PathBuf::from(r"D:\SteamLibrary"),
-                PathBuf::from("D:/Other Games")
+                PathBuf::from("D:/Other Games　")
             ]
         );
     }

@@ -3293,6 +3293,20 @@ impl Ui {
                 if i == self.tab {
                     return;
                 }
+                // UI Automation can switch tabs while the mouse owns the old page.
+                // Leave the target slider and other common controls alone.
+                if self.drag.is_some_and(|(id, _, _)| id == 1)
+                    || self.scroll_drag_offset.is_some()
+                    || self.row_pressed.is_some()
+                    || self.volume_pressed.is_some()
+                {
+                    self.cancel_drag();
+                    unsafe {
+                        if GetCapture() == self.hwnd {
+                            ReleaseCapture();
+                        }
+                    }
+                }
                 self.hits.clear();
                 self.displayed_rows.clear();
                 self.displayed_rules.iter_mut().for_each(Vec::clear);
@@ -5016,6 +5030,28 @@ mod tests {
                 ui.current = 100;
                 ui.hits = vec![(rect(0, 0, 50, 50), action)];
                 ui.set_focus(None);
+            }
+            if action == Action::Undo {
+                ui.tab = 0;
+                ui.drag = Some((1, rect(0, 0, 100, 20), 10.));
+                unsafe { SetCapture(hwnd) };
+                ui.action(Action::Tab(1));
+                assert!(!ui.pointer_drag_active(), "old tab drag remains active");
+                assert_ne!(unsafe { GetCapture() }, hwnd);
+                ui.finish_drag(0, 10);
+                assert_eq!(ui.current, manual_default(1));
+                ui.drag = Some((0, rect(0, 0, 100, 20), -40.));
+                ui.action(Action::Tab(0));
+                assert!(
+                    ui.pointer_drag_active(),
+                    "global target drag should stay active"
+                );
+                ui.cancel_drag();
+                ui.tab = 2;
+                ui.selected = vec!["session".into()];
+                ui.top = 0;
+                ui.current = 100;
+                ui.hits = vec![(rect(0, 0, 50, 50), action)];
             }
             if action == Action::Undo {
                 ui.drag = Some((0, rect(0, 0, 100, 20), -40.));
