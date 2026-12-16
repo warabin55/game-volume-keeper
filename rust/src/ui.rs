@@ -311,7 +311,7 @@ struct Ui {
     specs: [String; 2],
     tray: bool,
     taskbar_created: u32,
-    last_popup: Option<(i32, i32, i32, i32, String)>,
+    last_popup: Option<PopupState>,
     foreground_feedback: Option<(u64, u32, String, Instant)>,
     popup_trace: Option<PopupTrace>,
 }
@@ -322,6 +322,40 @@ struct PopupTrace {
     remeasuring: bool,
     state: &'static str,
 }
+type PopupState = (i32, i32, i32, i32, String);
+
+fn update_popup_state(
+    last: &mut Option<PopupState>,
+    next: PopupState,
+    position: impl FnOnce() -> bool,
+) -> bool {
+    if last.as_ref() == Some(&next) {
+        return false;
+    }
+    let moved = last
+        .as_ref()
+        .is_none_or(|old| (old.0, old.1, old.2, old.3) != (next.0, next.1, next.2, next.3));
+    if moved && !position() {
+        return false;
+    }
+    *last = Some(next);
+    true
+}
+
+#[test]
+fn popup_retries_failed_position_before_committing() {
+    let mut last = None;
+    let first = (0, 0, 400, 60, "first".to_owned());
+    let next = (0, 0, 400, 60, "next".to_owned());
+    assert!(!update_popup_state(&mut last, first.clone(), || false));
+    assert!(last.is_none());
+    assert!(update_popup_state(&mut last, first, || true));
+    assert!(update_popup_state(&mut last, next.clone(), || panic!(
+        "no move"
+    )));
+    assert_eq!(last, Some(next));
+}
+
 fn overlay_log(event: &str, trace: &PopupTrace, reason: &str) {
     use std::{fs, io::Write};
     let path = crate::config::default_path().with_file_name("overlay.log");
@@ -903,6 +937,37 @@ fn visible_rule_selection<'a>(
 
 fn removal_help(kind: &str, selected: Option<&str>) -> String {
     format!("{kind}を削除：{}", selected.unwrap_or("未選択"))
+}
+
+fn slider_key_value(value: f64, lo: f64, hi: f64, step: f64, vk: u16) -> f64 {
+    match vk {
+        VK_HOME => lo,
+        VK_END => hi,
+        _ if slider_up(vk) => {
+            if value >= hi {
+                value
+            } else if value == f64::NEG_INFINITY {
+                lo
+            } else {
+                (value + step).min(hi)
+            }
+        }
+        _ if value <= lo => value,
+        _ => (value - step).max(lo),
+    }
+}
+
+#[test]
+fn slider_keyboard_direction_from_imported_or_reference_settings() {
+    for (value, lo, hi, step, down, up) in [
+        (-36., -30., -3., 1., -36., -35.),
+        (-1., -30., -3., 1., -2., -1.),
+        (-2., -60., -6., 0.1, -2.1, -2.),
+        (-24., -30., -3., 1., -25., -23.),
+    ] {
+        assert_eq!(slider_key_value(value, lo, hi, step, VK_LEFT), down);
+        assert_eq!(slider_key_value(value, lo, hi, step, VK_RIGHT), up);
+    }
 }
 
 fn slider_up(vk: u16) -> bool {
@@ -2744,11 +2809,11 @@ impl Ui {
                 };
                 let (lo, hi) = range(i);
                 let step = if i == 0 { 0.1 } else { 1.0 };
-                let value = match vk {
-                    VK_HOME => lo,
-                    VK_END => hi,
-                    _ => (value + if slider_up(vk) { step } else { -step }).clamp(lo, hi),
-                };
+                let next = slider_key_value(value, lo, hi, step, vk);
+                if next == value {
+                    return;
+                }
+                let value = next;
                 if i < 2 {
                     self.set_slider(i, value);
                 } else {
@@ -2934,7 +2999,24 @@ impl Ui {
         detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"))
     }
 
+    fn pointer_drag_active(&self) -> bool {
+        self.drag.is_some() || self.scroll_drag_offset.is_some()
+    }
+
     fn key(&mut self, vk: u32, help: &mut Option<String>) {
+        // Do not act on the pre-drag value or move selection while the pointer
+        // owns the preview. Escape restores the uncommitted slider value.
+        if self.pointer_drag_active() {
+            if vk == u32::from(VK_ESCAPE) {
+                self.cancel_drag();
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            }
+            return;
+        }
         if dialogs::active() {
             return;
         }
@@ -3026,7 +3108,7 @@ impl Ui {
         }
     }
     fn select_all_rows(&mut self) {
-        if dialogs::active() {
+        if dialogs::active() || self.pointer_drag_active() {
             return;
         }
         let Some(v) = &self.view else { return };
@@ -3360,7 +3442,7 @@ impl Ui {
         self.invalidate();
     }
     fn context(&mut self, lp: isize) {
-        if ROW_MENU_MODAL.with(Cell::get) {
+        if ROW_MENU_MODAL.with(Cell::get) || self.pointer_drag_active() {
             return;
         }
         if dialogs::active() {
@@ -3774,16 +3856,13 @@ impl Ui {
                 });
             let measurement = measurement.filter(|_| feedback.is_none());
             if measurement.is_none()
+                && feedback.is_none()
                 && let Some(previous) = self.popup_trace.take()
             {
                 overlay_log(
                     "hide",
                     &previous,
-                    if feedback.is_some() {
-                        "feedback_displayed"
-                    } else {
-                        popup_hide_reason(self.view.as_ref(), &previous, pid)
-                    },
+                    popup_hide_reason(self.view.as_ref(), &previous, pid),
                 );
             }
             if measurement.is_none() && feedback.is_none() {
@@ -3815,10 +3894,46 @@ impl Ui {
                     "ゲーム音量を計測中"
                 };
                 let progress = measurement_progress(m);
-                let message = format!(
+                format!(
                     "GameVolumeKeeper  |  {title}\n{}    {progress}    目標 {:.1} LUFS",
                     m.name, m.target_lufs
-                );
+                )
+            });
+            let message = feedback
+                .map(|(_, _, message, _)| format!("GameVolumeKeeper  |  再計測\n{message}"))
+                .or(measurement_message)
+                .unwrap_or_default();
+            let state = (x, y, w, h, message);
+            let popup = self.popup;
+            let updated = update_popup_state(&mut self.last_popup, state, || {
+                let d = scaled(24, dx as i32);
+                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+                if !region.is_null() && SetWindowRgn(popup, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+                SetWindowPos(
+                    popup,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ) != 0
+            });
+            if self
+                .last_popup
+                .as_ref()
+                .is_none_or(|old| (old.0, old.1, old.2, old.3) != (x, y, w, h))
+            {
+                return;
+            }
+            if feedback.is_some()
+                && let Some(previous) = self.popup_trace.take()
+            {
+                overlay_log("hide", &previous, "feedback_displayed");
+            }
+            if let Some(m) = measurement {
                 let phase = m.waiting.unwrap_or("measuring");
                 if self.popup_trace.as_ref().is_none_or(|prev| {
                     prev.pid != m.pid || prev.state != phase || prev.remeasuring != m.remeasuring
@@ -3847,36 +3962,9 @@ impl Ui {
                     );
                     self.popup_trace = Some(next);
                 }
-                message
-            });
-            let message = feedback
-                .map(|(_, _, message, _)| format!("GameVolumeKeeper  |  再計測\n{message}"))
-                .or(measurement_message)
-                .unwrap_or_default();
-            let state = (x, y, w, h, message);
-            if self.last_popup.as_ref() == Some(&state) {
-                return;
             }
-            let moved = self
-                .last_popup
-                .as_ref()
-                .is_none_or(|old| (old.0, old.1, old.2, old.3) != (x, y, w, h));
-            self.last_popup = Some(state);
-            if moved {
-                let d = scaled(24, dx as i32);
-                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-                if !region.is_null() && SetWindowRgn(self.popup, region, 0) == 0 {
-                    DeleteObject(region);
-                }
-                SetWindowPos(
-                    self.popup,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+            if !updated {
+                return;
             }
             InvalidateRect(self.popup, null(), 0);
         }
@@ -4880,6 +4968,26 @@ mod tests {
                 ui.selected = vec!["session".into()];
                 ui.top = 0;
                 ui.current = 100;
+                ui.hits = vec![(rect(0, 0, 50, 50), action)];
+                ui.set_focus(None);
+            }
+            if action == Action::Undo {
+                ui.drag = Some((2, rect(0, 0, 100, 20), 10.));
+                ui.hits = vec![(rect(0, 0, 50, 50), Action::Set)];
+                ui.set_focus(Some(Action::Set));
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                ui.hits = vec![(rect(0, 0, 50, 50), Action::Slider(0))];
+                ui.set_focus(Some(Action::Slider(0)));
+                ui.key(u32::from(VK_LEFT), &mut None);
+                assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+                ui.key(u32::from(VK_ESCAPE), &mut None);
+                assert!(!ui.pointer_drag_active());
+                ui.key(u32::from(VK_LEFT), &mut None);
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(Command::SetGlobalTarget(..))
+                ));
                 ui.hits = vec![(rect(0, 0, 50, 50), action)];
                 ui.set_focus(None);
             }

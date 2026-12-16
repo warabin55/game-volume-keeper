@@ -2570,7 +2570,21 @@ fn refresh_external_observation(
         // fails or the level returns to its previous value before refresh.
         for s in scan.sessions.iter().filter(|s| controllable(s)) {
             if state.observed_external_volume(s) {
-                state.release_undo_checkpoint(&normalize_path(&s.exe_path), &s.key);
+                let path = normalize_path(&s.exe_path);
+                if let Some((last, _, _)) = state.temporary.remove(&s.key) {
+                    // Do not recover the old baseline, reapply a game pin, or
+                    // duck again if the refresh sees the old mixer value.
+                    // If the external value persists, observe_sessions will
+                    // replace this provisional session pin with that value.
+                    state.session_override.insert(s.key.clone(), last);
+                    if state.chat {
+                        state.chat_exempt.insert(s.key.clone());
+                    }
+                    if state.guard.get(&path).is_some_and(|(key, _)| *key == s.key) {
+                        state.guard.remove(&path);
+                    }
+                }
+                state.release_undo_checkpoint(&path, &s.key);
             }
         }
         // Persistent game settings require fresh inventory and mixer values.
@@ -3064,15 +3078,18 @@ mod tests {
         {
             let path = normalize_path(EXE);
             let mut c = state();
+            c.chat = true;
+            c.cfg.chat_factor = 0.5;
             let mut a = session("a", false);
             let mut b = session("b", false);
             for s in [&mut a, &mut b] {
                 s.volume = 0.4;
                 c.applied.insert(s.key.clone(), 0.4);
+                c.temporary.insert(s.key.clone(), (0.4, 0.8, 0.8));
                 c.undo
                     .entry(path.clone())
                     .or_default()
-                    .insert(s.key.clone(), (1., 0.4));
+                    .insert(s.key.clone(), (1., 0.8));
             }
             let scan = |sessions, fresh_catalog| ObservedScan {
                 sessions,
@@ -3101,7 +3118,13 @@ mod tests {
             );
             assert_eq!(c.undo_baseline(&b, &path), Some(1.));
             assert_eq!(c.cfg.games[&path].manual_volume, None);
-            assert!(c.session_override.is_empty());
+            let mixer = Mock::default();
+            let mut sessions = [a, b];
+            c.apply(&mixer, &mut sessions, &fg(), false);
+            assert_eq!(sessions[0].volume, 0.4, "must not duck twice");
+            c.apply(&mixer, &mut sessions, &fg(), true);
+            assert_eq!(sessions[0].volume, 0.4, "must not restore forfeited volume");
+            assert_eq!(sessions[1].volume, 0.8, "sibling restoration must survive");
         }
     }
 

@@ -705,16 +705,16 @@ impl Window {
                         *status = "停止処理中…";
                     }
                     Playback::Stopping => {}
-                    Playback::Idle => match preview.play(target.audition()) {
-                        Ok(()) => {
-                            *status = "再生を準備中…";
-                            unsafe { SetTimer(self.hwnd, 1, 125, None) };
-                        }
-                        Err(_) => {
-                            *status =
-                                "再生を開始できませんでした。少し待ってから再試行してください。";
-                        }
-                    },
+                    Playback::Idle => {
+                        let hwnd = self.hwnd;
+                        *status = start_audition(
+                            || unsafe { SetTimer(hwnd, 1, 125, None) != 0 },
+                            || preview.play(target.audition()).is_ok(),
+                            || unsafe {
+                                KillTimer(hwnd, 1);
+                            },
+                        );
+                    }
                 },
                 1 => return self.cancel(),
                 _ => return Effect::Finish(Some(DialogResult::Level(Some(target.desired)))),
@@ -1277,4 +1277,34 @@ mod tests {
             Effect::Finish(Some(DialogResult::Level(Some(-34.5))))
         ));
     }
+}
+
+fn start_audition(
+    start_timer: impl FnOnce() -> bool,
+    play: impl FnOnce() -> bool,
+    stop_timer: impl FnOnce(),
+) -> &'static str {
+    if !start_timer() {
+        return "再生状態を確認できないため、試聴を開始できませんでした。";
+    }
+    if !play() {
+        stop_timer();
+        return "再生を開始できませんでした。少し待ってから再試行してください。";
+    }
+    "再生を準備中…"
+}
+
+#[test]
+fn audition_does_not_play_when_timer_is_unavailable() {
+    assert_eq!(
+        start_audition(
+            || false,
+            || panic!("started without timer"),
+            || panic!("no timer")
+        ),
+        "再生状態を確認できないため、試聴を開始できませんでした。"
+    );
+    let stopped = std::cell::Cell::new(false);
+    start_audition(|| true, || false, || stopped.set(true));
+    assert!(stopped.get());
 }
