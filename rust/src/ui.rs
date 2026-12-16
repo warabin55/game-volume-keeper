@@ -2124,11 +2124,14 @@ impl Ui {
                 return;
             }
             areas[1] = group.map_or_else(Bounds::default, clip);
-            let enabled =
-                IsWindowEnabled(hwnd) != 0 && !dialogs::active() && self.capture.is_none();
+            let (enabled, tabs_enabled) = View::availability(
+                IsWindowEnabled(hwnd) != 0,
+                dialogs::active(),
+                self.capture.is_some(),
+            );
             let focus = match self.visible_focus() {
                 Some(Action::Tab(i @ 0..=2))
-                    if enabled
+                    if tabs_enabled
                         && GetFocus() == hwnd
                         && GetForegroundWindow() == hwnd
                         && areas[2 + i].width > 0 =>
@@ -2144,6 +2147,7 @@ impl Ui {
                     selected: self.tab,
                     focus,
                     enabled,
+                    tabs_enabled,
                 }),
             );
         }

@@ -62,6 +62,17 @@ pub(crate) struct View {
     pub selected: usize,
     pub focus: Option<usize>,
     pub enabled: bool,
+    pub tabs_enabled: bool,
+}
+impl View {
+    pub(crate) fn availability(window: bool, dialog: bool, capture: bool) -> (bool, bool) {
+        // Capturing a shortcut gates tab commands, not the window receiving the shortcut.
+        let enabled = window && !dialog;
+        (enabled, enabled && !capture)
+    }
+    fn element_enabled(self, id: usize) -> bool {
+        self.enabled && (id == 0 || self.tabs_enabled)
+    }
 }
 #[derive(Copy, Clone)]
 struct State {
@@ -116,7 +127,7 @@ pub(crate) fn publish(hwnd: usize, view: Option<View>) {
     }
 }
 fn available(view: Option<View>, tab: usize) -> bool {
-    tab < 3 && view.is_some_and(|v| v.enabled && !v.bounds[tab + 2].empty())
+    tab < 3 && view.is_some_and(|v| v.element_enabled(tab + 2) && !v.bounds[tab + 2].empty())
 }
 fn can_select(s: State, tab: usize) -> bool {
     available(s.view, tab)
@@ -127,7 +138,7 @@ fn focus_target(id: usize, view: View) -> Option<usize> {
         2..=4 => id - 2,
         _ => return None,
     };
-    (view.enabled && tab < 3 && !view.bounds[tab + 2].empty()).then_some(tab)
+    (tab < 3 && view.element_enabled(tab + 2) && !view.bounds[tab + 2].empty()).then_some(tab)
 }
 pub(crate) fn focus_request_matches(
     hwnd: usize,
@@ -146,7 +157,7 @@ pub(crate) fn request_matches(hwnd: usize, revision: usize, tab: usize) -> bool 
 struct Changes {
     selection: Option<usize>,
     focus: Option<usize>,
-    enabled: Option<(bool, bool)>,
+    enabled: [Option<(bool, bool)>; 5],
     offscreen: [Option<(bool, bool)>; 4],
     rectangles: [Option<(Bounds, Bounds)>; 4],
 }
@@ -167,14 +178,16 @@ fn changes(previous: Option<View>, current: Option<View>) -> Changes {
             let new = new.bounds[i + 1].empty();
             (old != new).then_some((old, new))
         }),
-        enabled: previous
-            .filter(|old| old.enabled != new.enabled)
-            .map(|old| (old.enabled, new.enabled)),
+        enabled: std::array::from_fn(|id| {
+            let old = previous?.element_enabled(id);
+            let new = new.element_enabled(id);
+            (old != new).then_some((old, new))
+        }),
         selection: previous
             .filter(|old| old.selected != new.selected)
             .and_then(|_| (!new.bounds[new.selected + 2].empty()).then_some(new.selected)),
         focus: new.focus.filter(|&i| {
-            new.enabled
+            new.element_enabled(i + 2)
                 && Some(i) != previous.and_then(|v| v.focus)
                 && i < 3
                 && !new.bounds[i + 2].empty()
@@ -266,10 +279,10 @@ pub(crate) fn flush_events(hwnd: usize) {
             };
         }
     }
-    if let Some((old, new)) = dirty.enabled {
-        let old = VARIANT::from(old);
-        let new = VARIANT::from(new);
-        for id in 0..IDS.len() {
+    for (id, change) in dirty.enabled.into_iter().enumerate() {
+        if let Some((old, new)) = change {
+            let old = VARIANT::from(old);
+            let new = VARIANT::from(new);
             let node = Node {
                 hwnd,
                 instance: state.instance,
@@ -437,7 +450,7 @@ impl Node {
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(focus_target(self.id, v).is_some()),
             UIA_IsContentElementPropertyId | UIA_IsControlElementPropertyId => VARIANT::from(true),
             UIA_IsOffscreenPropertyId => VARIANT::from(v.bounds[self.id].empty()),
-            UIA_IsEnabledPropertyId => VARIANT::from(v.enabled),
+            UIA_IsEnabledPropertyId => VARIANT::from(v.element_enabled(self.id)),
             _ => VARIANT::default(),
         };
         write_out(out, value)
@@ -672,6 +685,7 @@ mod tests {
             selected,
             focus: None,
             enabled: true,
+            tabs_enabled: true,
         }
     }
     unsafe extern "system" fn wnd_sys(
@@ -779,7 +793,7 @@ mod tests {
             Changes {
                 selection: Some(1),
                 focus: Some(1),
-                enabled: None,
+                enabled: [None; 5],
                 offscreen: [None; 4],
                 rectangles: [None; 4],
             }
@@ -794,7 +808,7 @@ mod tests {
             Changes {
                 selection: None,
                 focus: Some(2),
-                enabled: None,
+                enabled: [None; 5],
                 offscreen: [None; 4],
                 rectangles: [None; 4],
             }
@@ -895,17 +909,69 @@ mod tests {
         assert_eq!(focus_target(1, disabled), None);
         assert_eq!(
             changes(Some(selected), Some(disabled)).enabled,
-            Some((true, false))
+            [Some((true, false)); 5]
         );
         assert_eq!(
             changes(Some(disabled), Some(selected)).enabled,
-            Some((false, true))
+            [Some((false, true)); 5]
         );
         assert_eq!(changes(Some(disabled), Some(disabled)), Changes::default());
         assert_eq!(changes(None, Some(disabled)), Changes::default());
         let mut offscreen = selected;
         offscreen.bounds[4] = Bounds::default();
         assert_eq!(focus_target(1, offscreen), None);
+    }
+    #[test]
+    fn hotkey_capture_disables_tabs_but_not_the_window() {
+        let make = |window, dialog, capture| {
+            let (enabled, tabs_enabled) = View::availability(window, dialog, capture);
+            View {
+                enabled,
+                tabs_enabled,
+                ..sample(1)
+            }
+        };
+        let normal = make(true, false, false);
+        let capture = make(true, false, true);
+        let modal = make(false, true, false);
+        assert!(normal.element_enabled(0));
+        assert!(available(Some(normal), 1));
+        assert!(
+            capture.element_enabled(0),
+            "capturing still accepts keyboard input"
+        );
+        assert!(!available(Some(capture), 1));
+        assert_eq!(focus_target(1, capture), None);
+        assert!(!modal.element_enabled(0));
+        assert!(!available(Some(modal), 1));
+        assert_eq!(
+            changes(Some(normal), Some(capture)).enabled,
+            [
+                None,
+                Some((true, false)),
+                Some((true, false)),
+                Some((true, false)),
+                Some((true, false))
+            ]
+        );
+        assert_eq!(
+            changes(Some(capture), Some(normal)).enabled,
+            [
+                None,
+                Some((false, true)),
+                Some((false, true)),
+                Some((false, true)),
+                Some((false, true))
+            ]
+        );
+        assert_eq!(
+            changes(Some(capture), Some(modal)).enabled,
+            [Some((true, false)), None, None, None, None]
+        );
+        assert_eq!(
+            changes(Some(normal), Some(modal)).enabled,
+            [Some((true, false)); 5]
+        );
     }
     fn test_client(hwnd: usize) -> Result<()> {
         unsafe {

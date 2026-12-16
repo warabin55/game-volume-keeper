@@ -1767,18 +1767,18 @@ impl Controller {
         }
         self.undo_retry.retain(|_, keys| !keys.is_empty());
     }
-    fn confirm_scoped_results(
-        &mut self,
-        m: &impl Mixer,
-        ss: &mut [AudioSession],
-        complete_inventory: bool,
-    ) {
+    fn record_inventory_coverage(&mut self, complete: bool) {
+        if !complete {
+            for candidate in self.pending_volume_feedback.values_mut() {
+                candidate.session_only = true;
+            }
+        }
+    }
+
+    fn confirm_scoped_results(&mut self, m: &impl Mixer, ss: &mut [AudioSession]) {
         let keys: Vec<_> = self.pending_volume_feedback.keys().cloned().collect();
         for key in keys {
             let mut c = self.pending_volume_feedback.remove(&key).unwrap();
-            // An incomplete scan must not permit a later game-wide commit,
-            // even when this scan cannot find the selected exact session.
-            c.session_only |= !complete_inventory;
             let Some(i) = ss.iter().position(|s| {
                 s.key == key
                     && s.pid == c.pid
@@ -1806,9 +1806,8 @@ impl Controller {
                 self.result_feedback(c.pid, c.hotkey, message);
                 continue;
             }
-            // Incomplete session enumeration can hide a sibling even when the
-            // selected exact session and its capture are safe to operate on.
-            c.session_only |= self.session_only_scope(&c.path, &key, ss, complete_inventory);
+            // A sibling in this observation also narrows any retry.
+            c.session_only |= self.has_same_game_sibling(&c.path, &key, ss);
             let duck = self.chat && !self.chat_exempt.contains(&key);
             let actual = if duck {
                 ducked_volume(c.volume, self.cfg.chat_factor, self.cfg.min_volume)
@@ -2498,6 +2497,29 @@ impl ObservedScan {
     }
 }
 
+fn observe_scan(
+    scan: Result<ObservedScan, String>,
+    state: &mut Controller,
+) -> Option<(Vec<AudioSession>, bool)> {
+    // A real scan can narrow a candidate even when it cannot authorize a write.
+    // No scheduled scan means no new evidence; the worker does not call us then.
+    match scan {
+        Ok(observation) => {
+            let confirmed = observation.fresh_catalog && observation.catalog.is_some();
+            let (sessions, _, complete) = observation.observe(state);
+            state.record_inventory_coverage(complete);
+            Some((sessions, confirmed))
+        }
+        Err(e) => {
+            state.record_inventory_coverage(false);
+            state.active_endpoint_catalog = None;
+            state.status = e;
+            state.streams.clear();
+            None
+        }
+    }
+}
+
 fn restore_on_exit<M: Mixer>(
     state: &mut Controller,
     mixer: &mut M,
@@ -2624,7 +2646,6 @@ pub fn run(
             }
         }
         let mut confirmed_coverage = false;
-        let mut complete_inventory = false;
         if now >= scan_at {
             // Narrow the inventory-staleness window while explicitly measuring.
             // An output can still start between this scan and the end of capture.
@@ -2643,18 +2664,12 @@ pub fn run(
                     Ok(scan)
                 }
             });
-            match scan {
-                Ok(observation) => {
-                    confirmed_coverage = observation.fresh_catalog && observation.catalog.is_some();
-                    (sessions, _, complete_inventory) = observation.observe(&mut state);
-                    healthy = true;
-                }
-                Err(e) => {
-                    healthy = false;
-                    state.active_endpoint_catalog = None;
-                    state.status = e;
-                    state.streams.clear();
-                }
+            if let Some((observed, confirmed)) = observe_scan(scan, &mut state) {
+                sessions = observed;
+                confirmed_coverage = confirmed;
+                healthy = true;
+            } else {
+                healthy = false;
             }
             scan_at = Instant::now() + Duration::from_millis(if armed { 850 } else { 1500 });
         }
@@ -2711,7 +2726,7 @@ pub fn run(
         state.expire_remeasurements();
         if healthy {
             if confirmed_coverage {
-                state.confirm_scoped_results(&audio, &mut sessions, complete_inventory);
+                state.confirm_scoped_results(&audio, &mut sessions);
             }
             state.apply(&audio, &mut sessions, &fg, false);
             state.start_ready_measurements(&sessions);
@@ -4868,7 +4883,7 @@ mod tests {
                     reported: false,
                 },
             );
-            c.confirm_scoped_results(&m, &mut ss, true);
+            c.confirm_scoped_results(&m, &mut ss);
             assert_eq!(ss[0].volume, 0.2);
             assert!(c.undo_baseline(&ss[0], &p).is_none());
             assert!(c.deferred_undo.contains_key("a"));
@@ -4932,11 +4947,11 @@ mod tests {
             },
         );
         m.fail_volume_once.set(true);
-        c.confirm_scoped_results(&m, &mut ss, true);
+        c.confirm_scoped_results(&m, &mut ss);
         assert!(c.foreground_feedback.as_ref().unwrap().2.contains("再試行"));
         assert!(c.pending_volume_feedback.contains_key("a"));
         assert!(!c.session_override.contains_key("a"));
-        c.confirm_scoped_results(&m, &mut ss, true);
+        c.confirm_scoped_results(&m, &mut ss);
         assert!(
             c.foreground_feedback
                 .as_ref()
@@ -5007,7 +5022,7 @@ mod tests {
                     reported: false,
                 },
             );
-            c.confirm_scoped_results(&mixer, &mut ss, true);
+            c.confirm_scoped_results(&mixer, &mut ss);
             assert_eq!(
                 c.cfg.games[&p].fixed_volume,
                 if expected_block { before } else { Some(0.4) }
@@ -5039,7 +5054,7 @@ mod tests {
             );
             if external {
                 ss[0].volume = 0.55;
-                c.confirm_scoped_results(&Mock::default(), &mut ss, true);
+                c.confirm_scoped_results(&Mock::default(), &mut ss);
                 assert_eq!(ss[0].volume, 0.55);
             } else {
                 c.expire_remeasurements();
@@ -5088,7 +5103,7 @@ mod tests {
                 }
             }
             let m = Mock::default();
-            c.confirm_scoped_results(&m, &mut ss, true);
+            c.confirm_scoped_results(&m, &mut ss);
             if edit == 1 {
                 assert!(c.pending_undo.contains_key("b"));
                 assert!(!c.session_override.contains_key("b"));
@@ -5201,7 +5216,8 @@ mod tests {
                 },
             );
             let m = Mock::default();
-            c.confirm_scoped_results(&m, std::slice::from_mut(&mut a), complete_inventory);
+            c.record_inventory_coverage(complete_inventory);
+            c.confirm_scoped_results(&m, std::slice::from_mut(&mut a));
             assert_eq!(*m.volumes.borrow(), vec![0.2]);
             assert_eq!(a.volume, 0.2);
             let g = &c.cfg.games[&p];
@@ -5221,6 +5237,72 @@ mod tests {
                 assert_eq!(*m.volumes.borrow(), vec![0.2]);
                 assert_eq!(ss[1].volume, 0.8);
             }
+        }
+    }
+
+    #[test]
+    fn scan_coverage_narrows_pending_result_before_write_confirmation() {
+        for mode in ["skipped", "complete", "partial", "catalog absent", "error"] {
+            let mut c = state();
+            let p = normalize_path(EXE);
+            let a = session("a", false);
+            let device = a.device_id.clone();
+            c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(a.volume);
+            c.pending_volume_feedback.insert(
+                a.key.clone(),
+                ScopedCandidate {
+                    path: p.clone(),
+                    pid: a.pid,
+                    session_only: false,
+                    volume: 0.2,
+                    expected: a.volume,
+                    lufs: -20.,
+                    hotkey: false,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reported: false,
+                },
+            );
+            let mock = Mock::default();
+            let scan = |catalog, complete| ObservedScan {
+                sessions: vec![a.clone()],
+                complete,
+                catalog,
+                uncertainty: HashSet::new(),
+                fresh_catalog: true,
+            };
+            let catalog = HashSet::from([device]);
+            let first = match mode {
+                "skipped" => None,
+                "error" => Some(Err("device refresh failed".into())),
+                "catalog absent" => Some(Ok(scan(None, catalog.clone()))),
+                "partial" => Some(Ok(scan(Some(catalog.clone()), HashSet::new()))),
+                _ => Some(Ok(scan(Some(catalog.clone()), catalog.clone()))),
+            };
+            if let Some(first) = first {
+                let observed = observe_scan(first, &mut c);
+                if mode == "error" {
+                    assert!(observed.is_none());
+                } else {
+                    let (_, confirmed) = observed.unwrap();
+                    assert_eq!(confirmed, mode != "catalog absent");
+                }
+            }
+            assert!(mock.volumes.borrow().is_empty());
+            let (mut live, confirmed) =
+                observe_scan(Ok(scan(Some(catalog.clone()), catalog)), &mut c).unwrap();
+            assert!(confirmed);
+            c.confirm_scoped_results(&mock, &mut live);
+            assert_eq!(*mock.volumes.borrow(), vec![0.2]);
+            let session_only = matches!(mode, "partial" | "catalog absent" | "error");
+            assert_eq!(
+                c.cfg.games[&p].manual_volume,
+                session_only.then_some(a.volume),
+                "{mode}",
+            );
+            assert_eq!(
+                c.session_override.get("a").copied(),
+                session_only.then_some(0.2)
+            );
         }
     }
 
@@ -5245,12 +5327,13 @@ mod tests {
             },
         );
         let m = Mock::default();
-        c.confirm_scoped_results(&m, &mut [], false);
+        c.record_inventory_coverage(false);
+        c.confirm_scoped_results(&m, &mut []);
         assert!(m.volumes.borrow().is_empty());
         assert!(c.pending_volume_feedback.contains_key("a"));
 
         let mut live = [a];
-        c.confirm_scoped_results(&m, &mut live, true);
+        c.confirm_scoped_results(&m, &mut live);
         assert_eq!(*m.volumes.borrow(), vec![0.2]);
         assert_eq!(live[0].volume, 0.2);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.8));
@@ -5290,12 +5373,13 @@ mod tests {
             if sibling {
                 ss.push(b);
             }
-            c.confirm_scoped_results(&m, &mut ss, first_complete);
+            c.record_inventory_coverage(first_complete);
+            c.confirm_scoped_results(&m, &mut ss);
             assert!(c.pending_volume_feedback.contains_key("a"));
             assert_eq!(c.cfg.games[&p].manual_volume, Some(0.8));
             assert_eq!(ss[0].volume, 0.8);
             ss.truncate(1);
-            c.confirm_scoped_results(&m, &mut ss, true);
+            c.confirm_scoped_results(&m, &mut ss);
             assert_eq!(ss[0].volume, 0.2);
             assert_eq!(*m.volumes.borrow(), vec![0.2]);
             assert!(!c.pending_volume_feedback.contains_key("a"));
@@ -5352,7 +5436,7 @@ mod tests {
                 reported: false,
             },
         );
-        c.confirm_scoped_results(&Mock::default(), std::slice::from_mut(&mut a), true);
+        c.confirm_scoped_results(&Mock::default(), std::slice::from_mut(&mut a));
         assert_eq!(a.volume, 0.2);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.3));
         assert_eq!(c.session_override["a"], 0.2);
