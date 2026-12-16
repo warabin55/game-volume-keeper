@@ -49,7 +49,7 @@ jobs:
         with:
           subject-path: out/GameVolumeKeeper-Rust.exe
           create-storage-record: false
-      - name: Publish once without changing the Python latest channel
+      - name: Publish stable Rust releases as Latest
         shell: bash
         working-directory: out
         env:
@@ -65,11 +65,15 @@ jobs:
             ref=$(gh api "repos/$GH_REPO/git/tags/$ref" --jq '.object.sha')
           fi
           [[ "$ref" == "$GITHUB_SHA" ]]
-          flags=(--verify-tag --latest=false)
-          if [[ "$TAG" == *-alpha.* ]]; then flags+=(--prerelease); fi
+          flags=(--verify-tag)
+          if [[ "$TAG" == *-alpha.* ]]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--latest)
+          fi
           notes="Windows x64 / Rust. SHA-256: $DIGEST
 
-          初回は --armed で音量制御を有効にできます。旧 Rust 版（初期の alpha.2 など）で更新が戻る場合は、アプリを終了し、EXE と設定をバックアップしてから SHA-256 照合済みの EXE を同じ場所・ファイル名で差し替えてください。Python 版には上書きしないでください。
+          初回は --armed で音量制御を有効にできます。Python 版から移行する場合は README の手順を参照してください。
 
-          Use --armed for volume control. If an older Rust build rolls back this upgrade, exit it, back up its executable and settings, verify the SHA-256 and replace the Rust executable in place under the same filename. Do not overwrite the Python edition."
+          Use --armed for volume control. For migration from the Python edition, see the README."
           gh release create "$TAG" "$EXE" "$EXE.sha256" "${flags[@]}" --title "$TAG" --notes "$notes"
