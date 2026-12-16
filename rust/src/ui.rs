@@ -46,7 +46,6 @@ enum Action {
     Tab(usize),
     JumpToLive,
     ShowExcluded,
-    Chat,
     Bypass,
     Enable,
     Mute,
@@ -86,7 +85,7 @@ fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<A
         Some(
             Row(_)
             | Rule(_, _)
-            | Slider(2)
+            | Slider(1)
             | JumpToLive
             | ShowExcluded
             | Enable
@@ -306,9 +305,9 @@ struct Ui {
     accessibility_tab_rects: [Option<RECT>; 3],
     focus: Option<Action>,
     focus_row: Option<String>,
-    keys: [bool; 2],
-    key_ids: [i32; 2],
-    specs: [String; 2],
+    key_registered: bool,
+    key_id: i32,
+    spec: String,
     tray: bool,
     taskbar_created: u32,
     last_popup: Option<PopupState>,
@@ -426,27 +425,22 @@ fn popup_hide_reason(view: Option<&View>, trace: &PopupTrace, foreground: u32) -
 
 #[derive(Default)]
 struct SliderDisplay {
-    pending: [Option<(u64, f64)>; 2],
+    pending: Option<(u64, f64)>,
     revision: u64,
 }
 impl SliderDisplay {
-    fn request(&mut self, index: usize, value: f64) -> u64 {
+    fn request(&mut self, value: f64) -> u64 {
         self.revision += 1;
-        self.pending[index] = Some((self.revision, value));
+        self.pending = Some((self.revision, value));
         self.revision
     }
     fn acknowledge(&mut self, revision: u64) {
-        for slot in &mut self.pending {
-            if slot.is_some_and(|(sent, _)| sent <= revision) {
-                *slot = None;
-            }
+        if self.pending.is_some_and(|(sent, _)| sent <= revision) {
+            self.pending = None;
         }
     }
-    fn value(&self, index: usize, acknowledged: f64) -> f64 {
-        self.pending
-            .get(index)
-            .and_then(|value| *value)
-            .map_or(acknowledged, |(_, value)| value)
+    fn value(&self, acknowledged: f64) -> f64 {
+        self.pending.map_or(acknowledged, |(_, value)| value)
     }
 }
 fn painted_index(rows: &[(usize, String)], key: &str) -> Option<usize> {
@@ -835,7 +829,6 @@ impl Screen<'_> {
         let (bg, fg) = match a {
             _ if !ok => (0x39302c, DIM),
             Action::Remove | Action::DelDir | Action::DelIgnore => (0x332b50, 0xb2b2ff),
-            Action::Chat if s.ends_with("ON") => (YELLOW, BG),
             _ if self.hover == Some(a) => (0x604b43, FG),
             _ => (PANEL, FG),
         };
@@ -874,25 +867,19 @@ impl Screen<'_> {
 fn range(id: usize) -> (f64, f64) {
     match id {
         0 => (-60., -6.),
-        1 => (-30., -3.),
         _ => (0., 100.),
     }
 }
 fn tip(a: Action) -> &'static str {
     use Action::*;
     match a {
-        Reset(0) => "雑談ホットキーを初期値（Ctrl+Alt+F10）に戻します。",
         Reset(_) => "再計測ホットキーを初期値（Ctrl+Alt+F11）に戻します。",
         Bind(_) => {
             "枠を選び、設定するキーの組み合わせを押します。Backspace または Esc で解除できます。"
         }
         Slider(0) => "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。",
-        Slider(1) => "雑談モード中の追加の減衰量です。変更は自動保存されます。",
         Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
         Guide => "使い方ガイドをもう一度表示します。",
-        Chat => {
-            "稼働中ゲームの音量を「雑談モード減衰量」だけ一時的に下げます。もう一度押すと元に戻ります。"
-        }
         Bypass => "自動音量調整を一時停止します。もう一度押すと再開します。",
         Row(_) => "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
         All => {
@@ -1088,10 +1075,9 @@ fn hotkey_registration(spec: &str, armed: bool, registered: bool) -> (&'static s
     }
 }
 
-fn hotkey_help(i: usize, spec: &str, armed: bool, registered: bool) -> String {
+fn hotkey_help(spec: &str, armed: bool, registered: bool) -> String {
     format!(
-        "{}ホットキー：{}（{}）",
-        if i == 0 { "雑談" } else { "再計測" },
+        "再計測ホットキー：{}（{}）",
         if spec.is_empty() { "なし" } else { spec },
         hotkey_registration(spec, armed, registered).0
     )
@@ -1110,26 +1096,26 @@ fn invalid_hotkey_hint(spec: &str) -> &'static str {
 fn keyboard_help_reports_hotkey_registration_state() {
     for (spec, armed, registered, expected) in [
         (
-            "Ctrl+Alt+F10",
+            "Ctrl+Alt+F11",
             true,
             true,
-            "雑談ホットキー：Ctrl+Alt+F10（登録済み）",
+            "再計測ホットキー：Ctrl+Alt+F11（登録済み）",
         ),
         (
-            "Ctrl+Alt+F10",
+            "Ctrl+Alt+F11",
             true,
             false,
-            "雑談ホットキー：Ctrl+Alt+F10（登録失敗）",
+            "再計測ホットキー：Ctrl+Alt+F11（登録失敗）",
         ),
         (
-            "Ctrl+Alt+F10",
+            "Ctrl+Alt+F11",
             false,
             false,
-            "雑談ホットキー：Ctrl+Alt+F10（無効）",
+            "再計測ホットキー：Ctrl+Alt+F11（無効）",
         ),
-        ("", true, false, "雑談ホットキー：なし（無効）"),
+        ("", true, false, "再計測ホットキー：なし（無効）"),
     ] {
-        assert_eq!(hotkey_help(0, spec, armed, registered), expected);
+        assert_eq!(hotkey_help(spec, armed, registered), expected);
     }
 }
 
@@ -1638,7 +1624,6 @@ fn other_exclusion_paths(v: &View, paths: &[String], change: ExclusionChange) ->
 
 fn plan_hotkey_change(
     old: &str,
-    other: &str,
     candidate: &str,
     armed: bool,
     registered: bool,
@@ -1650,9 +1635,6 @@ fn plan_hotkey_change(
     let Some((mods, vk)) = shortcut(candidate) else {
         return Err("このキーの組み合わせは使用できません。元の設定を保持しました。");
     };
-    if shortcut(other) == Some((mods, vk)) {
-        return Err("もう一方のホットキーと重複しています。元の設定を保持しました。");
-    }
     if !armed || (registered && shortcut(old) == Some((mods, vk))) {
         return Ok(None);
     }
@@ -1757,7 +1739,6 @@ impl Ui {
         let anchors = [
             rect(35, 129, w - 480, 24),
             rect(check_x, check_y, check_width, 30),
-            rect(w - 258, 14, 122, 30),
             rect(30, h - 95, 73, 30),
             rect(279, h - 95, 152, 30),
             rect(214, h - 68, 177, 30),
@@ -1811,12 +1792,18 @@ impl Ui {
         let cfg = &v.settings;
         let armed = v.armed;
         let slider_value = |i, n| {
-            self.drag
-                .filter(|(k, _, _)| *k == i)
-                .map_or_else(|| self.slider_display.value(i, n), |(_, _, v)| v)
+            self.drag.filter(|(k, _, _)| *k == i).map_or_else(
+                || {
+                    if i == 0 {
+                        self.slider_display.value(n)
+                    } else {
+                        n
+                    }
+                },
+                |(_, _, v)| v,
+            )
         };
         let target = slider_value(0, cfg.target_lufs);
-        let duck = slider_value(1, 20. * f64::from(cfg.chat_factor).log10());
         let (status, color) = if !armed {
             ("プレビュー".into(), YELLOW)
         } else if !v.healthy {
@@ -1825,8 +1812,6 @@ impl Ui {
             ("初期音量設定待ち".into(), YELLOW)
         } else if v.bypass {
             ("バイパス中".into(), DIM)
-        } else if v.chat {
-            (format!("雑談モード  {duck:+.0} dB"), YELLOW)
         } else if !v.progress.is_empty() {
             (format!("計測中  {} 件", v.progress.len()), BLUE)
         } else {
@@ -1838,7 +1823,7 @@ impl Ui {
                 GREEN,
             )
         };
-        let x = w - 585;
+        let x = w - 459;
         d.fill(220, 14, x - 228, 30, CARD);
         c.label(
             c.area(221, 14, x - 230, 30),
@@ -1850,18 +1835,6 @@ impl Ui {
         d.btn(x, 14, 104, "初期音量設定", Sample, true);
         d.check(x + 112, 14, 92, "ヒント表示", Tips, cfg.show_tooltips, true);
         d.btn(x + 207, 14, 112, "チュートリアル", Guide, true);
-        d.btn(
-            w - 258,
-            14,
-            122,
-            if v.chat {
-                "雑談モード  ON"
-            } else {
-                "雑談モード  OFF"
-            },
-            Chat,
-            armed,
-        );
         d.btn(
             w - 132,
             14,
@@ -1910,58 +1883,35 @@ impl Ui {
         );
         d.btn(w - 178, 69, 143, &lbl, action, can);
         let k = w - 415;
-        for (i, y, label, value) in [
-            (0, 102, "目標音量 (LUFS)", format!("{target:.1} LUFS")),
-            (1, 151, "雑談モード減衰量", format!("{duck:+.0} dB")),
-        ] {
-            d.text(35, y, 160, label, FG);
-            d.text(k - 111, y, 98, &value, LIGHT);
-            d.slider(
-                35,
-                y + 27,
-                k - 65,
-                i,
-                if i == 0 { target } else { duck },
-                true,
-            );
-            d.text(
-                k,
-                y + 11,
-                118,
-                if i == 0 {
-                    "雑談ホットキー"
-                } else {
-                    "再計測ホットキー"
-                },
-                FG,
-            );
-            let active = self.capture == Some(i);
-            d.fill(k + 125, y + 10, 151, 31, if active { BLUE } else { PANEL });
-            d.fill(k + 126, y + 11, 149, 29, BG);
-            d.text(
-                k + 132,
-                y + 11,
-                140,
-                if active {
-                    "キーを押してください"
-                } else if self.specs[i].is_empty() {
-                    "なし"
-                } else {
-                    &self.specs[i]
-                },
-                FG,
-            );
-            d.hits.push((c.area(k + 125, y + 10, 151, 31), Bind(i)));
-            d.btn(k + 281, y + 10, 30, "↺", Reset(i), true);
-            let (state, col) = if active {
-                ("入力中", BLUE)
-            } else if !self.specs[i].is_empty() && armed && self.capture.is_some() {
-                ("入力待ち", DIM)
+        d.text(35, 102, 160, "目標音量 (LUFS)", FG);
+        d.text(k - 111, 102, 98, &format!("{target:.1} LUFS"), LIGHT);
+        d.slider(35, 129, k - 65, 0, target, true);
+        let y = 112;
+        d.text(k, y + 11, 118, "再計測ホットキー", FG);
+        let active = self.capture.is_some();
+        d.fill(k + 125, y + 10, 151, 31, if active { BLUE } else { PANEL });
+        d.fill(k + 126, y + 11, 149, 29, BG);
+        d.text(
+            k + 132,
+            y + 11,
+            140,
+            if active {
+                "キーを押してください"
+            } else if self.spec.is_empty() {
+                "なし"
             } else {
-                hotkey_registration(&self.specs[i], armed, self.keys[i])
-            };
-            d.text(k + 320, y + 10, 65, state, col);
-        }
+                &self.spec
+            },
+            FG,
+        );
+        d.hits.push((c.area(k + 125, y + 10, 151, 31), Bind(0)));
+        d.btn(k + 281, y + 10, 30, "↺", Reset(0), true);
+        let (state, col) = if active {
+            ("入力中", BLUE)
+        } else {
+            hotkey_registration(&self.spec, armed, self.key_registered)
+        };
+        d.text(k + 320, y + 10, 65, state, col);
         d.check(
             check_x,
             check_y,
@@ -2251,12 +2201,12 @@ impl Ui {
                 );
             }
             d.text(30, h - 57, 70, "手動音量", FG);
-            let current = slider_value(2, f64::from(self.current)) as i32;
+            let current = slider_value(1, f64::from(self.current)) as i32;
             let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
             let can_set = ok && set_count > 0;
             let set_label = if live { "固定" } else { "保存" };
             let set_label = partial_label(set_label, set_count, set_total);
-            d.slider(103, h - 52, w - 376, 2, f64::from(current), can_set);
+            d.slider(103, h - 52, w - 376, 1, f64::from(current), can_set);
             d.text(w - 267, h - 57, 52, &format!("{current}%"), FG);
             d.btn(w - 209, h - 57, 65, &set_label, Set, can_set);
             d.btn(
@@ -2448,13 +2398,9 @@ impl Ui {
             }
         }
     }
-    fn set_slider(&mut self, i: usize, value: f64) {
-        let revision = self.slider_display.request(i, value);
-        self.send(if i == 0 {
-            Command::SetGlobalTarget(value, revision)
-        } else {
-            Command::SetChatDb(value, revision)
-        });
+    fn set_slider(&mut self, value: f64) {
+        let revision = self.slider_display.request(value);
+        self.send(Command::SetGlobalTarget(value, revision));
         self.invalidate();
     }
     fn scroll_drag_at(&mut self, y: i32) {
@@ -2574,8 +2520,8 @@ impl Ui {
         }
         self.drag_at(x);
         if let Some((i, _, v)) = self.drag.take() {
-            if i < 2 {
-                self.set_slider(i, v);
+            if i == 0 {
+                self.set_slider(v);
             } else {
                 self.current = v as i32;
             }
@@ -2696,50 +2642,42 @@ impl Ui {
     }
     fn register(&mut self) {
         let armed = self.view.as_ref().is_some_and(|v| v.armed);
-        for (i, spec) in self.specs.iter().enumerate() {
-            unsafe {
-                if self.keys[i] {
-                    UnregisterHotKey(self.hwnd, self.key_ids[i]);
-                }
-                self.keys[i] = armed
-                    && shortcut(spec).is_some_and(|(m, v)| {
-                        RegisterHotKey(self.hwnd, self.key_ids[i], m, v) != 0
-                    });
+        unsafe {
+            if self.key_registered {
+                UnregisterHotKey(self.hwnd, self.key_id);
             }
+            self.key_registered = armed
+                && shortcut(&self.spec)
+                    .is_some_and(|(m, v)| RegisterHotKey(self.hwnd, self.key_id, m, v) != 0);
         }
         self.invalidate();
     }
-    fn save_key(&mut self, i: usize, spec: String) {
+    fn save_key(&mut self, spec: String) {
         self.capture = None;
         self.notice.clear();
         let armed = self.view.as_ref().is_some_and(|v| v.armed);
-        let other = 1 - i;
-        let old_id = self.key_ids[i];
+        let old_id = self.key_id;
         // Stage on a spare ID so a failed registration leaves the old one intact.
         let new_id = if old_id <= 2 { old_id + 2 } else { old_id - 2 };
         match plan_hotkey_change(
-            &self.specs[i],
-            &self.specs[other],
+            &self.spec,
             &spec,
             armed,
-            self.keys[i],
+            self.key_registered,
             |m, v| unsafe { RegisterHotKey(self.hwnd, new_id, m, v) != 0 },
         ) {
             Ok(binding) => {
                 if let Some(registered) = binding {
-                    if self.keys[i] {
+                    if self.key_registered {
                         unsafe { UnregisterHotKey(self.hwnd, old_id) };
                     }
-                    self.keys[i] = registered;
+                    self.key_registered = registered;
                     if registered {
-                        self.key_ids[i] = new_id;
+                        self.key_id = new_id;
                     }
                 }
-                self.specs[i] = spec;
-                self.send(Command::SetHotkeys(
-                    self.specs[0].clone(),
-                    self.specs[1].clone(),
-                ));
+                self.spec = spec;
+                self.send(Command::SetRemeasureHotkey(self.spec.clone()));
             }
             Err(message) => self.notice = message.into(),
         }
@@ -2801,10 +2739,7 @@ impl Ui {
         match self.focus {
             Some(Action::Slider(i)) => {
                 let value = match i {
-                    0 => self.slider_display.value(0, v.settings.target_lufs),
-                    1 => self
-                        .slider_display
-                        .value(1, 20. * f64::from(v.settings.chat_factor).log10()),
+                    0 => self.slider_display.value(v.settings.target_lufs),
                     _ => f64::from(self.current),
                 };
                 let (lo, hi) = range(i);
@@ -2814,8 +2749,8 @@ impl Ui {
                     return;
                 }
                 let value = next;
-                if i < 2 {
-                    self.set_slider(i, value);
+                if i == 0 {
+                    self.set_slider(value);
                 } else {
                     self.current = value as i32;
                 }
@@ -2963,15 +2898,10 @@ impl Ui {
                     .clone(),
                     Slider(0) => format!(
                         "目標音量：{:.1} LUFS",
-                        self.slider_display.value(0, cfg.target_lufs)
-                    ),
-                    Slider(1) => format!(
-                        "雑談モード減衰量：{:+.0} dB",
-                        self.slider_display
-                            .value(1, 20. * f64::from(cfg.chat_factor).log10())
+                        self.slider_display.value(cfg.target_lufs)
                     ),
                     Slider(_) => format!("手動音量：{}%", self.current),
-                    Bind(i) => hotkey_help(i, &self.specs[i], v.armed, self.keys[i]),
+                    Bind(_) => hotkey_help(&self.spec, v.armed, self.key_registered),
                     Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
                     Startup => format!("Windows 起動時に自動起動：{}", on(self.autostart)),
                     AllowAutoVolumeIncrease => format!(
@@ -2980,7 +2910,6 @@ impl Ui {
                     ),
                     HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
                     AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
-                    Chat => format!("雑談モード：{}", on(v.chat)),
                     Bypass => format!("バイパス：{}", on(v.bypass)),
                     Tab(i) => [
                         "起動中の音声アプリ",
@@ -3020,7 +2949,7 @@ impl Ui {
         if dialogs::active() {
             return;
         }
-        if let Some(i) = self.capture {
+        if self.capture.is_some() {
             if vk == u32::from(VK_TAB)
                 && !pressed(VK_CONTROL)
                 && !pressed(VK_MENU)
@@ -3031,7 +2960,7 @@ impl Ui {
                 self.tab_focus();
             } else if let Some(spec) = hotkey_name(vk) {
                 if spec.is_empty() || shortcut(&spec).is_some() {
-                    self.save_key(i, spec);
+                    self.save_key(spec);
                 } else {
                     self.notice = invalid_hotkey_hint(&spec).into();
                     self.invalidate();
@@ -3225,11 +3154,9 @@ impl Ui {
                 cfg.target_lufs,
                 v.armed && !cfg.level_setup_completed,
             ),
-            Guide => dialogs::tutorial(
-                self.hwnd,
-                if self.keys[0] { &self.specs[0] } else { "" },
-                if self.keys[1] { &self.specs[1] } else { "" },
-            ),
+            Guide => {
+                dialogs::tutorial(self.hwnd, if self.key_registered { &self.spec } else { "" })
+            }
             Tab(i) => {
                 if i == self.tab {
                     return;
@@ -3251,7 +3178,7 @@ impl Ui {
                 self.capture = Some(i);
                 self.invalidate();
             }
-            Reset(i) => self.save_key(i, format!("Ctrl+Alt+F{}", 10 + i)),
+            Reset(_) => self.save_key("Ctrl+Alt+F11".into()),
             JumpToLive => {
                 self.set_focus(Some(Tab(0)));
                 self.action(Tab(0));
@@ -3330,7 +3257,6 @@ impl Ui {
                 }
             }
             _ if !v.armed => return,
-            Chat => self.send(Command::ToggleChat),
             Bypass => self.send(Command::ToggleBypass),
             All => {
                 if self.ready
@@ -3600,12 +3526,7 @@ impl Ui {
             }
             AppendMenuW(menu, MF_STRING, 1, wide("設定を開く").as_ptr());
             if let Some(v) = self.view.as_ref().filter(|v| v.armed) {
-                let chat_label = format!(
-                    "雑談モード ({:+.0} dB)",
-                    20. * v.settings.chat_factor.log10()
-                );
                 for (id, on, label) in [
-                    (2, v.chat, chat_label.as_str()),
                     (3, v.bypass, "バイパス（一時停止）"),
                     (7, false, "アクティブゲームを再計測"),
                     (8, false, "起動中の対象ゲームをすべて再計測"),
@@ -3644,7 +3565,6 @@ impl Ui {
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             match id {
                 1 => self.show(),
-                2 => self.action(Action::Chat),
                 3 => self.action(Action::Bypass),
                 4 => self.action(Action::Exit),
                 5 => self.action(Action::Startup),
@@ -3705,10 +3625,7 @@ impl Ui {
                 self.notice = v.status.clone();
             }
             if register {
-                self.specs = [
-                    v.settings.chat_mode_hotkey.clone(),
-                    v.settings.remeasure_hotkey.clone(),
-                ];
+                self.spec = v.settings.remeasure_hotkey.clone();
             }
             if !self.ready && v.healthy {
                 crate::update_install::mark_ready();
@@ -3725,7 +3642,7 @@ impl Ui {
                         self.focus_row.as_deref().unwrap_or(""),
                     )
                     .unwrap_or_else(|| manual_default(self.tab));
-                    if self.drag.is_some_and(|(id, _, _)| id == 2) {
+                    if self.drag.is_some_and(|(id, _, _)| id == 1) {
                         self.cancel_drag();
                         unsafe {
                             if GetCapture() == self.hwnd {
@@ -3788,7 +3705,7 @@ impl Ui {
             match event {
                 Level(n) => {
                     if let Some(n) = n {
-                        self.set_slider(0, n);
+                        self.set_slider(n);
                         self.send(Command::CompleteLevelSetup);
                     }
                     if self
@@ -4209,16 +4126,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             );
                         }
                     }
-                    WM_HOTKEY if ui.key_ids.contains(&(wp as i32)) => {
-                        let slot = usize::from(ui.key_ids[1] == wp as i32);
-                        if !ui.keys[slot] {
+                    WM_HOTKEY if ui.key_id == wp as i32 => {
+                        if !ui.key_registered {
                             return Some(0);
                         }
                         let fg = GetForegroundWindow();
-                        if let Some(i) = ui.capture
-                            && fg == hwnd
-                        {
-                            ui.save_key(i, ui.specs[slot].clone());
+                        if ui.capture.is_some() && fg == hwnd {
+                            ui.save_key(ui.spec.clone());
                             return Some(0);
                         }
                         if let Some(key) = local_hotkey(lp)
@@ -4229,8 +4143,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 65 => ui.select_all_rows(),
                                 _ => ui.context(-1),
                             }
-                        } else if slot == 0 {
-                            ui.action(Action::Chat);
                         } else {
                             ui.send(Command::RemeasureForeground(foreground_pid()));
                         }
@@ -4730,9 +4642,9 @@ pub fn run(
             accessibility_tab_rects: [None; 3],
             focus: None,
             focus_row: None,
-            keys: [false; 2],
-            key_ids: [1, 2],
-            specs: Default::default(),
+            key_registered: false,
+            key_id: 2,
+            spec: String::new(),
             tray: false,
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             last_popup: None,
@@ -4781,10 +4693,8 @@ pub fn run(
             if ui.tray {
                 ui.tray_icon(false);
             }
-            for (i, active) in ui.keys.iter().enumerate() {
-                if *active {
-                    UnregisterHotKey(hwnd, ui.key_ids[i]);
-                }
+            if ui.key_registered {
+                UnregisterHotKey(hwnd, ui.key_id);
             }
         }
         RemovePropW(hwnd, wide(MODE_PROP).as_ptr());
@@ -4926,9 +4836,9 @@ mod tests {
                 accessibility_tab_rects: [None; 3],
                 focus: None,
                 focus_row: None,
-                keys: [false; 2],
-                key_ids: [1, 2],
-                specs: Default::default(),
+                key_registered: false,
+                key_id: 2,
+                spec: String::new(),
                 tray: false,
                 taskbar_created: 0,
                 last_popup: None,
@@ -4972,7 +4882,7 @@ mod tests {
                 ui.set_focus(None);
             }
             if action == Action::Undo {
-                ui.drag = Some((2, rect(0, 0, 100, 20), 10.));
+                ui.drag = Some((1, rect(0, 0, 100, 20), 10.));
                 ui.hits = vec![(rect(0, 0, 50, 50), Action::Set)];
                 ui.set_focus(Some(Action::Set));
                 ui.key(u32::from(VK_RETURN), &mut None);
@@ -5321,36 +5231,29 @@ mod tests {
 
     #[test]
     fn hotkey_changes_stage_registration_before_replacing_working_bindings() {
-        let chat = "Ctrl+Alt+F10";
         let measure = "Ctrl+Alt+F11";
         let unexpected = |_, _| panic!("must not attempt registration");
-        for (old, other, candidate) in [
-            (chat, measure, "Alt+Control+f11"),
-            (measure, chat, "Alt+Ctrl+f10"),
-            (measure, chat, chat),
-            (chat, measure, "F12"),
-            (measure, chat, "f12"),
-        ] {
-            assert!(plan_hotkey_change(old, other, candidate, true, true, unexpected).is_err());
-            assert!(plan_hotkey_change(old, other, candidate, false, false, unexpected).is_err());
+        for candidate in ["F12", "f12"] {
+            assert!(plan_hotkey_change(measure, candidate, true, true, unexpected).is_err());
+            assert!(plan_hotkey_change(measure, candidate, false, false, unexpected).is_err());
         }
-        assert!(plan_hotkey_change(chat, measure, "F8", true, true, |_, _| false).is_err());
+        assert!(plan_hotkey_change(measure, "F8", true, true, |_, _| false).is_err());
         assert_eq!(
-            plan_hotkey_change(chat, measure, "F8", true, true, |m, v| {
+            plan_hotkey_change(measure, "F8", true, true, |m, v| {
                 (m, v) == (MOD_NOREPEAT, u32::from(VK_F8))
             }),
             Ok(Some(true))
         );
         assert_eq!(
-            plan_hotkey_change(chat, measure, "", true, true, unexpected),
+            plan_hotkey_change(measure, "", true, true, unexpected),
             Ok(Some(false))
         );
         assert_eq!(
-            plan_hotkey_change(chat, measure, "Alt+Ctrl+F10", true, true, unexpected),
+            plan_hotkey_change(measure, "Alt+Ctrl+F11", true, true, unexpected),
             Ok(None)
         );
         assert_eq!(
-            plan_hotkey_change(chat, measure, "F8", false, false, unexpected),
+            plan_hotkey_change(measure, "F8", false, false, unexpected),
             Ok(None)
         );
     }
@@ -5506,19 +5409,14 @@ mod tests {
         }
     }
     #[test]
-    fn sliders_keep_latest_position_until_matching_ack() {
+    fn target_slider_keeps_latest_position_until_matching_ack() {
         let mut display = SliderDisplay::default();
-        let first = display.request(0, -40.);
-        let second = display.request(0, -45.);
-        let duck = display.request(1, -20.);
+        let first = display.request(-40.);
+        let second = display.request(-45.);
         display.acknowledge(first);
-        assert_eq!(display.value(0, -40.), -45.);
-        assert_eq!(display.value(1, -12.), -20.);
+        assert_eq!(display.value(-40.), -45.);
         display.acknowledge(second);
-        assert_eq!(display.value(0, -43.), -43.);
-        assert_eq!(display.value(1, -12.), -20.);
-        display.acknowledge(duck);
-        assert_eq!(display.value(1, -18.), -18.);
+        assert_eq!(display.value(-43.), -43.);
     }
     #[test]
     fn painted_row_keeps_its_identity_after_refresh() {
@@ -6114,7 +6012,7 @@ mod tests {
     #[test]
     fn tab_switch_drops_old_page_focus_but_keeps_common_and_explicit_tab_focus() {
         use Action::*;
-        for old in [Rule(0, 0), Rule(1, 0), Row(0), Slider(2), DelIgnore, Set] {
+        for old in [Rule(0, 0), Rule(1, 0), Row(0), Slider(1), DelIgnore, Set] {
             assert_eq!(tab_focus_after_switch(Some(old), 0), Some(Tab(0)));
         }
         for old in [None, Some(Tips), Some(Slider(0)), Some(Tab(1))] {

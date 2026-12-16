@@ -34,7 +34,6 @@ pub struct View {
     pub game_remeasure_block: BTreeMap<String, &'static str>,
     pub armed: bool,
     pub bypass: bool,
-    pub chat: bool,
     pub status: String,
     pub overlay: Option<OverlayView>,
 }
@@ -70,8 +69,7 @@ pub struct OverlayView {
 #[derive(Clone, Debug)]
 pub enum Command {
     SetGlobalTarget(f64, u64),
-    SetChatDb(f64, u64),
-    SetHotkeys(String, String),
+    SetRemeasureHotkey(String),
     ToggleTooltips,
     ToggleAllowAutoVolumeIncrease,
     ToggleHideIgnored,
@@ -97,7 +95,6 @@ pub enum Command {
     RemeasureAll,
     Shutdown,
     ToggleBypass,
-    ToggleChat,
     Remeasure(String),
     Undo(String),
     SetEnabled(String, bool),
@@ -353,8 +350,6 @@ struct Controller {
     forgotten: HashSet<String>,
     cfg: Settings,
     armed: bool,
-    chat: bool,
-    chat_exempt: HashSet<String>,
     mutes: Mutes,
     // A temporary change may only be reverted while the exact mixer value is still ours.
     temporary: HashMap<String, (f32, f32, f32)>,
@@ -369,7 +364,6 @@ struct Controller {
     undo: HashMap<String, HashMap<String, (f32, f32)>>,
     undo_pending: HashSet<String>,
     undo_retry: HashMap<String, HashSet<String>>,
-    deferred_undo: HashMap<String, (String, f32, f32)>,
     pending_undo: HashMap<String, String>,
     session_loudness: HashMap<String, f64>,
     pending_hotkey: HashSet<String>,
@@ -429,17 +423,6 @@ impl RemeasureBlock {
             }
         }
     }
-}
-
-const DEFAULT_DUCK_FLOOR_SENTINEL: f32 = 0.005; // A legacy default did not limit ducking.
-
-fn ducked_volume(base: f32, factor: f32, floor: f32) -> f32 {
-    let floor = if floor > DEFAULT_DUCK_FLOOR_SENTINEL {
-        floor
-    } else {
-        0.
-    };
-    (base * factor.clamp(0., 1.)).max(floor).min(base)
 }
 
 fn decision_volume(original: f32, calculated: f32, manual: bool, allow_increase: bool) -> f32 {
@@ -526,7 +509,6 @@ impl Controller {
     }
 
     fn relinquish_undo(&mut self, path: &str) {
-        self.deferred_undo.retain(|_, (p, _, _)| p != path);
         self.undo.remove(path);
         self.undo_pending.remove(path);
         self.undo_retry.remove(path);
@@ -681,14 +663,7 @@ impl Controller {
                 self.slider_revision = *revision;
                 return true;
             }
-            Command::SetChatDb(v, revision) => {
-                if v.is_finite() {
-                    self.cfg.chat_factor = 10f32.powf(v.clamp(-36., -1.) as f32 / 20.);
-                }
-                self.slider_revision = *revision;
-            }
-            Command::SetHotkeys(chat, measure) => {
-                self.cfg.chat_mode_hotkey = chat.trim().into();
+            Command::SetRemeasureHotkey(measure) => {
                 self.cfg.remeasure_hotkey = measure.trim().into();
             }
             Command::ToggleTooltips => self.cfg.show_tooltips = !self.cfg.show_tooltips,
@@ -1103,7 +1078,6 @@ impl Controller {
                         self.pending_volume_feedback.remove(&s.key);
                         self.remeasure_queue.retain(|request| request.key != s.key);
                         self.pending_undo.remove(&s.key);
-                        self.deferred_undo.remove(&s.key);
                         self.session_override.insert(s.key.clone(), v.clamp(0., 1.));
                         self.allowed_raise.remove(&s.key);
                         if let Some(entries) = self.undo.get_mut(&path) {
@@ -1150,15 +1124,9 @@ impl Controller {
                 // Bypass relinquishes ownership; do not reuse a pre-bypass checkpoint.
                 self.undo.clear();
                 self.pending_undo.clear();
-                self.deferred_undo.clear();
                 self.allowed_raise.clear();
                 self.undo_pending.clear();
                 self.undo_retry.clear();
-                return;
-            }
-            Command::ToggleChat => {
-                self.chat = !self.chat;
-                self.chat_exempt.clear();
                 return;
             }
             Command::RemeasureAll => {
@@ -1298,7 +1266,6 @@ impl Controller {
             }
             _ if self.cfg.bypass || !g.enabled || ignored => return,
             Command::SetVolume(_, v) if v.is_finite() => {
-                self.deferred_undo.retain(|_, (p, _, _)| *p != path);
                 self.remeasure_queue.retain(|request| request.path != path);
                 for (key, (_, _, exe, ..)) in &self.session_devices {
                     if *exe == path {
@@ -1470,11 +1437,9 @@ impl Controller {
         self.first_write_conflicts
             .retain(|k, _| tracked.contains_key(k));
         self.temporary.retain(|k, _| tracked.contains_key(k));
-        self.chat_exempt.retain(|key| tracked.contains_key(key));
         self.allowed_raise.retain(|k, _| tracked.contains_key(k));
         self.session_override.retain(|k, _| tracked.contains_key(k));
         self.pending_undo.retain(|k, _| tracked.contains_key(k));
-        self.deferred_undo.retain(|k, _| tracked.contains_key(k));
         self.session_loudness.retain(|k, _| tracked.contains_key(k));
         self.undo_retry.retain(|_, keys| {
             keys.retain(|key| tracked.contains_key(key));
@@ -1519,7 +1484,6 @@ impl Controller {
             // A physical mixer adjustment outside GVK pins that user's choice.
             if !self.cfg.bypass && external_volume {
                 self.temporary.remove(&s.key);
-                self.deferred_undo.remove(&s.key);
                 self.applied.remove(&s.key);
                 self.allowed_raise.remove(&s.key);
                 self.pending_undo.remove(&s.key);
@@ -1561,11 +1525,7 @@ impl Controller {
                 let session_only = self.session_only_scope(&path, &s.key, ss, complete_inventory);
                 if let Some(g) = self.cfg.games.get_mut(&path).filter(|g| g.enabled) {
                     // The mixer value the user chose is already the intended value.
-                    // Do not reverse the duck gain or re-duck it in this chat period.
                     let manual = s.volume;
-                    if self.chat {
-                        self.chat_exempt.insert(s.key.clone());
-                    }
                     if session_only {
                         self.session_override.insert(s.key.clone(), manual);
                     } else {
@@ -1590,7 +1550,6 @@ impl Controller {
 
     fn release_undo_checkpoint(&mut self, path: &str, key: &str) {
         self.pending_undo.remove(key);
-        self.deferred_undo.remove(key);
         if let Some(entries) = self.undo.get_mut(path) {
             entries.remove(key);
         }
@@ -1681,39 +1640,14 @@ impl Controller {
                 .undo_retry
                 .get(&path)
                 .is_some_and(|keys| keys.contains(&s.key));
-            let prior_before = self
-                .deferred_undo
-                .get(&s.key)
-                .filter(|(p, _, after)| {
-                    p == &path && temp.is_some() && same_mixer_volume(original, *after)
-                })
-                .map(|(_, before, _)| *before);
-            if game.is_none()
-                || temp.is_none()
-                || (!adjustment
-                    && self
-                        .deferred_undo
-                        .get(&s.key)
-                        .is_some_and(|(_, _, after)| !same_mixer_volume(base, *after)))
-            {
-                self.deferred_undo.remove(&s.key);
-            }
             let managed = game.is_some();
             let guard = game
                 .and_then(|_| self.guard.get(&path))
                 .filter(|(key, _)| *key == s.key)
                 .map(|(_, volume)| *volume);
-            let duck = managed && self.chat && !self.chat_exempt.contains(&s.key);
-            let value = {
-                let guarded = guard.unwrap_or(base).min(base);
-                if duck {
-                    ducked_volume(guarded, self.cfg.chat_factor, self.cfg.min_volume)
-                } else {
-                    guarded
-                }
-            };
+            let value = guard.unwrap_or(base).min(base);
             // Do not apply a new reversible effect if its ownership cannot be retained.
-            if (duck || guard.is_some())
+            if guard.is_some()
                 && value != base
                 && !self.temporary.contains_key(&s.key)
                 && self.temporary.len() >= 4096
@@ -1745,59 +1679,19 @@ impl Controller {
                 if changed_volume && managed && !exit && adjustment {
                     let adjusted = guard.unwrap_or(base).min(base);
                     if !same_mixer_volume(adjusted, original) {
-                        self.deferred_undo.remove(&s.key);
                         // Replace only the checkpoint for the session that actually changed.
                         self.undo
                             .entry(path.clone())
                             .or_default()
-                            .insert(s.key.clone(), (prior_before.unwrap_or(original), adjusted));
+                            .insert(s.key.clone(), (original, adjusted));
                     }
                 }
-                if guard.is_none()
-                    && changed_volume
-                    && self
-                        .deferred_undo
-                        .get(&s.key)
-                        .is_some_and(|(_, before, after)| {
-                            let audible = |base| {
-                                if duck {
-                                    ducked_volume(base, self.cfg.chat_factor, self.cfg.min_volume)
-                                } else {
-                                    base
-                                }
-                            };
-                            !same_mixer_volume(audible(*before), audible(*after))
-                        })
-                    && let Some((p, before, after)) = self.deferred_undo.remove(&s.key)
-                {
-                    self.undo
-                        .entry(p)
-                        .or_default()
-                        .insert(s.key.clone(), (before, after));
-                }
                 s.volume = value;
-            }
-            if adjustment
-                && duck
-                && guard.is_none()
-                && !changed_volume
-                && !same_mixer_volume(base, original)
-            {
-                if let Some(entries) = self.undo.get_mut(&path) {
-                    entries.remove(&s.key);
-                }
-                let before = prior_before.unwrap_or(original);
-                if !same_mixer_volume(before, base) {
-                    self.deferred_undo
-                        .insert(s.key.clone(), (path.clone(), before, base));
-                } else {
-                    self.deferred_undo.remove(&s.key);
-                }
             }
             if let Some(keys) = self.undo_retry.get_mut(&path) {
                 keys.remove(&s.key);
             }
-            if (duck || guard.is_some()) && value != base {
+            if guard.is_some() && value != base {
                 self.temporary.insert(
                     s.key.clone(),
                     (s.volume, base, guard.unwrap_or(base).min(base)),
@@ -1857,20 +1751,6 @@ impl Controller {
             }
             // A sibling in this observation also narrows any retry.
             c.session_only |= self.has_same_game_sibling(&c.path, &key, ss);
-            let duck = self.chat && !self.chat_exempt.contains(&key);
-            let actual = if duck {
-                ducked_volume(c.volume, self.cfg.chat_factor, self.cfg.min_volume)
-            } else {
-                c.volume
-            };
-            if duck
-                && actual != c.volume
-                && !self.temporary.contains_key(&key)
-                && self.temporary.len() >= 4096
-            {
-                self.pending_volume_feedback.insert(key, c);
-                continue;
-            }
             let (before, previous) = self
                 .temporary
                 .get(&key)
@@ -1878,7 +1758,7 @@ impl Controller {
                 .map_or((s.volume, s.volume), |(_, base, adjusted)| {
                     (*base, *adjusted)
                 });
-            if let Err(e) = m.volume(&key, c.expected, actual) {
+            if let Err(e) = m.volume(&key, c.expected, c.volume) {
                 if matches!(e, VolumeWriteError::ExternalChange) {
                     self.release_volume_undo(&c.path, &key);
                     self.status = e.message();
@@ -1911,35 +1791,16 @@ impl Controller {
                 }
                 self.dirty = true;
             }
-            let prior = self.deferred_undo.remove(&key);
-            let before = prior.as_ref().map_or(before, |(_, before, _)| *before);
-            if prior.is_some() && same_mixer_volume(before, c.volume) {
-                if let Some(entries) = self.undo.get_mut(&c.path) {
-                    entries.remove(&key);
-                }
-            } else if !same_mixer_volume(previous, c.volume) || prior.is_some() {
-                if !same_mixer_volume(s.volume, actual) {
-                    self.undo
-                        .entry(c.path.clone())
-                        .or_default()
-                        .insert(key.clone(), (before, c.volume));
-                } else if duck && actual != c.volume {
-                    if let Some(entries) = self.undo.get_mut(&c.path) {
-                        entries.remove(&key);
-                    }
-                    self.deferred_undo
-                        .insert(key.clone(), (c.path.clone(), before, c.volume));
-                }
+            if !same_mixer_volume(previous, c.volume) && !same_mixer_volume(s.volume, c.volume) {
+                self.undo
+                    .entry(c.path.clone())
+                    .or_default()
+                    .insert(key.clone(), (before, c.volume));
             }
             self.pending_undo.remove(&key);
-            if duck && actual != c.volume {
-                self.temporary
-                    .insert(key.clone(), (actual, c.volume, c.volume));
-            } else {
-                self.temporary.remove(&key);
-            }
-            self.applied.insert(key, actual);
-            ss[i].volume = actual;
+            self.temporary.remove(&key);
+            self.applied.insert(key, c.volume);
+            ss[i].volume = c.volume;
             let scope = if c.session_only {
                 "この再生セッションのみ"
             } else {
@@ -2118,8 +1979,7 @@ impl Controller {
             }
             let target = g.target_lufs.unwrap_or(self.cfg.target_lufs);
             let monitoring = !explicit && g.fixed_volume.is_some();
-            // Do not ramp the baseline upwards while chat ducking is active.
-            let allow_increase = monitoring && self.cfg.allow_auto_volume_increase && !self.chat;
+            let allow_increase = monitoring && self.cfg.allow_auto_volume_increase;
             if !self
                 .streams
                 .get(&p)
@@ -2331,7 +2191,6 @@ impl Controller {
                 .collect(),
             armed: self.armed,
             bypass: self.cfg.bypass,
-            chat: self.chat,
             slider_revision: self.slider_revision,
             status: self.status.clone(),
             ..Default::default()
@@ -2572,14 +2431,11 @@ fn refresh_external_observation(
             if state.observed_external_volume(s) {
                 let path = normalize_path(&s.exe_path);
                 if let Some((last, _, _)) = state.temporary.remove(&s.key) {
-                    // Do not recover the old baseline, reapply a game pin, or
-                    // duck again if the refresh sees the old mixer value.
+                    // Do not recover the old baseline or reapply a game pin
+                    // if the refresh sees the old mixer value.
                     // If the external value persists, observe_sessions will
                     // replace this provisional session pin with that value.
                     state.session_override.insert(s.key.clone(), last);
-                    if state.chat {
-                        state.chat_exempt.insert(s.key.clone());
-                    }
                     if state.guard.get(&path).is_some_and(|(key, _)| *key == s.key) {
                         state.guard.remove(&path);
                     }
@@ -3078,8 +2934,6 @@ mod tests {
         {
             let path = normalize_path(EXE);
             let mut c = state();
-            c.chat = true;
-            c.cfg.chat_factor = 0.5;
             let mut a = session("a", false);
             let mut b = session("b", false);
             for s in [&mut a, &mut b] {
@@ -3091,6 +2945,7 @@ mod tests {
                     .or_default()
                     .insert(s.key.clone(), (1., 0.8));
             }
+            c.guard.insert(path.clone(), ("a".into(), 0.4));
             let scan = |sessions, fresh_catalog| ObservedScan {
                 sessions,
                 complete: HashSet::from(["device".into()]),
@@ -3118,10 +2973,11 @@ mod tests {
             );
             assert_eq!(c.undo_baseline(&b, &path), Some(1.));
             assert_eq!(c.cfg.games[&path].manual_volume, None);
+            assert!(c.temporary.contains_key("b"));
             let mixer = Mock::default();
             let mut sessions = [a, b];
             c.apply(&mixer, &mut sessions, &fg(), false);
-            assert_eq!(sessions[0].volume, 0.4, "must not duck twice");
+            assert_eq!(sessions[0].volume, 0.4, "must not reapply the guard");
             c.apply(&mixer, &mut sessions, &fg(), true);
             assert_eq!(sessions[0].volume, 0.4, "must not restore forfeited volume");
             assert_eq!(sessions[1].volume, 0.8, "sibling restoration must survive");
@@ -3468,14 +3324,6 @@ mod tests {
         c.cfg.exclude_exes = vec![r"C:\One\ÉDITEUR.exe".into()];
         assert!(excluded(&c.cfg, &first));
         assert!(!excluded(&c.cfg, &second));
-    }
-
-    #[test]
-    fn temporary_duck_respects_floor_without_raising_quiet_or_zero_sessions() {
-        assert_eq!(ducked_volume(0.5, 0.1, 0.2), 0.2);
-        assert_eq!(ducked_volume(0.1, 0.1, 0.2), 0.1);
-        assert_eq!(ducked_volume(0., 0.1, 0.2), 0.);
-        assert!((ducked_volume(0.02, 0.1, 0.005) - 0.002).abs() < f32::EPSILON);
     }
 
     fn background() -> Foreground {
@@ -4018,7 +3866,7 @@ mod tests {
         let mut m = Mock::default();
         let mut ss = [session("a", false)];
         c.scanned(&ss);
-        c.chat = true;
+        c.guard.insert(normalize_path(EXE), ("a".into(), 0.4));
         c.apply(&m, &mut ss, &fg(), false);
         m.volumes.borrow_mut().clear();
         let mut calls = 0;
@@ -4104,7 +3952,6 @@ mod tests {
         let mut m = Mock::default();
         let mut ss = [session("a", false)];
         c.scanned(&ss);
-        c.chat = true;
         c.apply(&m, &mut ss, &background(), false);
         m.volumes.borrow_mut().clear();
         m.mutes.borrow_mut().clear();
@@ -4120,7 +3967,6 @@ mod tests {
         let mut ss = [session("a", false)];
         c.scanned(&ss);
         c.change(Command::SetVolume(EXE.into(), 0.15), &ss);
-        c.change(Command::ToggleChat, &ss);
         c.apply(&m, &mut ss, &background(), false);
         c.apply(&m, &mut ss, &fg(), true);
         assert!(m.mutes.borrow().is_empty() && m.volumes.borrow().is_empty() && !c.dirty);
@@ -4317,56 +4163,13 @@ mod tests {
         }
     }
     #[test]
-    fn external_mixer_edits_during_chat_keep_the_chosen_value() {
-        for chosen in [0.3, 0.] {
-            for has_sibling in [false, true] {
-                let mut c = state();
-                let m = Mock::default();
-                let mut ss = vec![session("edited", false)];
-                if has_sibling {
-                    ss.push(session("sibling", false));
-                }
-                let path = normalize_path(EXE);
-                c.cfg.chat_factor = 0.25;
-                c.scanned(&ss);
-                c.change(Command::ToggleChat, &ss);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, 0.2);
-
-                ss[0].volume = chosen;
-                c.scanned(&ss);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, chosen);
-                if has_sibling {
-                    assert_eq!(ss[1].volume, 0.2);
-                    assert_eq!(c.session_override["edited"], chosen);
-                    assert_eq!(c.cfg.games[&path].manual_volume, None);
-                } else {
-                    assert_eq!(c.cfg.games[&path].manual_volume, Some(chosen));
-                }
-
-                c.change(Command::ToggleChat, &ss);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, chosen);
-                if has_sibling {
-                    assert_eq!(ss[1].volume, 0.8);
-                }
-
-                c.change(Command::ToggleChat, &ss);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, chosen * 0.25);
-            }
-        }
-    }
-
-    #[test]
-    fn bypass_restores_duck_only_when_still_owned() {
+    fn bypass_restores_guard_only_when_still_owned() {
         for manual in [true, false] {
             let mut c = state();
             let m = Mock::default();
             let mut ss = [session("a", false)];
             c.scanned(&ss);
-            c.change(Command::ToggleChat, &ss);
+            c.guard.insert(normalize_path(EXE), ("a".into(), 0.4));
             c.apply(&m, &mut ss, &background(), false);
             assert!(ss[0].muted && ss[0].volume < 0.8);
             if manual {
@@ -4521,8 +4324,7 @@ mod tests {
         let mut ss = [session("a", false)];
         let original = c.cfg.games.clone();
         for cmd in [
-            Command::SetChatDb(-20., 1),
-            Command::SetHotkeys("Ctrl+A".into(), String::new()),
+            Command::SetRemeasureHotkey(" Ctrl+A ".into()),
             Command::CompleteTutorial,
             Command::CompleteLevelSetup,
             Command::ToggleTooltips,
@@ -4537,11 +4339,9 @@ mod tests {
         assert_eq!(snap.settings.games, original);
         assert!(c.dirty);
         assert!(m.mutes.borrow().is_empty() && m.volumes.borrow().is_empty());
-        assert_eq!(snap.settings.chat_mode_hotkey, "Ctrl+A");
-        assert!(snap.settings.remeasure_hotkey.is_empty());
+        assert_eq!(snap.settings.remeasure_hotkey, "Ctrl+A");
         assert!(snap.settings.tutorial_completed && snap.settings.level_setup_completed);
         assert!(!snap.settings.show_tooltips && snap.settings.hide_ignored);
-        assert!((snap.settings.chat_factor - 0.1).abs() < 0.0001);
     }
 
     #[test]
@@ -4674,14 +4474,13 @@ mod tests {
     }
 
     #[test]
-    fn reference_uses_unducked_volume_and_clamps_lufs() {
+    fn reference_uses_saved_volume_and_clamps_lufs() {
         let mut c = state();
         let p = normalize_path(EXE);
         let g = c.cfg.games.get_mut(&p).unwrap();
         g.measured_lufs = Some(-20.);
         g.manual_volume = Some(0.5);
         let mut ss = [session("a", false)];
-        c.chat = true;
         c.apply(&Mock::default(), &mut ss, &fg(), false);
         c.change(Command::TargetFromGame(EXE.into()), &ss);
         assert_eq!(c.cfg.target_lufs, -26.);
@@ -4689,9 +4488,7 @@ mod tests {
         assert_eq!(c.cfg.target_lufs, -60.);
         c.change(Command::SetGlobalTarget(f64::NAN, 2), &ss);
         assert_eq!(c.cfg.target_lufs, -60.);
-        c.change(Command::SetChatDb(-90., 3), &ss);
-        assert!((c.cfg.chat_factor - 10f32.powf(-1.8)).abs() < 0.0001);
-        assert_eq!(c.view(&ss, &fg()).slider_revision, 3);
+        assert_eq!(c.view(&ss, &fg()).slider_revision, 2);
     }
     #[test]
     fn persisted_folder_rules_obey_manual_folder_scope() {
@@ -4905,7 +4702,6 @@ mod tests {
         let mut ss = [session("a", false), session("b", true)];
         ss[1].instance_id = "manual".into();
         let m = Mock::default();
-        c.chat = true;
         c.apply(&m, &mut ss, &background(), false);
         c.change(Command::AddIgnore("example.exe".into()), &ss);
         c.apply(&m, &mut ss, &background(), false);
@@ -5020,36 +4816,36 @@ mod tests {
     }
 
     #[test]
-    fn external_zero_is_not_restored_after_tiny_duck() {
+    fn external_zero_is_not_restored_after_tiny_guard() {
         let mut c = state();
         let m = Mock::default();
         let mut ss = [session("tiny", false)];
-        c.cfg.chat_factor = 0.0000625;
-        c.chat = true;
+        c.guard
+            .insert(normalize_path(EXE), ("tiny".into(), 0.00005));
         c.apply(&m, &mut ss, &fg(), false);
         assert!((0. ..0.0001).contains(&ss[0].volume) && ss[0].volume > 0.);
         ss[0].volume = 0.;
         c.scanned(&ss);
-        c.chat = false;
+        c.guard.clear();
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!(ss[0].volume, 0.);
         assert_eq!(m.volumes.borrow().len(), 1);
     }
 
     #[test]
-    fn incomplete_endpoint_does_not_lose_duck_restore_baseline() {
+    fn incomplete_endpoint_does_not_lose_guard_restore_baseline() {
         let mut c = state();
         let m = Mock::default();
         let mut ss = [session("first", false), session("second", false)];
         ss[1].device_id = "second-device".into();
-        c.chat = true;
+        c.guard.insert(normalize_path(EXE), ("second".into(), 0.4));
         c.apply(&m, &mut ss, &fg(), false);
         assert!(ss[1].volume < 0.8);
         c.session_devices.get_mut("second").unwrap().1 = Instant::now() - Duration::from_secs(90);
         c.scanned_with_coverage(&ss[..1], &HashSet::from(["device".into()]));
         assert!(c.temporary.contains_key("second"));
         c.scanned(&ss);
-        c.chat = false;
+        c.guard.clear();
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!([ss[0].volume, ss[1].volume], [0.8, 0.8]);
     }
@@ -5178,153 +4974,6 @@ mod tests {
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!([ss[0].volume, ss[1].volume], [0.8, 0.]);
         assert!(c.cfg.games[&p].manual_volume.is_none());
-    }
-
-    #[test]
-    fn game_undo_waits_for_write_and_preserves_original_across_hidden_adjustments() {
-        for external_change in [false, true] {
-            let mut c = state();
-            c.cfg.min_volume = 0.2;
-            let p = normalize_path(EXE);
-            let m = Mock::default();
-            let mut ss = [session("a", false)];
-            ss[0].volume = 0.7;
-            let game = c.cfg.games.get_mut(&p).unwrap();
-            game.fixed_volume = Some(0.7);
-            game.measured_lufs = Some(-20.);
-            c.change(Command::ToggleChat, &ss);
-            c.apply(&m, &mut ss, &fg(), false);
-            for target in [0.5_f64, 0.4] {
-                c.cfg.target_lufs = -20. + 20. * target.log10();
-                c.recalculate(&p, false);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, 0.2);
-                assert_eq!(c.undo_baseline(&ss[0], &p), None);
-            }
-            if external_change {
-                ss[0].volume = 0.35;
-                c.scanned(&ss);
-            }
-            c.change(Command::ToggleChat, &ss);
-            if !external_change {
-                m.fail_volume_once.set(true);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, 0.2);
-                assert_eq!(c.undo_baseline(&ss[0], &p), None);
-            }
-            c.apply(&m, &mut ss, &fg(), false);
-            if external_change {
-                assert_eq!(ss[0].volume, 0.35);
-                assert_eq!(c.undo_baseline(&ss[0], &p), None);
-            } else {
-                assert!(same_mixer_volume(ss[0].volume, 0.4));
-                assert_eq!(c.undo_baseline(&ss[0], &p), Some(0.7));
-                assert!(c.session_undo(&ss[0], &p));
-                c.apply(&m, &mut ss, &fg(), false);
-                assert_eq!(ss[0].volume, 0.7);
-            }
-        }
-    }
-
-    #[test]
-    fn scoped_undo_waits_for_audible_write_when_duck_floor_hides_change() {
-        for interruption in 0..4 {
-            let mut c = state();
-            c.cfg.min_volume = 0.2;
-            let p = normalize_path(EXE);
-            let m = Mock::default();
-            let mut ss = [session("a", false)];
-            ss[0].volume = 0.3;
-            c.change(Command::ToggleChat, &ss);
-            c.apply(&m, &mut ss, &fg(), false);
-            assert_eq!(ss[0].volume, 0.2);
-            c.pending_volume_feedback.insert(
-                "a".into(),
-                ScopedCandidate {
-                    path: p.clone(),
-                    pid: ss[0].pid,
-                    volume: 0.7,
-                    expected: 0.2,
-                    lufs: -20.,
-                    hotkey: false,
-                    session_only: false,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    reported: false,
-                },
-            );
-            c.confirm_scoped_results(&m, &mut ss);
-            assert_eq!(ss[0].volume, 0.2);
-            assert!(c.undo_baseline(&ss[0], &p).is_none());
-            assert!(c.deferred_undo.contains_key("a"));
-            match interruption {
-                1 => {
-                    ss[0].volume = 0.4;
-                    c.scanned(&ss);
-                }
-                2 => c.change(Command::SetSessionVolume("a".into(), 0.7), &ss),
-                _ => {}
-            }
-            c.change(Command::ToggleChat, &ss);
-            if interruption == 0 {
-                m.fail_volume_once.set(true);
-                c.apply(&m, &mut ss, &fg(), false);
-                assert!(c.undo_baseline(&ss[0], &p).is_none());
-            }
-            c.apply(&m, &mut ss, &fg(), interruption == 3);
-            assert!(!c.deferred_undo.contains_key("a"));
-            assert_eq!(
-                c.undo_baseline(&ss[0], &p),
-                if interruption == 0 { Some(0.3) } else { None }
-            );
-        }
-    }
-
-    #[test]
-    fn deferred_scoped_undo_commits_when_chat_gain_reveals_adjustment() {
-        for external in [false, true] {
-            let mut c = state();
-            c.cfg.min_volume = 0.2;
-            let p = normalize_path(EXE);
-            let m = Mock::default();
-            let mut ss = [session("a", false)];
-            ss[0].volume = 0.3;
-            c.change(Command::ToggleChat, &ss);
-            c.apply(&m, &mut ss, &fg(), false);
-            c.pending_volume_feedback.insert(
-                "a".into(),
-                ScopedCandidate {
-                    path: p.clone(),
-                    pid: ss[0].pid,
-                    volume: 0.7,
-                    expected: 0.2,
-                    lufs: -20.,
-                    hotkey: false,
-                    session_only: false,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    reported: false,
-                },
-            );
-            c.confirm_scoped_results(&m, &mut ss);
-            c.change(Command::SetChatDb(-18., 1), &ss);
-            c.apply(&m, &mut ss, &fg(), false);
-            assert!(c.deferred_undo.contains_key("a"));
-            assert!(c.undo_baseline(&ss[0], &p).is_none());
-            c.change(Command::SetChatDb(-6., 2), &ss);
-            m.fail_volume_once.set(true);
-            c.apply(&m, &mut ss, &fg(), false);
-            assert!(c.deferred_undo.contains_key("a"));
-            assert!(c.undo_baseline(&ss[0], &p).is_none());
-            if external {
-                ss[0].volume = 0.4;
-                c.scanned(&ss);
-            }
-            c.apply(&m, &mut ss, &fg(), false);
-            assert_eq!(
-                c.undo_baseline(&ss[0], &p),
-                if external { None } else { Some(0.3) },
-            );
-            assert!(!c.deferred_undo.contains_key("a"));
-        }
     }
 
     #[test]

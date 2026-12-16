@@ -28,6 +28,7 @@ pub struct Settings {
     pub sample_count: usize,
     #[serde(skip_serializing_if = "is_default_min_volume")]
     pub min_volume: f32,
+    // Legacy rollback compatibility only; not used for mixer control.
     pub chat_factor: f32,
     pub bypass: bool,
     pub allow_auto_volume_increase: bool,
@@ -38,6 +39,7 @@ pub struct Settings {
     pub show_tooltips: bool,
     #[serde(rename = "hide_ignored_sessions", alias = "hide_ignored")]
     pub hide_ignored: bool,
+    // Legacy rollback compatibility only; never registered.
     pub chat_mode_hotkey: String,
     pub remeasure_hotkey: String,
     pub tutorial_completed: bool,
@@ -509,6 +511,7 @@ fn migrate(data: &str) -> Result<Settings, String> {
             Value::from(v.clamp(10., 36000.) as usize),
         );
     }
+    // Preserve the legacy ducking setting for older Rust releases.
     if let Some(v) = map.remove("chat_mode_duck_db").as_ref().and_then(number) {
         map.insert(
             "chat_factor".into(),
@@ -569,6 +572,40 @@ pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_chat_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("gvk-legacy-chat-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{
+            "game_dirs": [],
+            "chat_factor": 0.125,
+            "chat_mode_hotkey": "Ctrl+Shift+F8",
+            "remeasure_hotkey": "Ctrl+Shift+F9",
+            "games": {"c:\\games\\example.exe": {
+                "manual_volume": 0.375,
+                "target_lufs": -41.5,
+                "mute_when_inactive": true
+            }}
+        }"#,
+        )
+        .unwrap();
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.chat_factor, 0.125);
+        assert_eq!(settings.chat_mode_hotkey, "Ctrl+Shift+F8");
+        assert_eq!(settings.remeasure_hotkey, "Ctrl+Shift+F9");
+        let game = &settings.games[r"c:\games\example.exe"];
+        assert_eq!(game.manual_volume, Some(0.375));
+        assert_eq!(game.target_lufs, Some(-41.5));
+        assert!(game.mute_when_inactive);
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn persistence_skips_existing_temporary_name() {

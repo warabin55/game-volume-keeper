@@ -27,23 +27,17 @@ const DIM: u32 = 0xc2afaa;
 const BLUE: u32 = 0xde6734;
 const LIGHT: u32 = 0xffb388;
 const PANEL: u32 = 0x453c36;
-const GUIDE_STEPS: usize = 7;
+const GUIDE_STEPS: usize = 6;
 const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
     "自動で音量を上げるか選ぶ",
-    "会話中は雑談モードに",
     "ゲーム音を再計測する",
     "裏画面のゲームだけ消音する",
     "ゲームの対象フォルダを選ぶ",
     "× で閉じ方を選ぶ",
 ];
 
-fn steps(chat: &str, remeasure: &str) -> [String; GUIDE_STEPS] {
-    let chat = if chat.is_empty() {
-        "（雑談ホットキーは無効）".into()
-    } else {
-        format!("または {chat}")
-    };
+fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
     let remeasure = if remeasure.is_empty() {
         String::new()
     } else {
@@ -52,7 +46,6 @@ fn steps(chat: &str, remeasure: &str) -> [String; GUIDE_STEPS] {
     [
     "「目標音量 (LUFS)」でゲーム音の基準を選びます。「初期音量設定」から試聴できます。通常は目標を超える音だけ下げ、ゲームごとに記憶します。".into(),
     "「自動調整で音量アップを許可」は初期値OFFです。ONにすると、無音は除き、小さい音が続いたときに少しずつ上げます。上限は100%です。".into(),
-    format!("「雑談モード」ボタン{chat}で、ゲーム音を一時的に下げます。もう一度押すと元の音量に戻ります。"),
     format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。手動固定は再計測するまで維持されます。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
     "別ドライブの Steam ライブラリも自動検出します。移動や追加後は「Steam フォルダを再検出」を押します。ほかのゲームは「フォルダ追加」で登録できます。".into(),
@@ -193,14 +186,14 @@ pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
         },
     );
 }
-pub fn tutorial(parent: HWND, chat: &str, remeasure: &str) {
+pub fn tutorial(parent: HWND, remeasure: &str) {
     open(
         parent,
         "チュートリアル",
         GUIDE_H + TAIL,
         Page::Guide {
             step: 0,
-            text: steps(chat, remeasure),
+            text: steps(remeasure),
         },
     );
 }
@@ -217,8 +210,8 @@ pub fn confirm_close(parent: HWND, autostart: bool, can_autostart: bool) {
 }
 fn guide_tab(step: usize) -> Option<usize> {
     match step {
-        0 | 1 | 3 | 4 => Some(0),
-        5 => Some(2),
+        0..=3 => Some(0),
+        4 => Some(2),
         _ => None,
     }
 }
@@ -1104,27 +1097,25 @@ mod tests {
     }
     #[test]
     fn tutorial_hotkeys_and_monitor_bounds() {
-        let text = steps("Ctrl+Alt+F10", "Ctrl+Alt+F11");
-        assert!(text[2].contains("または Ctrl+Alt+F10"));
-        assert!(text[3].contains("Ctrl+Alt+F11 なら"));
-        let unavailable = steps("", "");
-        assert!(unavailable[2].contains("雑談ホットキーは無効"));
-        assert!(!unavailable[3].contains("ホットキー"));
+        let text = steps("Ctrl+Alt+F11");
+        assert!(text[2].contains("Ctrl+Alt+F11 なら"));
+        let unavailable = steps("");
+        assert!(!unavailable[2].contains("ホットキー"));
         assert_eq!(clamp_pos(-2200, -1920, -480), -1920);
     }
     #[test]
     fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
-        let text = steps("", "");
-        assert_eq!(text.len(), 7);
+        let text = steps("");
+        assert_eq!(text.len(), 6);
         assert!(text[0].contains("目標を超える音だけ下げ"));
         assert!(!text[0].contains("音量アップを許可"));
         assert!(text[1].contains("「自動調整で音量アップを許可」は初期値OFF"));
         assert!(text[1].contains("上限は100%"));
-        assert!(text[3].contains("以前より上がることもあります"));
-        assert!(text[3].contains("手動固定は再計測するまで維持"));
+        assert!(text[2].contains("以前より上がることもあります"));
+        assert!(text[2].contains("手動固定は再計測するまで維持"));
         assert_eq!(
             (0..GUIDE_STEPS).map(guide_tab).collect::<Vec<_>>(),
-            [Some(0), Some(0), None, Some(0), Some(0), Some(2), None],
+            [Some(0), Some(0), Some(0), Some(0), Some(2), None],
         );
     }
 
@@ -1162,7 +1153,7 @@ mod tests {
             balloon: Cell::new(None),
             page: Page::Guide {
                 step: 0,
-                text: steps("", ""),
+                text: steps(""),
             },
         };
         assert_eq!(w.buttons().len(), 2);
