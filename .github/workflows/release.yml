@@ -1,0 +1,75 @@
+name: Rust Release
+
+on:
+  push:
+    tags: ['rust-v*']
+  workflow_dispatch: # Build and verify only, never publish.
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted && github.repository == 'warabin55/game-volume-keeper')
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'warabin55/game-volume-keeper'
+    concurrency: rust-release-${{ github.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      EXE: GameVolumeKeeper-Rust.exe
+    steps:
+      # Never check out or execute project code with release credentials.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: out
+      - name: Verify the exact artifact and tag
+        shell: bash
+        working-directory: out
+        run: |
+          [[ "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$ && "$TAG" == "$GITHUB_REF_NAME" ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          [[ -f "$EXE" && ! -L "$EXE" && -f "$EXE.sha256" && ! -L "$EXE.sha256" ]]
+          printf '%s  %s\n' "$DIGEST" "$EXE" | cmp - "$EXE.sha256"
+          sha256sum --check --strict "$EXE.sha256"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: out/GameVolumeKeeper-Rust.exe
+          create-storage-record: false
+      - name: Publish once without changing the Python latest channel
+        shell: bash
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$existing"; then
+            echo 'A release or draft already exists for this tag.' >&2
+            exit 1
+          fi
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
+          if [[ "$ref" != "$GITHUB_SHA" ]]; then
+            ref=$(gh api "repos/$GH_REPO/git/tags/$ref" --jq '.object.sha')
+          fi
+          [[ "$ref" == "$GITHUB_SHA" ]]
+          flags=(--verify-tag --latest=false)
+          if [[ "$TAG" == *-alpha.* ]]; then flags+=(--prerelease); fi
+          notes="Windows x64 / Rust. SHA-256: $DIGEST
+
+          初回は --armed で音量制御を有効にできます。旧 Rust 版（初期の alpha.2 など）で更新が戻る場合は、アプリを終了し、EXE と設定をバックアップしてから SHA-256 照合済みの EXE を同じ場所・ファイル名で差し替えてください。Python 版には上書きしないでください。
+
+          Use --armed for volume control. If an older Rust build rolls back this upgrade, exit it, back up its executable and settings, verify the SHA-256 and replace the Rust executable in place under the same filename. Do not overwrite the Python edition."
+          gh release create "$TAG" "$EXE" "$EXE.sha256" "${flags[@]}" --title "$TAG" --notes "$notes"
