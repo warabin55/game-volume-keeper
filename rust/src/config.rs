@@ -787,14 +787,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn directory_lock_blocks_independent_handles_until_released() {
-        let dir = std::env::temp_dir().join(format!(
-            "gvk-lock-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = fixture_dir("gvk-lock-test");
         let path = dir.join("config.json");
         let lock = lock_directory(&path).unwrap();
         assert!(lock_directory(&dir.join(".").join("config.json")).is_err());

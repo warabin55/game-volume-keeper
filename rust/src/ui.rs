@@ -2849,6 +2849,24 @@ impl Ui {
         self.invalidate();
     }
 
+    fn painted_rule_start(&self, group: usize) -> Option<usize> {
+        self.hits.iter().find_map(|(_, action)| match action {
+            Action::Rule(g, i) if *g == group => Some(*i),
+            _ => None,
+        })
+    }
+
+    fn current_painted_rule<'a>(
+        &self,
+        group: usize,
+        index: usize,
+        items: &'a [String],
+    ) -> Option<&'a String> {
+        let offset = index.checked_sub(self.painted_rule_start(group)?)?;
+        let painted = self.displayed_rules.get(group)?.get(offset)?;
+        items.get(index).filter(|item| *item == painted)
+    }
+
     fn key_arrow(&mut self, vk: u16) {
         let forward = matches!(vk, VK_RIGHT | VK_DOWN | VK_NEXT | VK_END);
         let Some(v) = self.view.as_ref() else {
@@ -2899,6 +2917,14 @@ impl Ui {
                 } else {
                     &v.settings.exclude_exes
                 };
+                let Some(start) = self.painted_rule_start(group) else {
+                    return;
+                };
+                let painted = &self.displayed_rules[group];
+                if items.get(start..start.saturating_add(painted.len())) != Some(painted.as_slice())
+                {
+                    return;
+                }
                 let mut visible = self.hits.iter().filter_map(|(_, action)| match action {
                     Action::Rule(g, j) if *g == group && *j < items.len() => Some(*j),
                     _ => None,
@@ -3022,12 +3048,17 @@ impl Ui {
                         };
                         format!("{label}（{total} 件選択中、{count} 件が対象）")
                     }
-                    Rule(group, i) => if group == 0 {
-                        cfg.game_dirs.get(i)?
-                    } else {
-                        cfg.exclude_exes.get(i)?
-                    }
-                    .clone(),
+                    Rule(group, i) => self
+                        .current_painted_rule(
+                            group,
+                            i,
+                            if group == 0 {
+                                &cfg.game_dirs
+                            } else {
+                                &cfg.exclude_exes
+                            },
+                        )?
+                        .clone(),
                     Slider(0) => format!(
                         "目標音量：{:.1} LUFS",
                         self.slider_display.value(cfg.target_lufs)
@@ -3400,12 +3431,17 @@ impl Ui {
             AutoDirs => self.send(Command::ToggleAutoDetect),
             Steam => self.send(Command::DiscoverSteam),
             Rule(i, j) => {
-                self.rule[i] = if i == 0 {
-                    cfg.game_dirs.get(j)
-                } else {
-                    cfg.exclude_exes.get(j)
+                if let Some(item) = self.current_painted_rule(
+                    i,
+                    j,
+                    if i == 0 {
+                        &cfg.game_dirs
+                    } else {
+                        &cfg.exclude_exes
+                    },
+                ) {
+                    self.rule[i] = Some(item.clone());
                 }
-                .cloned()
             }
             Prev => self.top = self.top.saturating_sub(1),
             Next => self.top = self.top.saturating_add(1),
@@ -5171,6 +5207,7 @@ mod tests {
                 } else {
                     std::mem::replace(&mut settings.exclude_exes, items)
                 };
+                ui.displayed_rules[group] = vec!["second".into(), "third".into(), "fourth".into()];
                 let saved_hits = std::mem::replace(
                     &mut ui.hits,
                     (1..=3)
@@ -5203,6 +5240,26 @@ mod tests {
                 } else {
                     settings.exclude_exes = saved_items;
                 }
+                ui.displayed_rules[group] = vec!["first".into(), original.into(), other.into()];
+                ui.hits = (0..3)
+                    .map(|i| (rect(0, 0, 50, 50), Action::Rule(group, i)))
+                    .collect();
+                ui.set_focus(Some(Action::Rule(group, 2)));
+                ui.rule[group] = Some(other.into());
+                // The latest view no longer contains the leading painted row.
+                ui.action(Action::Rule(group, 0));
+                assert_eq!(ui.rule[group].as_deref(), Some(other), "stale painted row");
+                ui.set_focus(Some(Action::Rule(group, 0)));
+                let mut help = None;
+                ui.key(u32::from(VK_F1), &mut help);
+                assert!(!help.unwrap().contains(original));
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert_eq!(ui.rule[group].as_deref(), Some(other));
+                ui.key(u32::from(VK_DOWN), &mut None);
+                assert_eq!(ui.rule[group].as_deref(), Some(other));
+                ui.displayed_rules[group] = vec![original.into(), other.into()];
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert_eq!(ui.rule[group].as_deref(), Some(original));
                 ui.hits = saved_hits;
                 ui.rule_top[group] = 0;
                 ui.rule[group] = Some(original.into());
