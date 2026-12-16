@@ -18,7 +18,7 @@ GameVolumeKeeper is a Windows tray app that adjusts each game's volume in the Wi
 
 ## Download
 
-On the [Releases page](https://github.com/warabin55/game-volume-keeper/releases), choose a tag starting with `rust-v`. Unless you want a test build, choose a Rust release without the “Pre-release” label. Save **GameVolumeKeeper-Rust.exe** and **GameVolumeKeeper-Rust.exe.sha256** from the same release to a writable folder. The older `GameVolumeKeeper.exe` is the Python version.
+On the [Releases page](https://github.com/warabin55/game-volume-keeper/releases), choose a tag starting with `rust-v`. Unless you want a test build, choose a Rust release without the “Pre-release” label. Save **GameVolumeKeeper-Rust.exe** and **GameVolumeKeeper-Rust.exe.sha256** from the same release to a writable folder. For the BOOTH package, download **GameVolumeKeeper.zip**. The executable inside the ZIP is named `GameVolumeKeeper.exe`.
 
 Open PowerShell in that folder. Check that the following command returns `True`. If it doesn't, do not run the executable.
 

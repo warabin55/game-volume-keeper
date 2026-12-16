@@ -44,6 +44,11 @@ jobs:
           [[ -f "$EXE" && ! -L "$EXE" && -f "$EXE.sha256" && ! -L "$EXE.sha256" ]]
           printf '%s  %s\n' "$DIGEST" "$EXE" | cmp - "$EXE.sha256"
           sha256sum --check --strict "$EXE.sha256"
+          [[ -f GameVolumeKeeper.zip && ! -L GameVolumeKeeper.zip ]]
+          printf '%s\n' GameVolumeKeeper.exe GameVolumeKeeper.exe.sha256 LICENSE README.md | cmp - <(unzip -Z1 GameVolumeKeeper.zip | LC_ALL=C sort)
+          unzip -p GameVolumeKeeper.zip GameVolumeKeeper.exe | cmp - "$EXE"
+          unzip -p GameVolumeKeeper.zip GameVolumeKeeper.exe.sha256 | cmp - <(printf '%s  GameVolumeKeeper.exe\n' "$DIGEST")
+          unzip -tq GameVolumeKeeper.zip
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
@@ -76,4 +81,4 @@ jobs:
           初回は --armed で音量制御を有効にできます。Python 版から移行する場合は README の手順を参照してください。
 
           Use --armed for volume control. For migration from the Python edition, see the README."
-          gh release create "$TAG" "$EXE" "$EXE.sha256" "${flags[@]}" --title "$TAG" --notes "$notes"
+          gh release create "$TAG" "$EXE" "$EXE.sha256" GameVolumeKeeper.zip "${flags[@]}" --title "$TAG" --notes "$notes"

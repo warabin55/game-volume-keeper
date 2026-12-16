@@ -127,9 +127,15 @@ fn nonce() -> io::Result<String> {
 
 fn rust_name(path: &Path) -> bool {
     path.file_name().and_then(OsStr::to_str).is_some_and(|s| {
-        ["game-volume-keeper-rust.exe", "GameVolumeKeeper-Rust.exe"]
-            .iter()
-            .any(|allowed| s.eq_ignore_ascii_case(allowed))
+        // BOOTH ships the same Rust binary under the original product name.
+        // This allowlist is local only; GitHub asset names remain Rust-specific.
+        [
+            "game-volume-keeper-rust.exe",
+            "GameVolumeKeeper-Rust.exe",
+            "GameVolumeKeeper.exe",
+        ]
+        .iter()
+        .any(|allowed| s.eq_ignore_ascii_case(allowed))
     })
 }
 
@@ -1004,10 +1010,22 @@ mod tests {
     }
 
     #[test]
+    fn booth_install_keeps_its_own_name() {
+        let token = nonce().unwrap();
+        for name in ["GameVolumeKeeper.exe", "GAMEVOLUMEKEEPER.EXE"] {
+            let target = PathBuf::from(name);
+            let paths = Paths::new(target.clone(), &token).unwrap();
+            assert_eq!(paths.target, target);
+        }
+    }
+
+    #[test]
     fn reject_unrelated_images_and_untrusted_inputs() {
         let token = nonce().unwrap();
         for bad in [
-            "GameVolumeKeeper.exe",
+            "GameVolumeKeeper.exe:ads",
+            "GameVolumeKeeper.exe.bak",
+            "GameVolumeKeeper-Private.exe",
             "python.exe",
             "app.exe",
             "game-volume-keeper-rust.exe:ads",
@@ -1464,6 +1482,12 @@ mod tests {
     #[test]
     #[ignore = "spawns isolated test executables in fresh temporary directories"]
     fn isolated_update_and_rollback() {
+        for image in ["game-volume-keeper-rust.exe", "GameVolumeKeeper.exe"] {
+            isolated_update_and_rollback_for(image);
+        }
+    }
+
+    fn isolated_update_and_rollback_for(image: &str) {
         for (failure, dirty_exit, recovery_exit) in [
             (false, false, false),
             (true, false, false),
@@ -1471,7 +1495,7 @@ mod tests {
             (true, false, true),
         ] {
             let dir = temp();
-            let target = dir.join("game-volume-keeper-rust.exe");
+            let target = dir.join(image);
             fs::copy(env::current_exe().unwrap(), &target).unwrap();
             let old = hash_file(&target).unwrap();
             let mut cmd = command(&target);

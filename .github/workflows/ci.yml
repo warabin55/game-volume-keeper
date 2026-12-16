@@ -73,6 +73,17 @@ jobs:
           $digest = (Get-FileHash -Algorithm SHA256 "out/$exe").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$PWD/out/$exe.sha256", "$digest  $exe`n", [Text.Encoding]::ASCII)
           "digest=$digest" >> $env:GITHUB_OUTPUT
+      - name: Package the BOOTH ZIP
+        run: |
+          $booth = 'out/booth'
+          New-Item -Type Directory $booth | Out-Null
+          Copy-Item 'out/GameVolumeKeeper-Rust.exe' "$booth/GameVolumeKeeper.exe"
+          $digest = (Get-FileHash -Algorithm SHA256 "$booth/GameVolumeKeeper.exe").Hash.ToLowerInvariant()
+          if ($digest -cne '${{ steps.package.outputs.digest }}') { throw 'BOOTH executable digest mismatch' }
+          [IO.File]::WriteAllText("$PWD/$booth/GameVolumeKeeper.exe.sha256", "$digest  GameVolumeKeeper.exe`n", [Text.Encoding]::ASCII)
+          Copy-Item '../LICENSE' "$booth/LICENSE"
+          Copy-Item '../docs/booth-readme.md' "$booth/README.md"
+          Compress-Archive -LiteralPath @("$booth/GameVolumeKeeper.exe", "$booth/GameVolumeKeeper.exe.sha256", "$booth/LICENSE", "$booth/README.md") -DestinationPath 'out/GameVolumeKeeper.zip'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
         with:
@@ -81,3 +92,4 @@ jobs:
           path: |
             rust/out/GameVolumeKeeper-Rust.exe
             rust/out/GameVolumeKeeper-Rust.exe.sha256
+            rust/out/GameVolumeKeeper.zip

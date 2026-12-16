@@ -18,7 +18,7 @@ GameVolumeKeeper は、ゲームごとに Windows 音量ミキサーの音量を
 
 ## ダウンロード
 
-[Releases](https://github.com/warabin55/game-volume-keeper/releases) で `rust-v` から始まるリリースを選び、同じリリースの **GameVolumeKeeper-Rust.exe** と **GameVolumeKeeper-Rust.exe.sha256** を書き込み可能なフォルダに保存します。通常は「Pre-release」の付いていない Rust 版を選んでください。`GameVolumeKeeper.exe` は旧 Python 版です。
+[Releases](https://github.com/warabin55/game-volume-keeper/releases) で `rust-v` から始まるリリースを選び、同じリリースの **GameVolumeKeeper-Rust.exe** と **GameVolumeKeeper-Rust.exe.sha256** を書き込み可能なフォルダに保存します。通常は「Pre-release」の付いていない Rust 版を選んでください。BOOTH 用にまとめて取得する場合は **GameVolumeKeeper.zip** を選んでください。ZIP 内の実行ファイル名は `GameVolumeKeeper.exe` です。
 
 そのフォルダで PowerShell を開き、次の結果が `True` になることを確認してください。一致しない場合は実行しないでください。
 
