@@ -57,7 +57,10 @@ pub enum DialogResult {
     // None means defer; only a confirmed value completes initial setup.
     Level(Option<f64>),
     Tutorial,
-    Close { exit: bool, autostart: bool },
+    Close {
+        exit: bool,
+        autostart: Option<(crate::startup::Status, bool)>,
+    },
     Folder(String),
     Exe(String),
 }
@@ -117,6 +120,7 @@ enum Page {
         armed: bool,
         autostart: bool,
         can_autostart: bool,
+        startup_snapshot: crate::startup::Status,
         unavailable: Option<&'static str>,
     },
 }
@@ -218,6 +222,7 @@ pub fn confirm_close(
     armed: bool,
     autostart: bool,
     can_autostart: bool,
+    startup_snapshot: crate::startup::Status,
     unavailable: Option<&'static str>,
 ) {
     open(
@@ -228,6 +233,7 @@ pub fn confirm_close(
             armed,
             autostart,
             can_autostart,
+            startup_snapshot,
             unavailable,
         },
     );
@@ -628,6 +634,7 @@ impl Window {
                 autostart: auto,
                 can_autostart,
                 unavailable,
+                ..
             } => {
                 caption(c, "設定画面を閉じますか？");
                 body(c, close_behavior(*armed));
@@ -768,6 +775,7 @@ impl Window {
             Page::Close {
                 autostart: auto,
                 can_autostart,
+                startup_snapshot,
                 ..
             } => {
                 if i == 3 {
@@ -782,7 +790,7 @@ impl Window {
                 }
                 return Effect::Finish(Some(DialogResult::Close {
                     exit: i == 1,
-                    autostart: *auto,
+                    autostart: can_autostart.then_some((*startup_snapshot, *auto)),
                 }));
             }
         }
@@ -1075,6 +1083,7 @@ mod tests {
                     armed: true,
                     autostart: true,
                     can_autostart,
+                    startup_snapshot: crate::startup::Status::Off,
                     unavailable: None,
                 },
             };
@@ -1083,7 +1092,7 @@ mod tests {
             assert!(matches!(
                 window.activate(0),
                 Effect::Finish(Some(DialogResult::Close { exit: false, autostart }))
-                    if autostart != can_autostart
+                    if autostart == can_autostart.then_some((crate::startup::Status::Off, false))
             ));
         }
     }
@@ -1108,6 +1117,7 @@ mod tests {
                         armed: true,
                         autostart: false,
                         can_autostart: true,
+                        startup_snapshot: crate::startup::Status::Off,
                         unavailable: None,
                     },
                 };
@@ -1174,6 +1184,7 @@ mod tests {
                 armed: true,
                 autostart: false,
                 can_autostart: true,
+                startup_snapshot: crate::startup::Status::Off,
                 unavailable: None,
             },
         };
@@ -1204,6 +1215,7 @@ mod tests {
                     armed: true,
                     autostart: false,
                     can_autostart: false,
+                    startup_snapshot: crate::startup::Status::Off,
                     unavailable: Some(unavailable),
                 },
             };

@@ -1771,6 +1771,28 @@ fn all_rows_selection(v: &View, tab: usize, focus: &str) -> Option<(Vec<String>,
     Some((keys, volume))
 }
 
+fn close_startup_choice(
+    choice: Option<(startup::Status, bool)>,
+    armed: bool,
+) -> Option<(startup::Status, bool)> {
+    choice.filter(|(shown, _)| armed && shown.editable())
+}
+
+#[test]
+fn close_keeps_original_startup_choice_and_editability() {
+    use startup::Status::*;
+    assert_eq!(close_startup_choice(None, true), None);
+    assert_eq!(
+        close_startup_choice(Some((Off, true)), true),
+        Some((Off, true))
+    );
+    assert_eq!(
+        close_startup_choice(Some((ThisInstallation, false)), true),
+        Some((ThisInstallation, false))
+    );
+    assert_eq!(close_startup_choice(Some((Off, true)), false), None);
+}
+
 fn local_hotkey(payload: LPARAM) -> Option<u16> {
     let modifiers = (payload as u32) & 0xffff;
     let key = ((payload as u32) >> 16) as u16;
@@ -3335,7 +3357,9 @@ impl Ui {
         let _ = self.tx.send(cmd);
     }
     fn startup(&mut self, on: bool) -> bool {
-        let previous = self.autostart;
+        self.startup_from(on, self.autostart)
+    }
+    fn startup_from(&mut self, on: bool, previous: startup::Status) -> bool {
         self.autostart = startup::status();
         if !self.view.as_ref().is_some_and(|v| v.armed) {
             return true;
@@ -4059,10 +4083,13 @@ impl Ui {
                     self.send(Command::CompleteTutorial);
                 }
                 Close { exit, autostart } => {
-                    let previous_status = self.autostart;
-                    let has_choice =
-                        previous_status.editable() && self.view.as_ref().is_some_and(|v| v.armed);
-                    let applied = !has_choice || self.startup(autostart);
+                    let choice = close_startup_choice(
+                        autostart,
+                        self.view.as_ref().is_some_and(|v| v.armed),
+                    );
+                    let has_choice = choice.is_some();
+                    let applied =
+                        choice.is_none_or(|(previous, on)| self.startup_from(on, previous));
                     if !applied {
                         unsafe {
                             MessageBoxW(
@@ -4478,6 +4505,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                         && ui.autostart == startup::Status::Off
                                         && ui.offer_startup_default),
                                 can_autostart,
+                                ui.autostart,
                                 ui.autostart.unavailable_label(),
                             );
                         }
