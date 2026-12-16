@@ -54,7 +54,7 @@ An `ExitCode` of `0` indicates success. The import writes to `%LOCALAPPDATA%\Gam
 
 ## Updates and development
 
-The app checks GitHub Releases at startup. Choosing Update downloads the Rust executable and verifies its SHA-256 before replacement. Stable builds skip prereleases. Some early Rust builds, including older alpha.2 builds, need a one-time manual upgrade. Exit from the tray, back up the executable and settings, verify the new download, and replace the old executable under the same name in the same folder. Restart in the same mode. See the [technical notes in Japanese](rust/README.md) for details.
+The app checks GitHub Releases at startup. Choosing Update downloads the Rust executable and verifies its SHA-256 before replacement. Stable builds skip prereleases. v0.3.0 is the first public Rust release. See the [technical notes in Japanese](rust/README.md) for details.
 
 To build from source, use Rust 1.88 or later (Windows x64 MSVC) and Microsoft C++ Build Tools. Run these commands at the repository root. No Python installation is needed.
 

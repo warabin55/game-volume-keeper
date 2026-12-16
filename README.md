@@ -54,7 +54,7 @@ Start-Process -FilePath .\GameVolumeKeeper-Rust.exe -ArgumentList '--import-pyth
 
 ## 更新と開発
 
-起動時に GitHub Releases を確認します。「更新」を選ぶと Rust 版の EXE をダウンロードし、SHA-256 を照合してから差し替えます。正式版はプレリリースに更新しません。初期の alpha.2 など、手動更新が必要な旧 Rust 版については [更新手順と動作の詳細](rust/README.md) を参照してください。
+起動時に GitHub Releases を確認します。「更新」を選ぶと Rust 版の EXE をダウンロードし、SHA-256 を照合してから差し替えます。正式版はプレリリースに更新しません。公開 Rust 版は v0.3.0 からです。[更新手順と動作の詳細](rust/README.md) も参照してください。
 
 ソースからビルドするには Windows x64 の Rust 1.88 以上（MSVC）と Microsoft C++ Build Tools を用意し、リポジトリ直下で実行します。Python は不要です。
 
