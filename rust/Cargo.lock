@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "game-volume-keeper-rust"
-version = "0.3.0-alpha.2"
+version = "0.3.0"
 dependencies = [
  "semver",
  "serde",

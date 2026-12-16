@@ -1,28 +1,83 @@
-name: CI
+name: Rust CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust-rewrite]
   pull_request:
-    branches: [main]
+    branches: [main, rust-rewrite]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      artifact:
+        value: ${{ jobs.windows.outputs.artifact }}
+      digest:
+        value: ${{ jobs.windows.outputs.digest }}
+      tag:
+        value: ${{ jobs.windows.outputs.tag }}
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  windows:
     runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.package.outputs.digest }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout and release ancestry
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Run tests
-        run: python -m pytest -q
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            if ($LASTEXITCODE) { throw 'Tag must be on main history' }
+          }
+      - name: Install stable MSVC toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check Cargo version and release tag
+        id: version
+        run: |
+          $meta = cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata' }
+          $versions = @($meta.packages | Where-Object name -CEQ 'game-volume-keeper-rust' | ForEach-Object version)
+          if ($versions.Count -ne 1 -or $versions[0] -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$') { throw 'Expected stable or alpha version' }
+          $tag = "rust-v$($versions[0])"
+          if ($tag.Length -gt 96 -or ($env:GITHUB_REF_TYPE -eq 'tag' -and ![string]::Equals($env:GITHUB_REF_NAME, $tag, [StringComparison]::Ordinal))) { throw 'Tag must match Cargo version exactly' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - name: Test isolated updater paths
+        run: ../.github/scripts/test-rust-updater.ps1 -CargoArgs +stable
+      - run: cargo +stable build --release --locked
+      - name: Smoke-test and checksum the release executable
+        id: package
+        run: |
+          New-Item -Type Directory out | Out-Null
+          $exe = 'GameVolumeKeeper-Rust.exe'
+          Copy-Item target/release/game-volume-keeper-rust.exe "out/$exe"
+          ../.github/scripts/test-rust-release-exe.ps1 -Executable "out/$exe" -CargoArgs +stable
+          $size = (Get-Item "out/$exe").Length
+          if ($size -lt 1 -or $size -gt 64MB) { throw 'Unsupported updater asset size' }
+          $digest = (Get-FileHash -Algorithm SHA256 "out/$exe").Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/out/$exe.sha256", "$digest  $exe`n", [Text.Encoding]::ASCII)
+          "digest=$digest" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: GameVolumeKeeper-Rust-windows-x64-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            rust/out/GameVolumeKeeper-Rust.exe
+            rust/out/GameVolumeKeeper-Rust.exe.sha256

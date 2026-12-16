@@ -1,104 +1,75 @@
-name: Release Build
+name: Rust Release
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
+    tags: ['rust-v*']
+  workflow_dispatch: # Build and verify only, never publish.
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted && github.repository == 'warabin55/game-volume-keeper')
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'warabin55/game-volume-keeper'
+    concurrency: rust-release-${{ github.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      EXE: GameVolumeKeeper-Rust.exe
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      # Never check out or execute project code with release credentials.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: out
+      - name: Verify the exact artifact and tag
+        shell: bash
+        working-directory: out
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
-
-      - name: Run tests
-        run: python -m pytest -q
-
-      - name: Build single-file executable
-        run: |
-          python -m PyInstaller --noconfirm --clean --onefile --noconsole `
-            --name GameVolumeKeeper `
-            --icon assets/icon.ico `
-            --add-data "assets/icon.ico;assets" `
-            --hidden-import pystray._win32 `
-            --hidden-import comtypes.stream `
-            gvk/__main__.py
-
-      - name: Smoke test executable
-        shell: pwsh
-        run: |
-          $p = Start-Process -FilePath "dist\GameVolumeKeeper.exe" -ArgumentList "--smoke-test" -PassThru -Wait
-          if ($p.ExitCode -ne 2) {
-            throw "Unexpected exit code: $($p.ExitCode)"
-          }
-          $sha = (Get-FileHash "dist\GameVolumeKeeper.exe" -Algorithm SHA256).Hash
-          "$sha  GameVolumeKeeper.exe" | Set-Content -Encoding ascii "dist\GameVolumeKeeper.exe.sha256"
-          "SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v4
+          [[ "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$ && "$TAG" == "$GITHUB_REF_NAME" ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          [[ -f "$EXE" && ! -L "$EXE" && -f "$EXE.sha256" && ! -L "$EXE.sha256" ]]
+          printf '%s  %s\n' "$DIGEST" "$EXE" | cmp - "$EXE.sha256"
+          sha256sum --check --strict "$EXE.sha256"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-path: dist/GameVolumeKeeper.exe
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: GameVolumeKeeper-windows-x64
-          path: |
-            dist/GameVolumeKeeper.exe
-            dist/GameVolumeKeeper.exe.sha256
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+          subject-path: out/GameVolumeKeeper-Rust.exe
+          create-storage-record: false
+      - name: Publish once without changing the Python latest channel
+        shell: bash
+        working-directory: out
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $sha = $env:SHA256
-          $zipName = "GameVolumeKeeper.zip"
-          $stageDir = "dist\package"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "dist\GameVolumeKeeper.exe", "dist\GameVolumeKeeper.exe.sha256", "README.md", "LICENSE" $stageDir
-          Compress-Archive -Path "$stageDir\*" -DestinationPath "dist\$zipName" -CompressionLevel Optimal
-          $notes = @"
-          ## GameVolumeKeeper $tag
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$existing"; then
+            echo 'A release or draft already exists for this tag.' >&2
+            exit 1
+          fi
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
+          if [[ "$ref" != "$GITHUB_SHA" ]]; then
+            ref=$(gh api "repos/$GH_REPO/git/tags/$ref" --jq '.object.sha')
+          fi
+          [[ "$ref" == "$GITHUB_SHA" ]]
+          flags=(--verify-tag --latest=false)
+          if [[ "$TAG" == *-alpha.* ]]; then flags+=(--prerelease); fi
+          notes="Windows x64 / Rust. SHA-256: $DIGEST
 
-          Windows 専用のゲーム音量自動調整・記憶・雑談モード・非アクティブ自動ミュート常駐アプリです。
+          初回は --armed で音量制御を有効にできます。旧 Rust 版（初期の alpha.2 など）で更新が戻る場合は、アプリを終了し、EXE と設定をバックアップしてから SHA-256 照合済みの EXE を同じ場所・ファイル名で差し替えてください。Python 版には上書きしないでください。
 
-          ### 配布ファイル / Assets
-          - **GameVolumeKeeper.exe**: 単一実行ファイル（Python 環境不要・配置したフォルダに ``data/config.json`` と ``logs/`` を作成して動作します）
-          - **$zipName**: ``GameVolumeKeeper.exe`` + ``README.md`` + ``LICENSE`` + SHA256 同梱パッケージ
-          - **GameVolumeKeeper.exe.sha256**: SHA256 チェックサム
-          - **Source code (zip / tar.gz)**: ソースコードアーカイブ
-
-          ### SHA256
-          ``````
-          $sha  GameVolumeKeeper.exe
-          ``````
-          "@
-          gh release create $tag `
-            dist/GameVolumeKeeper.exe `
-            dist/GameVolumeKeeper.exe.sha256 `
-            "dist/$zipName" `
-            --title $tag `
-            --notes $notes `
-            --generate-notes
+          Use --armed for volume control. If an older Rust build rolls back this upgrade, exit it, back up its executable and settings, verify the SHA-256 and replace the Rust executable in place under the same filename. Do not overwrite the Python edition."
+          gh release create "$TAG" "$EXE" "$EXE.sha256" "${flags[@]}" --title "$TAG" --notes "$notes"
