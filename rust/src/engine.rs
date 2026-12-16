@@ -375,7 +375,7 @@ struct Controller {
     first_write_conflicts: HashMap<String, f32>,
     // A confirmation scan cannot erase narrower evidence for an exact instance.
     external_session_only: HashMap<String, String>,
-    allowed_raise: HashMap<String, f32>,
+    allowed_raise: HashMap<String, (f32, bool)>,
     streams: HashMap<String, Stream>,
     retry: HashMap<String, Instant>,
     baseline: HashMap<String, f32>,
@@ -617,7 +617,7 @@ impl Controller {
         }
         self.dirty = true;
     }
-    fn global_target(&mut self, v: f64, unlock: bool) {
+    fn global_target(&mut self, v: f64, unlock: bool, ss: &[AudioSession]) {
         if !v.is_finite() {
             return;
         }
@@ -637,7 +637,27 @@ impl Controller {
                     })
             });
         } else {
-            self.allowed_raise.clear();
+            // A manual remeasurement uses the game's effective target.
+            // Preserve it only when this exact session is still verified and
+            // its individual target is unaffected by the global change.
+            self.allowed_raise.retain(|key, (_, manual)| {
+                *manual
+                    && self.reference_inventory_complete
+                    && self
+                        .session_devices
+                        .get(key)
+                        .is_some_and(|(device, _, path, pid, _)| {
+                            self.cfg.games.get(path).is_some_and(|game| {
+                                game.enabled && game.target_lufs.is_some() && !rules.matches(path)
+                            }) && ss.iter().any(|s| {
+                                s.key == *key
+                                    && s.pid == *pid
+                                    && s.device_id == *device
+                                    && controllable(s)
+                                    && normalize_path(&s.exe_path) == *path
+                            })
+                        })
+            });
         }
         let paths: Vec<_> = self.cfg.games.keys().cloned().collect();
         for path in paths {
@@ -669,13 +689,13 @@ impl Controller {
         }
         self.dirty = true;
     }
-    fn set_reference_target(&mut self, level: f64, base: f32) {
+    fn set_reference_target(&mut self, level: f64, base: f32, ss: &[AudioSession]) {
         if base <= 0. {
             self.status = "基準にするには、ゲーム音量を0%より上げてください".into();
             return;
         }
         let target = level + 20. * f64::from(base).log10();
-        self.global_target((target * 10.).round() / 10., false);
+        self.global_target((target * 10.).round() / 10., false, ss);
     }
 
     fn add_dir(&mut self, dir: &str) {
@@ -693,7 +713,7 @@ impl Controller {
     fn preference(&mut self, c: &Command, ss: &[AudioSession]) -> bool {
         match c {
             Command::SetGlobalTarget(v, revision) => {
-                self.global_target(*v, false);
+                self.global_target(*v, false, ss);
                 self.slider_revision = *revision;
                 return true;
             }
@@ -1132,7 +1152,7 @@ impl Controller {
                                 .temporary
                                 .get(&s.key)
                                 .map_or(s.volume, |(_, base, _)| *base);
-                            self.set_reference_target(level, base);
+                            self.set_reference_target(level, base, ss);
                         } else {
                             self.status = "先にこの再生セッションを計測してください".into();
                         }
@@ -1206,7 +1226,7 @@ impl Controller {
                     }
                     false
                 });
-                self.global_target(self.cfg.target_lufs, true);
+                self.global_target(self.cfg.target_lufs, true, ss);
                 return;
             }
             Command::Remeasure(p)
@@ -1280,7 +1300,7 @@ impl Controller {
                     return;
                 };
                 let base = g.manual_volume.or(g.fixed_volume).unwrap_or(1.);
-                self.set_reference_target(level, base);
+                self.set_reference_target(level, base, ss);
                 return;
             }
             Command::Unlock(_) if !ignored => {
@@ -1699,7 +1719,7 @@ impl Controller {
                         let ceiling = self
                             .allowed_raise
                             .get(&s.key)
-                            .copied()
+                            .map(|(volume, _)| *volume)
                             .unwrap_or(original)
                             .max(original);
                         g.fixed_volume.map(|v| v.min(ceiling))
@@ -2169,7 +2189,8 @@ impl Controller {
                             if (explicit && sibling.volume > 0.)
                                 || (allow_increase && sibling.key == s.key && v > original)
                             {
-                                self.allowed_raise.insert(sibling.key.clone(), v);
+                                self.allowed_raise
+                                    .insert(sibling.key.clone(), (v, explicit));
                             }
                             if explicit && sibling.volume > 0. {
                                 self.session_override.remove(&sibling.key);
@@ -2792,7 +2813,7 @@ pub fn run(
             match c {
                 Command::Shutdown => break 'worker,
                 Command::SetGlobalTarget(_, _) => {
-                    state.change(batch.next().unwrap(), &sessions);
+                    state.change(batch.next().unwrap(), if healthy { &sessions } else { &[] });
                     budget -= 1;
                     changed = true;
                 }
@@ -3340,7 +3361,7 @@ mod tests {
         let mut changed = false;
         let now = Instant::now();
         let mut save_at = now;
-        state.global_target(-45., false);
+        state.global_target(-45., false, &[]);
         before_session_scan(
             &mut state,
             &mut saver,
@@ -3351,7 +3372,7 @@ mod tests {
                 assert_eq!(saved_rx.recv_timeout(Duration::from_secs(2)), Ok(-45.));
             },
         );
-        state.global_target(-46., false);
+        state.global_target(-46., false, &[]);
         saver
             .enqueue_final(&state.cfg, state.dirty)
             .finish(None)
@@ -3632,7 +3653,7 @@ mod tests {
         c.scanned(&rows);
         c.cfg.games.get_mut(&a).unwrap().fixed_volume = Some(0.8);
         c.allowed_raise
-            .extend([("a".into(), 0.8), ("b".into(), 0.8)]);
+            .extend([("a".into(), (0.8, false)), ("b".into(), (0.8, false))]);
 
         c.change(Command::AddIgnore(b.clone()), &rows);
         assert!(!c.allowed_raise.contains_key("b"));
@@ -4512,18 +4533,47 @@ mod tests {
         g.target_lufs = Some(-40.);
         g.manual_volume = Some(0.5);
         c.change(Command::RemeasureForeground(ss[0].pid), &ss);
-        c.global_target(-42., false);
+        c.global_target(-42., false, &[]);
         assert!(c.scoped_remeasure.contains_key(&p));
         assert!(c.foreground_feedback.is_none());
         c.cfg.games.get_mut(&p).unwrap().target_lufs = None;
-        c.global_target(-43., false);
+        c.global_target(-43., false, &[]);
         assert!(!c.scoped_remeasure.contains_key(&p));
         let (serial, pid, message) = c.foreground_feedback.clone().unwrap();
         assert_eq!(pid, ss[0].pid);
         assert!(message.contains("目標"));
-        c.global_target(-43., false);
+        c.global_target(-43., false, &[]);
         assert_eq!(c.foreground_feedback.unwrap().0, serial);
         assert_eq!(c.cfg.games[&p].manual_volume, Some(0.5));
+    }
+
+    #[test]
+    fn global_target_preserves_only_verified_individual_manual_raise() {
+        for (individual, covered, visible, manual, expected) in [
+            (true, true, true, true, 0.8),
+            (false, true, true, true, 0.2),
+            (true, false, true, true, 0.2),
+            (true, true, false, true, 0.2),
+            (true, true, true, false, 0.2),
+        ] {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            let mut ss = [session("a", false)];
+            ss[0].volume = 0.2;
+            c.scanned(&ss);
+            c.reference_inventory_complete = covered;
+            let game = c.cfg.games.get_mut(&path).unwrap();
+            game.target_lufs = individual.then_some(-42.);
+            game.measured_lufs = Some(-40.);
+            game.fixed_volume = Some(0.8);
+            c.allowed_raise.insert("a".into(), (0.8, manual));
+            c.change(
+                Command::SetGlobalTarget(-45., 1),
+                if visible { &ss } else { &[] },
+            );
+            c.apply(&Mock::default(), &mut ss, &fg(), false);
+            assert_eq!(ss[0].volume, expected);
+        }
     }
 
     #[test]
@@ -4566,7 +4616,7 @@ mod tests {
                     c.remeasure.contains(&path) || c.pending_volume_feedback.contains_key("a")
                 };
                 assert!(outstanding(&c), "{origin}: test setup");
-                c.global_target(target, false);
+                c.global_target(target, false, &[]);
                 if outstanding(&c) == stale {
                     mismatches.push((origin, individual_target, target));
                 }
@@ -5293,7 +5343,7 @@ mod tests {
         let m = Mock::default();
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!([ss[0].volume, ss[1].volume], [0.3, 0.1]);
-        c.allowed_raise.insert("a".into(), 0.4);
+        c.allowed_raise.insert("a".into(), (0.4, false));
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!([ss[0].volume, ss[1].volume], [0.4, 0.1]);
         c.change(Command::SetVolume(EXE.into(), 0.), &ss);
@@ -5664,7 +5714,7 @@ mod tests {
             c.cfg.hide_ignored = initial;
             c.cfg.auto_detect_dirs = initial;
             for expected in [!initial, initial] {
-                c.allowed_raise.insert("a".into(), 0.8);
+                c.allowed_raise.insert("a".into(), (0.8, false));
                 for cmd in [
                     Command::ToggleAllowAutoVolumeIncrease,
                     Command::ToggleTooltips,

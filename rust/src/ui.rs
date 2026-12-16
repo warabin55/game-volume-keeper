@@ -1068,6 +1068,7 @@ enum PressIdentity {
     Rows {
         selected: Vec<String>,
         targets: Vec<(String, String)>,
+        direction: Option<bool>,
     },
     Rule(String),
 }
@@ -1370,6 +1371,15 @@ fn selected_row_command(
         }
         _ => return None,
     })
+}
+
+fn reference_row<'a>(
+    mut rows: impl Iterator<Item = &'a Entry> + Clone,
+    focus: Option<&str>,
+) -> Option<&'a Entry> {
+    rows.clone()
+        .find(|row| Some(row.key.as_str()) == focus)
+        .or_else(|| rows.next())
 }
 
 fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
@@ -2556,6 +2566,22 @@ impl Ui {
         })
     }
 
+    fn row_button(action: Action) -> bool {
+        matches!(
+            action,
+            Action::Undo
+                | Action::Measure
+                | Action::Unlock
+                | Action::DelDir
+                | Action::DelIgnore
+                | Action::Enable
+                | Action::Mute
+                | Action::Ignore
+                | Action::Reference
+                | Action::Remove
+        )
+    }
+
     fn row_press(&self, action: Action) -> Option<RowPress> {
         if dialogs::active() {
             return None;
@@ -2580,18 +2606,31 @@ impl Ui {
         }
         let mut selected = self.selected.clone();
         selected.sort_unstable();
-        let mut targets: Vec<_> = entries(view, self.tab)
-            .into_iter()
-            .filter(|row| {
-                self.selected.contains(&row.key) && row_eligible(view, self.tab == 0, row, action)
-            })
-            .map(|row| (row.key, row.path))
-            .collect();
+        let rows = entries(view, self.tab);
+        let live = self.tab == 0;
+        let eligible = rows.iter().filter(|row| {
+            self.selected.contains(&row.key) && row_eligible(view, live, row, action)
+        });
+        let direction = selection_target_state(view, live, action, eligible.clone());
+        let mut targets: Vec<_> = if action == Action::Reference {
+            reference_row(eligible, self.focus_row.as_deref())
+                .into_iter()
+                .map(|row| (row.key.clone(), row.path.clone()))
+                .collect()
+        } else {
+            eligible
+                .map(|row| (row.key.clone(), row.path.clone()))
+                .collect()
+        };
         targets.sort_unstable();
         (!targets.is_empty()).then_some(RowPress {
             action,
             tab: self.tab,
-            identity: PressIdentity::Rows { selected, targets },
+            identity: PressIdentity::Rows {
+                selected,
+                targets,
+                direction,
+            },
         })
     }
 
@@ -2750,14 +2789,7 @@ impl Ui {
                     }
                 }
             }
-            Some((
-                _,
-                a @ (Action::Undo
-                | Action::Measure
-                | Action::Unlock
-                | Action::DelDir
-                | Action::DelIgnore),
-            )) => {
+            Some((_, a)) if Self::row_button(a) => {
                 if let Some(press) = self.row_press(a) {
                     unsafe { SetCapture(self.hwnd) };
                     if unsafe { GetCapture() == self.hwnd } {
@@ -3124,7 +3156,11 @@ impl Ui {
     }
 
     fn pointer_drag_active(&self) -> bool {
-        self.drag.is_some() || self.scroll_drag_offset.is_some()
+        self.drag.is_some()
+            || self.scroll_drag_offset.is_some()
+            || self.row_pressed.is_some()
+            || self.volume_pressed.is_some()
+            || self.apply_all_pressed
     }
 
     fn key(&mut self, vk: u32, help: &mut Option<String>) {
@@ -3523,7 +3559,7 @@ impl Ui {
                 let data = entries(v, self.tab);
                 let live = self.tab == 0;
                 if matches!(a, Measure | Undo | Set | Reference) {
-                    let mut selected = data
+                    let selected = data
                         .iter()
                         .filter(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, a));
                     if a == Set && !live {
@@ -3539,10 +3575,7 @@ impl Ui {
                         }
                     }
                     if a == Reference {
-                        if let Some(row) = selected
-                            .clone()
-                            .find(|r| Some(&r.key) == self.focus_row.as_ref())
-                            .or_else(|| selected.next())
+                        if let Some(row) = reference_row(selected, self.focus_row.as_deref())
                             && let Some(command) = selected_row_command(v, live, row, a, 0.)
                         {
                             if !live
@@ -5015,6 +5048,9 @@ mod tests {
     #[test]
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
+            Action::Enable,
+            Action::Ignore,
+            Action::Reference,
             Action::Unlock,
             Action::Undo,
             Action::Measure,
@@ -5381,6 +5417,29 @@ mod tests {
             let down = command_rx.try_recv();
             ui.finish_drag(80, 80);
             let outside = command_rx.try_recv();
+            if matches!(action, Action::Enable | Action::Ignore | Action::Reference) {
+                ui.click(20, 20);
+                ui.key(u32::from(VK_ESCAPE), &mut None);
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "sent after Escape"
+                );
+                ui.click(20, 20);
+                ui.finish_drag(20, 20);
+                let sent = command_rx.try_recv();
+                assert!(matches!(
+                    (action, sent),
+                    (Action::Enable, Ok(Command::SetEnabled(_, true)))
+                        | (Action::Ignore, Ok(Command::AddIgnore(_)))
+                        | (Action::Reference, Ok(Command::TargetFromSession(_)))
+                ));
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "duplicate"
+                );
+            }
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -5477,6 +5536,7 @@ mod tests {
                 identity: PressIdentity::Rows {
                     selected: vec!["session".into()],
                     targets: vec![("session".into(), "game".into())],
+                    direction: None,
                 },
             };
             let mut other_tab = press();
@@ -5485,12 +5545,17 @@ mod tests {
             if let PressIdentity::Rows { selected, .. } = &mut other_selection.identity {
                 selected.push("unverified".into());
             }
+            let mut reverse = press();
+            if let PressIdentity::Rows { direction, .. } = &mut reverse.identity {
+                *direction = Some(false);
+            }
             let mut other_target = press();
             if let PressIdentity::Rows { targets, .. } = &mut other_target.identity {
                 targets[0].1 = "other".into();
             }
             for (capture, hit, current, expected) in [
                 (false, Some(action), Some(press()), None),
+                (true, Some(action), Some(reverse), None),
                 (true, None, Some(press()), None),
                 (true, Some(Action::Set), Some(press()), None),
                 (true, Some(action), None, None),

@@ -430,11 +430,6 @@ impl AudioBackend {
         })
     }
 
-    #[cfg(test)]
-    pub fn scan(&mut self) -> Result<Vec<AudioSession>, String> {
-        self.scan_with_coverage().map(|(sessions, _)| sessions)
-    }
-
     /// Active device catalog from the last complete refresh. Unlike per-device
     /// session coverage, this can prove an endpoint is not currently active.
     pub(crate) fn authoritative_active_endpoint_ids(
@@ -593,25 +588,32 @@ mod tests {
         assert_ne!(original, observe("device:2", 123));
     }
 
+    fn benchmark_scan(backend: &mut AudioBackend) -> (usize, Duration) {
+        let start = Instant::now();
+        let result = backend.scan_with_coverage();
+        let elapsed = start.elapsed();
+        let (sessions, covered) = result.expect("enumerate audio sessions");
+        let catalog = backend.authoritative_active_endpoint_ids();
+        smoke_inventory_complete(catalog.as_ref(), &covered)
+            .expect("cannot benchmark an incomplete WASAPI inventory");
+        (sessions.len(), elapsed)
+    }
+
     #[test]
     #[ignore = "read-only WASAPI benchmark; run manually on Windows"]
     fn warm_wasapi_scan_latency() {
-        use std::{
-            thread,
-            time::{Duration, Instant},
-        };
+        use std::thread;
         const N: usize = 20;
         let mut backend = super::AudioBackend::new().expect("initialize WASAPI");
-        let _ = backend.scan().expect("prime endpoint cache");
+        let _ = benchmark_scan(&mut backend);
         let mut samples = Vec::with_capacity(N);
         let (mut min_sessions, mut max_sessions) = (usize::MAX, 0);
         for _ in 0..N {
             thread::sleep(Duration::from_millis(850));
-            let now = Instant::now();
-            let sessions = backend.scan().expect("enumerate audio sessions");
-            samples.push(now.elapsed());
-            min_sessions = min_sessions.min(sessions.len());
-            max_sessions = max_sessions.max(sessions.len());
+            let (count, elapsed) = benchmark_scan(&mut backend);
+            samples.push(elapsed);
+            min_sessions = min_sessions.min(count);
+            max_sessions = max_sessions.max(count);
         }
         samples.sort_unstable();
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
@@ -818,7 +820,7 @@ mod tests {
         use std::thread;
         const N: usize = 20;
         let mut backend = AudioBackend::new().expect("initialize WASAPI");
-        let _ = backend.scan().expect("prime endpoint cache");
+        let _ = benchmark_scan(&mut backend);
         let mut samples = [Vec::with_capacity(N), Vec::with_capacity(N)];
         let mut session_range = [(usize::MAX, 0); 2];
 
@@ -829,14 +831,11 @@ mod tests {
                     // Time exactly the periodic refresh path without changing audio topology.
                     backend.refresh.next = None;
                 }
-                let start = Instant::now();
-                let (sessions, _) = backend
-                    .scan_with_coverage()
-                    .expect("enumerate audio sessions");
-                timings.push(start.elapsed());
+                let (count, elapsed) = benchmark_scan(&mut backend);
+                timings.push(elapsed);
                 let (min, max) = &mut session_range[index];
-                *min = (*min).min(sessions.len());
-                *max = (*max).max(sessions.len());
+                *min = (*min).min(count);
+                *max = (*max).max(count);
             }
         }
 
@@ -914,8 +913,13 @@ mod tests {
 
     #[test]
     fn mixer_smoke_requires_a_complete_inventory_even_when_empty() {
-        let active = HashSet::from(["test endpoint".to_owned()]);
+        let active = HashSet::from(["test endpoint A".to_owned(), "test endpoint B".to_owned()]);
+        let partial = HashSet::from(["test endpoint A".to_owned()]);
         let none = HashSet::new();
+        assert_eq!(
+            smoke_inventory_complete(Some(&active), &partial),
+            Err("Incomplete active endpoint session inventory")
+        );
         assert_eq!(
             smoke_inventory_complete(Some(&active), &none),
             Err("Incomplete active endpoint session inventory")
