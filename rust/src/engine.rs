@@ -1776,6 +1776,9 @@ impl Controller {
         let keys: Vec<_> = self.pending_volume_feedback.keys().cloned().collect();
         for key in keys {
             let mut c = self.pending_volume_feedback.remove(&key).unwrap();
+            // An incomplete scan must not permit a later game-wide commit,
+            // even when this scan cannot find the selected exact session.
+            c.session_only |= !complete_inventory;
             let Some(i) = ss.iter().position(|s| {
                 s.key == key
                     && s.pid == c.pid
@@ -5219,6 +5222,39 @@ mod tests {
                 assert_eq!(ss[1].volume, 0.8);
             }
         }
+    }
+
+    #[test]
+    fn missing_exact_session_in_partial_scan_keeps_retry_session_local() {
+        let mut c = state();
+        let p = normalize_path(EXE);
+        let a = session("a", false);
+        c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(a.volume);
+        c.pending_volume_feedback.insert(
+            a.key.clone(),
+            ScopedCandidate {
+                path: p.clone(),
+                pid: a.pid,
+                session_only: false,
+                volume: 0.2,
+                expected: a.volume,
+                lufs: -20.,
+                hotkey: false,
+                deadline: Instant::now() + Duration::from_secs(5),
+                reported: false,
+            },
+        );
+        let m = Mock::default();
+        c.confirm_scoped_results(&m, &mut [], false);
+        assert!(m.volumes.borrow().is_empty());
+        assert!(c.pending_volume_feedback.contains_key("a"));
+
+        let mut live = [a];
+        c.confirm_scoped_results(&m, &mut live, true);
+        assert_eq!(*m.volumes.borrow(), vec![0.2]);
+        assert_eq!(live[0].volume, 0.2);
+        assert_eq!(c.cfg.games[&p].manual_volume, Some(0.8));
+        assert_eq!(c.session_override.get("a"), Some(&0.2));
     }
 
     #[test]

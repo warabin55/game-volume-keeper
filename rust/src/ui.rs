@@ -735,8 +735,16 @@ struct VolumePress {
 struct RowPress {
     action: Action,
     tab: usize,
-    selected: Vec<String>,
-    targets: Vec<(String, String)>,
+    identity: PressIdentity,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PressIdentity {
+    Rows {
+        selected: Vec<String>,
+        targets: Vec<(String, String)>,
+    },
+    Rule(String),
 }
 
 fn release_row_press(
@@ -2231,10 +2239,27 @@ impl Ui {
     }
 
     fn row_press(&self, action: Action) -> Option<RowPress> {
-        if self.tab > 1 || dialogs::active() {
+        if dialogs::active() {
             return None;
         }
         let view = self.view.as_ref()?;
+        if self.tab == 2 {
+            let (index, rules) = match action {
+                Action::DelDir => (0, &view.settings.game_dirs),
+                Action::DelIgnore => (1, &view.settings.exclude_exes),
+                _ => return None,
+            };
+            let rule = visible_rule_selection(
+                self.rule[index].as_deref(),
+                &self.displayed_rules[index],
+                rules,
+            )?;
+            return Some(RowPress {
+                action,
+                tab: self.tab,
+                identity: PressIdentity::Rule(rule.to_owned()),
+            });
+        }
         let mut selected = self.selected.clone();
         selected.sort_unstable();
         let mut targets: Vec<_> = entries(view, self.tab)
@@ -2248,8 +2273,7 @@ impl Ui {
         (!targets.is_empty()).then_some(RowPress {
             action,
             tab: self.tab,
-            selected,
-            targets,
+            identity: PressIdentity::Rows { selected, targets },
         })
     }
 
@@ -2395,7 +2419,10 @@ impl Ui {
                     }
                 }
             }
-            Some((_, a @ (Action::Undo | Action::Measure))) => {
+            Some((
+                _,
+                a @ (Action::Undo | Action::Measure | Action::DelDir | Action::DelIgnore),
+            )) => {
                 if let Some(press) = self.row_press(a) {
                     unsafe { SetCapture(self.hwnd) };
                     if unsafe { GetCapture() == self.hwnd } {
@@ -4443,8 +4470,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn row_button_down_does_not_send_audio_command() {
-        for action in [Action::Undo, Action::Measure] {
+    fn targeted_buttons_dispatch_only_after_owned_release() {
+        for action in [
+            Action::Undo,
+            Action::Measure,
+            Action::DelDir,
+            Action::DelIgnore,
+        ] {
             let hwnd = unsafe {
                 CreateWindowExW(
                     0,
@@ -4479,6 +4511,20 @@ mod tests {
                 exe_path: normalize_path(r"C:\Games\test.exe"),
                 ..Default::default()
             });
+            let rule = matches!(action, Action::DelDir | Action::DelIgnore);
+            let original = if action == Action::DelDir {
+                r"C:\Games"
+            } else {
+                "excluded-fixture.exe"
+            };
+            let other = if action == Action::DelDir {
+                r"C:\Other"
+            } else {
+                "other.exe"
+            };
+            view.settings.game_dirs = vec![original.into(), other.into()];
+            view.settings.exclude_exes = vec![original.into(), other.into()];
+            let group = usize::from(action == Action::DelIgnore);
             let mut ui = Ui {
                 hwnd,
                 popup: null_mut(),
@@ -4491,7 +4537,7 @@ mod tests {
                 row_pressed: None,
                 selected: vec!["session".into()],
                 anchor: None,
-                tab: 0,
+                tab: if rule { 2 } else { 0 },
                 rule: [None, None],
                 rule_top: [0, 0],
                 displayed_rules: [Vec::new(), Vec::new()],
@@ -4530,6 +4576,59 @@ mod tests {
                 foreground_feedback: None,
                 popup_trace: None,
             };
+            if rule {
+                ui.rule[group] = Some(original.into());
+                ui.displayed_rules[group] = vec![original.into(), other.into()];
+                ui.click(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "deleted on button-down"
+                );
+                assert!(ui.row_pressed.is_some(), "test window did not capture");
+                ui.key(u32::from(VK_RETURN), &mut None);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "entered during pointer hold"
+                );
+                ui.finish_drag(80, 80);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "deleted on outside release"
+                );
+
+                ui.click(20, 20);
+                ui.rule[group] = Some(other.into());
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "deleted changed target"
+                );
+                ui.rule[group] = Some(original.into());
+
+                ui.click(20, 20);
+                ui.cancel_drag(); // The capture-loss handler clears the pending press.
+                unsafe { ReleaseCapture() };
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "deleted after cancellation"
+                );
+
+                ui.click(20, 20);
+                ui.finish_drag(20, 20);
+                assert!(match command_rx.try_recv() {
+                    Ok(Command::RemoveDir(path)) => group == 0 && path == original,
+                    Ok(Command::RemoveIgnore(path)) => group == 1 && path == original,
+                    _ => false,
+                });
+                ui.finish_drag(20, 20);
+                assert!(
+                    matches!(command_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "duplicate dispatch"
+                );
+                unsafe { DestroyWindow(hwnd) };
+                continue;
+            }
             assert!(
                 entries(ui.view.as_ref().unwrap(), 0)
                     .iter()
@@ -4633,15 +4732,21 @@ mod tests {
             let press = || RowPress {
                 action,
                 tab: 0,
-                selected: vec!["session".into()],
-                targets: vec![("session".into(), "game".into())],
+                identity: PressIdentity::Rows {
+                    selected: vec!["session".into()],
+                    targets: vec![("session".into(), "game".into())],
+                },
             };
             let mut other_tab = press();
             other_tab.tab = 1;
             let mut other_selection = press();
-            other_selection.selected.push("unverified".into());
+            if let PressIdentity::Rows { selected, .. } = &mut other_selection.identity {
+                selected.push("unverified".into());
+            }
             let mut other_target = press();
-            other_target.targets[0].1 = "other".into();
+            if let PressIdentity::Rows { targets, .. } = &mut other_target.identity {
+                targets[0].1 = "other".into();
+            }
             for (capture, hit, current, expected) in [
                 (false, Some(action), Some(press()), None),
                 (true, None, Some(press()), None),

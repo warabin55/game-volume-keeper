@@ -3,9 +3,9 @@ name: Rust Preview CI
 on:
   push:
     branches: [rust-rewrite]
-    paths: ["rust/**", ".github/workflows/rust-preview.yml", "assets/icon.ico", ".github/scripts/test-rust-updater.ps1"]
+    paths: ["rust/**", ".github/workflows/rust-preview.yml", "assets/icon.ico", ".github/scripts/test-rust-updater.ps1", ".github/scripts/test-rust-release-exe.ps1"]
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust-preview.yml", "assets/icon.ico", ".github/scripts/test-rust-updater.ps1"]
+    paths: ["rust/**", ".github/workflows/rust-preview.yml", "assets/icon.ico", ".github/scripts/test-rust-updater.ps1", ".github/scripts/test-rust-release-exe.ps1"]
   workflow_dispatch:
 
 permissions:
