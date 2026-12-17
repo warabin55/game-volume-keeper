@@ -79,6 +79,7 @@ pub struct LoudnessMeter {
     pending_frames: u32,
     hops: [f64; 4],
     filled: usize,
+    recent_lufs: Option<f64>,
 }
 
 impl LoudnessMeter {
@@ -125,35 +126,25 @@ impl LoudnessMeter {
             pending_frames: 0,
             hops: [0.; 4],
             filled: 0,
+            recent_lufs: None,
         })
     }
 
-    // A 400 ms LUFS window still contains earlier sound after playback
-    // stops. Also check just the last 20 ms of unfiltered PCM in this read.
-    // A shorter final read is checked as-is rather than reusing older audio.
-    pub fn recent_sound(&self, samples: &[f32]) -> bool {
-        let channels = self.channels.len();
-        let frames = samples.len() / channels;
-        let tail = frames.min((self.rate / 50) as usize);
-        let energy: f64 = samples[(frames - tail) * channels..frames * channels]
-            .chunks_exact(channels)
-            .map(|frame| {
-                self.channels
-                    .iter()
-                    .zip(frame)
-                    .filter(|(ch, x)| ch.weight > 0. && x.is_finite())
-                    .map(|(ch, x)| ch.weight * f64::from(*x).powi(2))
-                    .sum::<f64>()
-            })
-            .sum();
-        tail > 0 && energy > tail as f64 * 1e-7
+    /// Loudness of up to 20 ms at the end of the last read; raw PCM gates
+    /// silence independently of overlap and K-weighting filter ring-down.
+    pub fn recent_lufs(&self) -> Option<f64> {
+        self.recent_lufs
     }
 
     /// Input is a packet of complete interleaved frames. Emit one level at
     /// 400 ms and every subsequent 100 ms, including -infinity for silence.
     pub fn feed(&mut self, samples: &[f32]) -> Vec<f64> {
         let mut out = Vec::new();
-        for frame in samples.chunks_exact(self.channels.len()) {
+        let count = samples.len() / self.channels.len();
+        let tail = count.min((self.rate / 50) as usize);
+        let mut raw = 0.;
+        let mut weighted = 0.;
+        for (index, frame) in samples.chunks_exact(self.channels.len()).enumerate() {
             for (ch, &x) in self.channels.iter_mut().zip(frame) {
                 if ch.weight == 0. {
                     continue;
@@ -161,7 +152,12 @@ impl LoudnessMeter {
                 let x = if x.is_finite() { f64::from(x) } else { 0. };
                 let y = self.filters[0].apply(&mut ch.shelf, x);
                 let y = self.filters[1].apply(&mut ch.rlb, y);
-                self.pending_energy += ch.weight * y * y;
+                let energy = ch.weight * y * y;
+                self.pending_energy += energy;
+                if index >= count - tail {
+                    weighted += energy;
+                    raw += ch.weight * x * x;
+                }
             }
             self.pending_frames += 1;
             self.ticks += 10;
@@ -186,6 +182,8 @@ impl LoudnessMeter {
                 out.push(-0.691 + 10. * (self.hops.iter().sum::<f64>() / 4.).log10());
             }
         }
+        self.recent_lufs = (tail > 0 && raw > tail as f64 * 1e-7)
+            .then(|| -0.691 + 10. * (weighted / tail as f64).log10());
         out
     }
 }

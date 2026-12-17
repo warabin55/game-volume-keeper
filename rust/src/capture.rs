@@ -4,7 +4,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -29,6 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default)]
 struct Queue {
+    received: Option<Instant>,
     pcm: Vec<f32>,
     gap: bool,
     mask: u32,
@@ -159,7 +160,7 @@ impl Capture {
         }))
     }
 
-    pub fn read_into(&mut self, pcm: &mut Vec<f32>) -> Result<()> {
+    pub fn read_into(&mut self, pcm: &mut Vec<f32>) -> Result<Option<Instant>> {
         pcm.clear();
         if self.worker.as_ref().is_none_or(|w| w.is_finished()) {
             if let Some(worker) = self.worker.take() {
@@ -171,7 +172,7 @@ impl Capture {
         let (mask, gap) = queue.swap_pending(pcm);
         self.mask = mask;
         self.gap |= gap;
-        Ok(())
+        Ok(queue.received.take().filter(|_| !pcm.is_empty()))
     }
     pub fn sample_rate(&self) -> u32 {
         RATE
@@ -338,6 +339,9 @@ impl Stream {
                     break;
                 }
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                // Timestamp on the producer, not when the engine drains its
+                // queue. This bounds our queue latency, not WASAPI's backlog.
+                let received = Instant::now();
                 self.capture
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
                     .map_err(|e| e.to_string())?;
@@ -359,7 +363,10 @@ impl Stream {
                     queue
                         .lock()
                         .map_err(|_| "WASAPI queue unavailable")
-                        .map(|mut q| q.append(samples, pcm, gap))
+                        .map(|mut q| {
+                            q.append(samples, pcm, gap);
+                            q.received = Some(received);
+                        })
                 };
                 self.capture
                     .ReleaseBuffer(frames)

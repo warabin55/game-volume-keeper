@@ -315,6 +315,7 @@ struct Stream {
     meter: LoudnessMeter,
     cal: SessionCalibrator,
     last_start_rise: Option<Instant>,
+    captured_at: Option<Instant>,
 }
 impl Stream {
     fn new(
@@ -335,10 +336,11 @@ impl Stream {
             meter,
             cal: SessionCalibrator::new(target, total, floor),
             last_start_rise: None,
+            captured_at: None,
         }))
     }
     fn levels(&mut self, target: f64, total: usize, floor: f32) -> Result<Vec<f64>, String> {
-        self.cap.read_into(&mut self.pcm)?;
+        self.captured_at = self.cap.read_into(&mut self.pcm)?;
         if self.cap.take_gap() {
             self.meter = LoudnessMeter::new(
                 self.cap.sample_rate(),
@@ -519,7 +521,7 @@ fn start_step(
     original: f32,
     target: f64,
     floor: f32,
-    recent_sound: bool,
+    recent_lufs: Option<f64>,
 ) -> Option<StartStep> {
     let mut decrease = current;
     let mut result = None;
@@ -540,6 +542,16 @@ fn start_step(
             completed: None,
         })
     };
+    // A hot onset after the last completed hop has not contributed to
+    // calibration yet. Prevent an upward/completing write until it has.
+    let tail_goal = recent_lufs.map(|level| crate::dsp::gain_for_target(level, target, floor));
+    let tail_clear_at = |v: f32| tail_goal.is_none_or(|safe| safe * 10f32.powf(6. / 20.) >= v);
+    if !tail_clear_at(current) {
+        return Some(StartStep {
+            volume: decrease.min(tail_goal.unwrap()),
+            completed: None,
+        });
+    }
     let Some(res) = result else {
         return (decrease < current).then_some(StartStep {
             volume: decrease,
@@ -561,20 +573,23 @@ fn start_step(
         goal
     };
     if goal > current
-        && (!recent_sound
+        && (recent_lufs.is_none()
             || levels
                 .iter()
                 .any(|v| !v.is_finite() || *v <= crate::dsp::ABSOLUTE_GATE))
     {
         return None;
     }
-    if !recent_sound {
+    if recent_lufs.is_none() {
         return (goal < current).then_some(StartStep {
             volume: goal,
             completed: None,
         });
     }
     let next = goal.min(current * 10f32.powf(1. / 20.));
+    if !tail_clear_at(next) {
+        return None;
+    }
     if !same_mixer_volume(next, goal) {
         return temporary(next);
     }
@@ -2194,6 +2209,10 @@ impl Controller {
         }
     }
 
+    fn initial_capture_safe(&self, path: &str, key: &str, ss: &[AudioSession]) -> bool {
+        self.reference_inventory_complete && !self.has_same_game_sibling(path, key, ss)
+    }
+
     fn choose_game_capture(
         &mut self,
         ss: &[AudioSession],
@@ -2218,6 +2237,8 @@ impl Controller {
                     g.enabled
                         && (explicit
                             || (g.manual_volume.is_none()
+                                && (!new_game_trim(g, s.volume)
+                                    || self.initial_capture_safe(&path, &s.key, ss))
                                 && !self.session_override.contains_key(&s.key)
                                 && !self.prefers_mixer_volume(&s.key)))
                 })
@@ -2244,9 +2265,21 @@ impl Controller {
         }
     }
 
-    fn apply_start(&mut self, m: &impl Mixer, s: &mut AudioSession, path: String, step: StartStep) {
+    fn apply_start(
+        &mut self,
+        m: &impl Mixer,
+        s: &mut AudioSession,
+        path: String,
+        step: StartStep,
+        received: Option<Instant>,
+    ) {
         let original = self.temporary.get(&s.key).map_or(s.volume, |v| v.1);
         let value = step.volume.min(original);
+        if value > s.volume
+            && received.is_none_or(|time| time.elapsed() > Duration::from_millis(225))
+        {
+            return;
+        }
         let changed = !same_mixer_volume(s.volume, value);
         // Registration without a trim does not take ownership or write.
         if (changed || step.completed.is_some())
@@ -2359,11 +2392,16 @@ impl Controller {
                 continue;
             }
             let starting = self.starting.get(&p).is_some_and(|key| *key == s.key);
-            let single = !explicit
-                && self.reference_inventory_complete
-                && !self.has_same_game_sibling(&p, &s.key, ss);
+            let single = !explicit && self.initial_capture_safe(&p, &s.key, ss);
             if self.first_write_conflicts.contains_key(&s.key)
                 || (!explicit && self.starting.contains_key(&p) && (!starting || !single))
+                || (!explicit
+                    && !single
+                    && self
+                        .cfg
+                        .games
+                        .get(&p)
+                        .is_some_and(|g| new_game_trim(g, s.volume)))
             {
                 continue;
             }
@@ -2436,7 +2474,7 @@ impl Controller {
                         original,
                         target,
                         self.cfg.min_volume,
-                        st.meter.recent_sound(&st.pcm),
+                        st.meter.recent_lufs(),
                     )
                 } else {
                     let cap = s.volume.min(START_CAP.max(self.cfg.min_volume));
@@ -2455,7 +2493,7 @@ impl Controller {
                         }
                         st.last_start_rise = Some(now);
                     }
-                    steps.push((index, p, step));
+                    steps.push((index, p, step, st.captured_at));
                 }
                 continue;
             }
@@ -2560,8 +2598,8 @@ impl Controller {
         }
         self.streams.retain(|p, _| seen.contains(p));
         self.baseline.retain(|p, _| seen.contains(p));
-        for (index, path, step) in steps {
-            self.apply_start(m, &mut ss[index], path, step);
+        for (index, path, step, received) in steps {
+            self.apply_start(m, &mut ss[index], path, step, received);
         }
     }
 
@@ -3463,7 +3501,7 @@ mod tests {
             volume: START_CAP,
             completed: None,
         };
-        c.apply_start(&m, &mut ss[0], path.clone(), step);
+        c.apply_start(&m, &mut ss[0], path.clone(), step, Some(Instant::now()));
         assert_eq!(ss[0].volume, 0.25);
         assert_eq!(c.undo_baseline(&ss[0], &path), Some(0.8));
         assert!(!c.dirty);
@@ -3483,18 +3521,33 @@ mod tests {
             for _ in 0..32 {
                 let v = ss[0].volume;
                 assert!(
-                    start_step(&mut cal, &[f64::NEG_INFINITY], v, 0.8, -30., 0.01, true).is_none()
+                    start_step(
+                        &mut cal,
+                        &[f64::NEG_INFINITY],
+                        v,
+                        0.8,
+                        -30.,
+                        0.01,
+                        Some(-45.)
+                    )
+                    .is_none()
                 );
-                if let Some(step) = start_step(&mut cal, &[level], v, 0.8, -30., 0.01, true) {
+                if let Some(step) = start_step(&mut cal, &[level], v, 0.8, -30., 0.01, Some(-45.)) {
                     assert!(step.volume <= v * 1.123 && step.volume <= 0.8);
                     if step.completed.is_some() {
                         m.fail_volume_once.set(true);
-                        c.apply_start(&m, &mut ss[0], p.clone(), StartStep { ..step });
+                        c.apply_start(
+                            &m,
+                            &mut ss[0],
+                            p.clone(),
+                            StartStep { ..step },
+                            Some(Instant::now()),
+                        );
                         assert_eq!(ss[0].volume, v);
                         assert!(!c.dirty);
                         finished = true;
                     }
-                    c.apply_start(&m, &mut ss[0], p.clone(), step);
+                    c.apply_start(&m, &mut ss[0], p.clone(), step, Some(Instant::now()));
                 }
                 if finished {
                     break;
@@ -3527,7 +3580,7 @@ mod tests {
                 0.8,
                 -30.,
                 0.01,
-                meter.recent_sound(&tone),
+                meter.recent_lufs(),
             );
         }
         let silence = [0.; 800];
@@ -3542,7 +3595,7 @@ mod tests {
                     0.8,
                     -30.,
                     0.01,
-                    meter.recent_sound(&silence)
+                    meter.recent_lufs()
                 )
                 .is_none()
             );
@@ -3554,13 +3607,14 @@ mod tests {
             0.8,
             -30.,
             0.01,
-            meter.recent_sound(&tone),
+            meter.recent_lufs(),
         )
         .unwrap();
         assert!(step.volume > 0.25);
 
         let tail = [tone.as_slice(), &[0.; 200]].concat();
-        assert!(!meter.recent_sound(&tail));
+        meter.feed(&tail);
+        assert!(meter.recent_lufs().is_none());
     }
 
     #[test]
@@ -3578,6 +3632,7 @@ mod tests {
                 volume: 0.2,
                 completed: None,
             },
+            Some(Instant::now()),
         );
         assert!(mixer.volumes.borrow().is_empty() && c.temporary.is_empty());
         assert_eq!(c.undo_baseline(&s[0], &path), None);
@@ -3605,9 +3660,9 @@ mod tests {
                     0.8,
                     -30.,
                     0.01,
-                    true,
+                    Some(-45.),
                 ) {
-                    c.apply_start(&m, &mut ss[0], p.clone(), step);
+                    c.apply_start(&m, &mut ss[0], p.clone(), step, Some(Instant::now()));
                 }
                 if c.cfg.games[&p].fixed_volume.is_some() {
                     assert!(batch == 0 && ss[0].volume < 0.2);
@@ -3619,11 +3674,96 @@ mod tests {
     }
 
     #[test]
+    fn startup_hot_pcm_after_last_hop_prevents_release() {
+        let mut meter = LoudnessMeter::new(8000, 1, 4).unwrap();
+        let mut cal = SessionCalibrator::new(-30., 10, 0.01);
+        let tone = |frames: usize, amp: f32| {
+            (0..frames)
+                .map(|i| amp * (i as f32 * std::f32::consts::TAU / 8.).sin())
+                .collect::<Vec<_>>()
+        };
+        let quiet = tone(800, 0.005);
+        for _ in 0..14 {
+            let levels = meter.feed(&quiet);
+            start_step(
+                &mut cal,
+                &levels,
+                0.25,
+                0.8,
+                -30.,
+                0.01,
+                meter.recent_lufs(),
+            );
+        }
+        let pcm = [quiet, tone(320, 0.8)].concat();
+        let levels = meter.feed(&pcm);
+        assert_eq!(levels.len(), 1);
+        assert!(levels[0] < -40.);
+        let step = start_step(
+            &mut cal,
+            &levels,
+            0.25,
+            0.8,
+            -30.,
+            0.01,
+            meter.recent_lufs(),
+        )
+        .unwrap();
+        assert!(step.volume < 0.25 && step.completed.is_none());
+    }
+
+    #[test]
+    fn startup_stale_batch_cannot_write_or_persist_an_increase() {
+        let (mut c, m, mut ss, path) = trimmed();
+        let step = StartStep {
+            volume: 0.28,
+            completed: Some(-42.),
+        };
+        for when in [Some(Instant::now() - Duration::from_secs(1)), None] {
+            c.apply_start(&m, &mut ss[0], path.clone(), step, when);
+            assert!(!c.dirty);
+            assert_eq!(*m.volumes.borrow(), [0.25]);
+        }
+        c.apply_start(&m, &mut ss[0], path, step, Some(Instant::now()));
+        assert_eq!(*m.volumes.borrow(), [0.25, 0.28]);
+    }
+
+    #[test]
+    fn startup_waits_for_a_single_exact_session() {
+        let mut c = state();
+        let mut ss = [session("a", false), session("b", false)];
+        ss[1].pid += 1;
+        let m = Mock::default();
+        let p = normalize_path(EXE);
+        let rules = ExclusionRules::new(&c.cfg);
+        c.scanned(&ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        c.measure(&m, &mut ss, &rules);
+        assert!(c.streams.is_empty() && c.game_capture_choice.is_empty());
+        assert_eq!(c.cfg.games[&p].fixed_volume, None);
+        assert!(!c.temporary.contains_key("a"));
+        let one = &ss[..1];
+        c.scanned(one);
+        c.choose_game_capture(one, &HashMap::new(), Instant::now(), &rules);
+        assert_eq!(c.game_capture_choice[&p].key, "a");
+        assert!(c.initial_capture_safe(&p, "a", one));
+    }
+
+    #[test]
     fn startup_new_loud_scene_beats_rise_even_in_backlog() {
         let mut cal = SessionCalibrator::new(-30., 10, 0.01);
-        let step = start_step(&mut cal, &[-45.; 20], 0.25, 0.8, -30., 0.01, true).unwrap();
+        let step = start_step(&mut cal, &[-45.; 20], 0.25, 0.8, -30., 0.01, Some(-45.)).unwrap();
         assert!(step.volume > 0.25 && step.volume < 0.281);
-        let lower = start_step(&mut cal, &[-8., -40.], step.volume, 0.8, -30., 0.01, true).unwrap();
+        let lower = start_step(
+            &mut cal,
+            &[-8., -40.],
+            step.volume,
+            0.8,
+            -30.,
+            0.01,
+            Some(-45.),
+        )
+        .unwrap();
         assert!(lower.volume < 0.1);
         assert_eq!(cal.sample_count(), 10);
     }
@@ -3660,6 +3800,7 @@ mod tests {
                 volume: 0.28,
                 completed: None,
             },
+            Some(Instant::now()),
         );
         assert!(c.temporary.is_empty() && c.guard.is_empty());
         ss[0].volume = 0.1;
@@ -4550,7 +4691,15 @@ mod tests {
             now,
             &ExclusionRules::new(&c.cfg),
         );
-        assert_eq!(c.game_capture_choice[&path].key, "a"); // Initial automatic path.
+        assert!(c.game_capture_choice.is_empty()); // First calibration waits for an exact singleton.
+        c.cfg.games.get_mut(&path).unwrap().fixed_volume = Some(0.6);
+        c.choose_game_capture(
+            &[a.clone(), b.clone()],
+            &counts,
+            now,
+            &ExclusionRules::new(&c.cfg),
+        );
+        assert_eq!(c.game_capture_choice[&path].key, "a"); // Remembered monitoring retains rotation.
         c.choose_game_capture(
             &[a.clone(), b.clone()],
             &counts,
