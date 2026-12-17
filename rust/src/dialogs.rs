@@ -27,10 +27,9 @@ const DIM: u32 = 0xc2afaa;
 const BLUE: u32 = 0xde6734;
 const LIGHT: u32 = 0xffb388;
 const PANEL: u32 = 0x453c36;
-const GUIDE_STEPS: usize = 5;
+const GUIDE_STEPS: usize = 4;
 const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
-    "自動で音量を上げるか選ぶ",
     "ゲーム音を再計測する",
     "裏画面のゲームだけ消音する",
     "自動検出されないゲームを追加する",
@@ -43,8 +42,7 @@ fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
         format!("{remeasure} なら操作中の対象ゲームを再計測できます。")
     };
     [
-    "「目標音量 (LUFS)」でゲーム音の基準を選びます。「初期音量設定」から試聴できます。通常は目標を超える音だけ下げ、ゲームごとに記憶します。".into(),
-    "「自動調整で音量アップを許可」は初期値OFFです。ONにすると小さい音が続いたときに少しずつ上げます。OFFでも、初回に一時的に下げた音量は、計測後に元の音量を超えない範囲で戻します。".into(),
+    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。通常は目標を超える音だけ下げ、ゲームごとに記憶します。初回に一時的に下げた音量は、計測後に元の音量を超えない範囲で徐々に戻します。".into(),
     format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。手動固定は再計測するまで維持されます。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
     "自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。".into(),
@@ -246,8 +244,8 @@ fn close_behavior(armed: bool) -> &'static str {
 
 fn guide_tab(step: usize) -> Option<usize> {
     match step {
-        0..=3 => Some(0),
-        4 => Some(2),
+        0..=2 => Some(0),
+        3 => Some(2),
         _ => None,
     }
 }
@@ -1149,24 +1147,23 @@ mod tests {
     #[test]
     fn tutorial_hotkeys_and_monitor_bounds() {
         let text = steps("Ctrl+Alt+F11");
-        assert!(text[2].contains("Ctrl+Alt+F11 なら"));
+        assert!(text[1].contains("Ctrl+Alt+F11 なら"));
         let unavailable = steps("");
-        assert!(!unavailable[2].contains("ホットキー"));
+        assert!(!unavailable[1].contains("ホットキー"));
         assert_eq!(clamp_pos(-2200, -1920, -480), -1920);
     }
     #[test]
     fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
         let text = steps("");
-        assert_eq!(text.len(), 5);
+        assert_eq!(text.len(), 4);
         assert!(text[0].contains("目標を超える音だけ下げ"));
-        assert!(!text[0].contains("音量アップを許可"));
-        assert!(text[1].contains("「自動調整で音量アップを許可」は初期値OFF"));
-        assert!(text[1].contains("元の音量を超えない範囲"));
-        assert!(text[2].contains("以前より上がることもあります"));
-        assert!(text[2].contains("手動固定は再計測するまで維持"));
+        assert!(text.iter().all(|s| !s.contains("音量アップを許可")));
+        assert!(text[0].contains("元の音量を超えない範囲"));
+        assert!(text[1].contains("以前より上がることもあります"));
+        assert!(text[1].contains("手動固定は再計測するまで維持"));
         assert_eq!(
             (0..GUIDE_STEPS).map(guide_tab).collect::<Vec<_>>(),
-            [Some(0), Some(0), Some(0), Some(0), Some(2)],
+            [Some(0), Some(0), Some(0), Some(2)],
         );
     }
 
@@ -1248,7 +1245,7 @@ mod tests {
             *step = GUIDE_STEPS - 1;
         }
         assert_eq!(w.buttons()[0].3, "完了");
-        assert!(w.help_text().contains("チュートリアル 5 / 5"));
+        assert!(w.help_text().contains("チュートリアル 4 / 4"));
         assert!(w.help_text().contains("フォルダ追加"));
         assert!(!w.help_text().contains("トレイに最小化"));
         assert!(w.help_text().contains("現在の項目：完了"));

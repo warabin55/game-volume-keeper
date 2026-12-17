@@ -348,6 +348,22 @@ pub(crate) fn same_mixer_volume(a: f32, b: f32) -> bool {
     (a == 0.) == (b == 0.) && (a - b).abs() < 0.0001
 }
 
+#[cfg(test)]
+#[test]
+fn mixer_deadline_can_expire_after_initial_check() {
+    let before = Instant::now();
+    assert!(check_volume_deadline(Some(before + std::time::Duration::from_secs(1))).is_ok());
+    assert!(check_volume_deadline(Some(before - std::time::Duration::from_secs(1))).is_err());
+    assert!(check_volume_deadline(None).is_ok());
+}
+
+pub(crate) fn check_volume_deadline(deadline: Option<Instant>) -> Result<(), VolumeWriteError> {
+    if deadline.is_some_and(|d| Instant::now() > d) {
+        return Err("新しい音声サンプルを待っています".to_string().into());
+    }
+    Ok(())
+}
+
 fn volume_target(value: f32) -> Result<f32, String> {
     if value.is_finite() {
         Ok(value.clamp(0., 1.0))
@@ -533,6 +549,7 @@ impl AudioBackend {
         key: &str,
         expected: f32,
         value: f32,
+        rise_deadline: Option<Instant>,
     ) -> Result<(), VolumeWriteError> {
         let mixer = self.mixer(key)?;
         let control: IAudioSessionControl2 = mixer.cast().map_err(win_error)?;
@@ -543,10 +560,20 @@ impl AudioBackend {
                 return Err("音声セッションの再生待ち".to_string().into());
             }
         }
-        self.set_volume(key, expected, value)
+        self.set_volume_before(key, expected, value, rise_deadline)
     }
 
     pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {
+        self.set_volume_before(key, expected, value, None)
+    }
+
+    fn set_volume_before(
+        &self,
+        key: &str,
+        expected: f32,
+        value: f32,
+        rise_deadline: Option<Instant>,
+    ) -> Result<(), VolumeWriteError> {
         let target = volume_target(value)?;
         let mixer = self.mixer(key)?;
         unsafe {
@@ -555,6 +582,7 @@ impl AudioBackend {
                 return Err(VolumeWriteError::ExternalChange);
             }
             if !same_mixer_volume(current, target) {
+                check_volume_deadline(rise_deadline)?;
                 mixer
                     .SetMasterVolume(target, ptr::null())
                     .map_err(win_error)?;

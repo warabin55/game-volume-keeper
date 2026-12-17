@@ -74,7 +74,6 @@ pub enum Command {
     SetGlobalTarget(f64, u64),
     SetRemeasureHotkey(String),
     ToggleTooltips,
-    ToggleAllowAutoVolumeIncrease,
     TogglePreferMixerVolume,
     ToggleHideIgnored,
     SetHideIgnored(bool),
@@ -217,7 +216,9 @@ trait Mixer {
         key: &str,
         expected: f32,
         value: f32,
+        rise_deadline: Option<Instant>,
     ) -> Result<(), VolumeWriteError> {
+        crate::audio::check_volume_deadline(rise_deadline)?;
         self.volume(key, expected, value)
     }
     fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError>;
@@ -229,8 +230,9 @@ impl Mixer for AudioBackend {
         key: &str,
         expected: f32,
         value: f32,
+        rise_deadline: Option<Instant>,
     ) -> Result<(), VolumeWriteError> {
-        self.set_starting_volume(key, expected, value)
+        self.set_starting_volume(key, expected, value, rise_deadline)
     }
     fn volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {
         self.set_volume(key, expected, value)
@@ -486,11 +488,9 @@ impl RemeasureBlock {
     }
 }
 
-fn decision_volume(original: f32, calculated: f32, manual: bool, allow_increase: bool) -> f32 {
+fn decision_volume(original: f32, calculated: f32, manual: bool) -> f32 {
     if manual {
         calculated
-    } else if allow_increase {
-        calculated.min((original * 10f32.powf(3. / 20.)).min(1.))
     } else {
         original.min(calculated)
     }
@@ -521,14 +521,14 @@ fn start_step(
     original: f32,
     target: f64,
     floor: f32,
-    recent_lufs: Option<f64>,
+    recent: (Option<f64>, f64),
 ) -> Option<StartStep> {
     let mut decrease = current;
     let mut result = None;
     let mut peak = f64::NEG_INFINITY;
     for &level in levels {
         if result.is_none() {
-            let (guard, done) = cal.feed(level, current, false, false);
+            let (guard, done) = cal.feed(level, current, false);
             decrease = decrease.min(guard.unwrap_or(current));
             result = done;
         }
@@ -544,11 +544,13 @@ fn start_step(
     };
     // A hot onset after the last completed hop has not contributed to
     // calibration yet. Prevent an upward/completing write until it has.
-    let tail_goal = recent_lufs.map(|level| crate::dsp::gain_for_target(level, target, floor));
-    let tail_clear_at = |v: f32| tail_goal.is_none_or(|safe| safe * 10f32.powf(6. / 20.) >= v);
+    let (recent_lufs, unsettled) = recent;
+    let tail = recent_lufs.unwrap_or(f64::NEG_INFINITY).max(unsettled);
+    let tail_goal = crate::dsp::gain_for_target(tail, target, floor);
+    let tail_clear_at = |v: f32| tail_goal * 10f32.powf(6. / 20.) >= v;
     if !tail_clear_at(current) {
         return Some(StartStep {
-            volume: decrease.min(tail_goal.unwrap()),
+            volume: decrease.min(tail_goal),
             completed: None,
         });
     }
@@ -641,12 +643,27 @@ impl Controller {
         self.clear_measurement_job(path);
     }
 
+    fn has_start_guard(&self, path: &str, key: Option<&str>) -> bool {
+        self.starting.get(path).is_some_and(|starting| {
+            key.is_none_or(|key| key == starting)
+                && self
+                    .guard
+                    .get(path)
+                    .is_some_and(|(owner, _)| owner == starting)
+        })
+    }
+
     fn clear_request(&mut self, path: &str) {
-        if let Some((_, key, _)) = self.scoped_remeasure.get(path) {
-            if self.guard.get(path).is_some_and(|(owner, _)| owner == key) {
-                self.guard.remove(path);
-            }
-        } else {
+        let scoped = self
+            .scoped_remeasure
+            .get(path)
+            .map(|(_, key, _)| key.as_str());
+        if !self.has_start_guard(path, None)
+            && self
+                .guard
+                .get(path)
+                .is_some_and(|(owner, _)| scoped.is_none_or(|key| key == owner))
+        {
             self.guard.remove(path);
         }
         self.clear_measurement_job(path);
@@ -882,12 +899,6 @@ impl Controller {
                 self.cfg.remeasure_hotkey = measure.trim().into();
             }
             Command::ToggleTooltips => self.cfg.show_tooltips = !self.cfg.show_tooltips,
-            Command::ToggleAllowAutoVolumeIncrease => {
-                self.cfg.allow_auto_volume_increase = !self.cfg.allow_auto_volume_increase;
-                if !self.cfg.allow_auto_volume_increase {
-                    self.allowed_raise.retain(|_, (_, manual)| *manual);
-                }
-            }
             Command::TogglePreferMixerVolume => {
                 self.cfg.prefer_existing_mixer_volume = !self.cfg.prefer_existing_mixer_volume;
                 if !self.cfg.prefer_existing_mixer_volume {
@@ -1150,7 +1161,9 @@ impl Controller {
             }
             return;
         }
-        if self.guard.get(&path).is_some_and(|(key, _)| *key == s.key) {
+        if !self.has_start_guard(&path, Some(&s.key))
+            && self.guard.get(&path).is_some_and(|(key, _)| *key == s.key)
+        {
             self.guard.remove(&path);
         }
         self.clear_measurement_job(&path);
@@ -1594,6 +1607,14 @@ impl Controller {
                 }
                 for s in ss.iter().filter(|s| normalize_path(&s.exe_path) == path) {
                     self.allowed_raise.remove(&s.key);
+                }
+                if self.has_start_guard(&path, None)
+                    && let Some(row) = ss.iter().find(|s| self.starting.get(&path) == Some(&s.key))
+                {
+                    // Transfer only this verified session to the confirmed-result
+                    // path. The manual result may raise; the pending request may not.
+                    self.begin_session_measurement(row, ss, false, None);
+                    return;
                 }
                 self.clear_measurement(&path);
                 self.clear_previous_completion(&path);
@@ -2109,6 +2130,11 @@ impl Controller {
                 });
             if let Err(e) = m.volume(&key, c.expected, c.volume) {
                 if matches!(e, VolumeWriteError::ExternalChange) {
+                    if self.has_start_guard(&c.path, Some(&key)) {
+                        self.starting.remove(&c.path);
+                        self.guard.remove(&c.path);
+                        self.first_write_conflicts.insert(key.clone(), s.volume);
+                    }
                     self.release_volume_undo(&c.path, &key);
                     self.status = e.message();
                     self.reasons.insert(c.path, self.status.clone());
@@ -2140,6 +2166,13 @@ impl Controller {
                     g.measured_lufs = Some(c.lufs);
                 }
                 self.dirty = true;
+            }
+            if self.has_start_guard(&c.path, Some(&key)) {
+                self.starting.remove(&c.path);
+                self.guard.remove(&c.path);
+                if same_mixer_volume(before, c.volume) {
+                    self.release_undo_checkpoint(&c.path, &key);
+                }
             }
             if !same_mixer_volume(previous, c.volume) && !same_mixer_volume(s.volume, c.volume) {
                 self.undo
@@ -2275,15 +2308,21 @@ impl Controller {
     ) {
         let original = self.temporary.get(&s.key).map_or(s.volume, |v| v.1);
         let value = step.volume.min(original);
-        if value > s.volume
-            && received.is_none_or(|time| time.elapsed() > Duration::from_millis(225))
-        {
-            return;
-        }
+        let deadline = if value > s.volume {
+            let Some(deadline) = received.map(|t| t + Duration::from_millis(225)) else {
+                return;
+            };
+            if Instant::now() > deadline {
+                return;
+            }
+            Some(deadline)
+        } else {
+            None
+        };
         let changed = !same_mixer_volume(s.volume, value);
         // Registration without a trim does not take ownership or write.
         if (changed || step.completed.is_some())
-            && let Err(e) = m.starting_volume(&s.key, s.volume, value)
+            && let Err(e) = m.starting_volume(&s.key, s.volume, value, deadline)
         {
             if matches!(e, VolumeWriteError::ExternalChange) {
                 self.invalidate_session_measurement(&path, &s.key);
@@ -2418,7 +2457,6 @@ impl Controller {
             }
             let target = g.target_lufs.unwrap_or(self.cfg.target_lufs);
             let monitoring = !explicit && g.fixed_volume.is_some();
-            let allow_increase = monitoring && self.cfg.allow_auto_volume_increase;
             if !self
                 .streams
                 .get(&p)
@@ -2474,7 +2512,7 @@ impl Controller {
                         original,
                         target,
                         self.cfg.min_volume,
-                        st.meter.recent_lufs(),
+                        (st.meter.recent_lufs(), st.meter.unsettled_lufs()),
                     )
                 } else {
                     let cap = s.volume.min(START_CAP.max(self.cfg.min_volume));
@@ -2506,7 +2544,6 @@ impl Controller {
                         .filter(|(key, _)| *key == s.key)
                         .map_or(base, |(_, volume)| *volume),
                     monitoring,
-                    allow_increase,
                 );
                 // Monitoring does not accumulate initial calibration samples.
                 // Keep a PID that actually produces audio long enough for its
@@ -2525,7 +2562,7 @@ impl Controller {
                         .insert(s.key.clone());
                 }
                 if let Some(res) = result {
-                    let v = decision_volume(original, res.volume, explicit, allow_increase);
+                    let v = decision_volume(original, res.volume, explicit);
                     if let Some((_, _, session_only)) = scoped {
                         let session_only =
                             *session_only || self.has_same_game_sibling(&p, &s.key, ss);
@@ -2556,9 +2593,7 @@ impl Controller {
                             .filter(|other| normalize_path(&other.exe_path) == p)
                         {
                             self.allowed_raise.remove(&sibling.key);
-                            if (explicit && sibling.volume > 0.)
-                                || (allow_increase && sibling.key == s.key && v > original)
-                            {
+                            if explicit && sibling.volume > 0. {
                                 self.allowed_raise
                                     .insert(sibling.key.clone(), (v, explicit));
                             }
@@ -2574,9 +2609,7 @@ impl Controller {
                     }
                     self.reasons.insert(
                         p.clone(),
-                        if monitoring && v > original {
-                            "目標を下回ったため音量アップ"
-                        } else if monitoring {
+                        if monitoring {
                             "目標を超えたため再調整"
                         } else if explicit {
                             "再計測完了"
@@ -3528,11 +3561,19 @@ mod tests {
                         0.8,
                         -30.,
                         0.01,
-                        Some(-45.)
+                        (Some(-45.), f64::NEG_INFINITY)
                     )
                     .is_none()
                 );
-                if let Some(step) = start_step(&mut cal, &[level], v, 0.8, -30., 0.01, Some(-45.)) {
+                if let Some(step) = start_step(
+                    &mut cal,
+                    &[level],
+                    v,
+                    0.8,
+                    -30.,
+                    0.01,
+                    (Some(-45.), f64::NEG_INFINITY),
+                ) {
                     assert!(step.volume <= v * 1.123 && step.volume <= 0.8);
                     if step.completed.is_some() {
                         m.fail_volume_once.set(true);
@@ -3580,7 +3621,7 @@ mod tests {
                 0.8,
                 -30.,
                 0.01,
-                meter.recent_lufs(),
+                (meter.recent_lufs(), meter.unsettled_lufs()),
             );
         }
         let silence = [0.; 800];
@@ -3595,7 +3636,7 @@ mod tests {
                     0.8,
                     -30.,
                     0.01,
-                    meter.recent_lufs()
+                    (meter.recent_lufs(), meter.unsettled_lufs())
                 )
                 .is_none()
             );
@@ -3607,7 +3648,7 @@ mod tests {
             0.8,
             -30.,
             0.01,
-            meter.recent_lufs(),
+            (meter.recent_lufs(), meter.unsettled_lufs()),
         )
         .unwrap();
         assert!(step.volume > 0.25);
@@ -3660,7 +3701,7 @@ mod tests {
                     0.8,
                     -30.,
                     0.01,
-                    Some(-45.),
+                    (Some(-45.), f64::NEG_INFINITY),
                 ) {
                     c.apply_start(&m, &mut ss[0], p.clone(), step, Some(Instant::now()));
                 }
@@ -3692,7 +3733,7 @@ mod tests {
                 0.8,
                 -30.,
                 0.01,
-                meter.recent_lufs(),
+                (meter.recent_lufs(), meter.unsettled_lufs()),
             );
         }
         let pcm = [quiet, tone(320, 0.8)].concat();
@@ -3706,10 +3747,94 @@ mod tests {
             0.8,
             -30.,
             0.01,
-            meter.recent_lufs(),
+            (meter.recent_lufs(), meter.unsettled_lufs()),
         )
         .unwrap();
         assert!(step.volume < 0.25 && step.completed.is_none());
+    }
+
+    #[test]
+    fn startup_hot_unsettled_hop_is_not_hidden_by_a_quiet_tail() {
+        let mut meter = LoudnessMeter::new(8000, 1, 4).unwrap();
+        let mut cal = SessionCalibrator::new(-30., 10, 0.01);
+        let tone = |n: usize, a: f32| {
+            (0..n)
+                .map(|i| a * (i as f32 * std::f32::consts::TAU / 8.).sin())
+                .collect::<Vec<_>>()
+        };
+        let quiet = tone(800, 0.01);
+        for _ in 0..14 {
+            let levels = meter.feed(&quiet);
+            start_step(
+                &mut cal,
+                &levels,
+                0.25,
+                0.8,
+                -30.,
+                0.01,
+                (meter.recent_lufs(), meter.unsettled_lufs()),
+            );
+        }
+        let pcm = [quiet, tone(240, 0.7), tone(240, 0.01)].concat();
+        let levels = meter.feed(&pcm);
+        assert_eq!(levels.len(), 1);
+        assert!(levels[0] < -40. && meter.recent_lufs().unwrap() < -40.);
+        let step = start_step(
+            &mut cal,
+            &levels,
+            0.25,
+            0.8,
+            -30.,
+            0.01,
+            (meter.recent_lufs(), meter.unsettled_lufs()),
+        )
+        .unwrap();
+        assert!(step.volume < 0.25 && step.completed.is_none());
+    }
+
+    #[test]
+    fn startup_guard_hands_to_manual_only_after_confirmed_result() {
+        for exact in [false, true] {
+            let (mut c, m, mut ss, p) = trimmed();
+            c.change(
+                if exact {
+                    Command::RemeasureSession("a".into())
+                } else {
+                    Command::Remeasure(p.clone())
+                },
+                &ss,
+            );
+            assert!(c.remeasure.contains(&p) && c.has_start_guard(&p, Some("a")));
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(*m.volumes.borrow(), [0.25]);
+            // Simulate measurement finishing, but before the authoritative
+            // mixer confirmation tick. A failed write must keep the trim.
+            c.clear_request(&p);
+            c.pending_volume_feedback.insert(
+                "a".into(),
+                ScopedCandidate {
+                    session_only: false,
+                    path: p.clone(),
+                    pid: ss[0].pid,
+                    volume: 0.65,
+                    expected: 0.25,
+                    lufs: -30.,
+                    hotkey: false,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reported: false,
+                },
+            );
+            m.fail_volume_once.set(true);
+            c.confirm_scoped_results(&m, &mut ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(*m.volumes.borrow(), [0.25]);
+            assert_eq!(c.cfg.games[&p].fixed_volume, None);
+            c.confirm_scoped_results(&m, &mut ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(*m.volumes.borrow(), [0.25, 0.65]);
+            assert_eq!(c.cfg.games[&p].fixed_volume, Some(0.65));
+            assert_eq!(c.undo_baseline(&ss[0], &p), Some(0.8));
+        }
     }
 
     #[test]
@@ -3752,7 +3877,16 @@ mod tests {
     #[test]
     fn startup_new_loud_scene_beats_rise_even_in_backlog() {
         let mut cal = SessionCalibrator::new(-30., 10, 0.01);
-        let step = start_step(&mut cal, &[-45.; 20], 0.25, 0.8, -30., 0.01, Some(-45.)).unwrap();
+        let step = start_step(
+            &mut cal,
+            &[-45.; 20],
+            0.25,
+            0.8,
+            -30.,
+            0.01,
+            (Some(-45.), f64::NEG_INFINITY),
+        )
+        .unwrap();
         assert!(step.volume > 0.25 && step.volume < 0.281);
         let lower = start_step(
             &mut cal,
@@ -3761,7 +3895,7 @@ mod tests {
             0.8,
             -30.,
             0.01,
-            Some(-45.),
+            (Some(-45.), f64::NEG_INFINITY),
         )
         .unwrap();
         assert!(lower.volume < 0.1);
@@ -5945,10 +6079,7 @@ mod tests {
         assert!(!c.session_override.contains_key("a"));
         assert!(c.cfg.games[&p].manual_volume.is_none());
         assert!(c.cfg.games[&p].fixed_volume.is_none());
-        assert_eq!(
-            decision_volume(0.2, 0.8, c.remeasure.contains(&p), false),
-            0.2
-        );
+        assert_eq!(decision_volume(0.2, 0.8, c.remeasure.contains(&p)), 0.2);
     }
 
     #[test]
@@ -6151,31 +6282,11 @@ mod tests {
     fn manual_remeasure_uses_computed_volume_but_automatic_rises_require_opt_in() {
         let calculated = crate::dsp::gain_for_target(-42.9337, -45., 0.01);
         assert!((calculated - 0.7883).abs() < 0.001);
-        assert_eq!(decision_volume(0.2, calculated, true, false), calculated);
-        assert_eq!(decision_volume(0.2, calculated, false, false), 0.2);
-        assert!((decision_volume(0.2, calculated, false, true) - 0.2825).abs() < 0.001);
-        assert_eq!(decision_volume(0.9, 1., false, true), 1.);
-        assert_eq!(decision_volume(0.9, 0.2, false, false), 0.2);
-
-        let mut c = state();
-        assert!(!c.cfg.allow_auto_volume_increase);
-        let p = normalize_path(EXE);
-        c.cfg.games.get_mut(&p).unwrap().manual_volume = Some(0.2);
-        c.change(Command::ToggleAllowAutoVolumeIncrease, &[]);
-        assert!(c.cfg.allow_auto_volume_increase);
-        assert!(c.dirty);
-        assert_eq!(c.cfg.games[&p].manual_volume, Some(0.2));
-        let json = serde_json::to_string(&c.cfg).unwrap();
-        assert!(
-            serde_json::from_str::<Settings>(&json)
-                .unwrap()
-                .allow_auto_volume_increase
-        );
-        assert!(
-            !serde_json::from_str::<Settings>("{}")
-                .unwrap()
-                .allow_auto_volume_increase
-        );
+        assert_eq!(decision_volume(0.2, calculated, true), calculated);
+        let cfg: Settings = serde_json::from_str(r#"{"allow_auto_volume_increase":true}"#).unwrap();
+        assert!(cfg.allow_auto_volume_increase); // Load old configs; runtime ignores the setting.
+        assert_eq!(decision_volume(0.2, calculated, false), 0.2);
+        assert_eq!(decision_volume(0.9, 0.2, false), 0.2);
     }
 
     #[test]
@@ -6637,59 +6748,23 @@ mod tests {
     }
 
     #[test]
-    fn disabling_auto_raise_keeps_pending_manual_raise_for_its_exact_session() {
-        for (manual, external_change, expected) in
-            [(true, false, 0.8), (false, false, 0.2), (true, true, 0.0)]
-        {
-            let mut c = state();
-            let path = normalize_path(EXE);
-            let mut ss = [session("a", false), session("b", false)];
-            ss[0].volume = 0.2;
-            ss[1].volume = 0.3;
-            c.scanned(&ss);
-            c.cfg.allow_auto_volume_increase = true;
-            let game = c.cfg.games.get_mut(&path).unwrap();
-            game.fixed_volume = Some(0.8);
-            game.measured_lufs = Some(-40.);
-            c.allowed_raise.insert("a".into(), (0.8, manual));
-            c.applied.insert("a".into(), 0.2);
-            c.change(Command::ToggleAllowAutoVolumeIncrease, &ss);
-            if external_change {
-                ss[0].volume = 0.;
-                c.scanned(&ss);
-            }
-            c.apply(&Mock::default(), &mut ss, &fg(), false);
-            assert_eq!(
-                ss[0].volume, expected,
-                "manual={manual}, external={external_change}"
-            );
-            assert_eq!(ss[1].volume, 0.3);
-        }
-    }
-
-    #[test]
-    fn toggle_commands_use_worker_state_and_disable_pending_raise() {
+    fn toggle_commands_use_worker_state() {
         for initial in [false, true] {
             let mut c = state();
-            c.cfg.allow_auto_volume_increase = initial;
             c.cfg.show_tooltips = initial;
             c.cfg.hide_ignored = initial;
             c.cfg.auto_detect_dirs = initial;
             for expected in [!initial, initial] {
-                c.allowed_raise.insert("a".into(), (0.8, false));
                 for cmd in [
-                    Command::ToggleAllowAutoVolumeIncrease,
                     Command::ToggleTooltips,
                     Command::ToggleHideIgnored,
                     Command::ToggleAutoDetect,
                 ] {
                     c.change(cmd, &[]);
                 }
-                assert_eq!(c.cfg.allow_auto_volume_increase, expected);
                 assert_eq!(c.cfg.show_tooltips, expected);
                 assert_eq!(c.cfg.hide_ignored, expected);
                 assert_eq!(c.cfg.auto_detect_dirs, expected);
-                assert_eq!(c.allowed_raise.contains_key("a"), expected);
             }
         }
     }

@@ -30,6 +30,7 @@ pub struct Settings {
     // Legacy rollback compatibility only; not used for mixer control.
     pub chat_factor: f32,
     pub bypass: bool,
+    // Retain old values for config compatibility; runtime is down-only.
     pub allow_auto_volume_increase: bool,
     pub prefer_existing_mixer_volume: bool,
     pub games: BTreeMap<String, GameSettings>,

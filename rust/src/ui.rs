@@ -39,7 +39,6 @@ const RULE_LEFT: i32 = 30;
 const RULE_BUTTON_BOTTOM: i32 = 68;
 const ADD_RULE_WIDTH: i32 = 112;
 const FIRST: i32 = LIST_TOP + 45;
-const AUTO_INCREASE_CHECK: (i32, i32, i32) = (35, SETTINGS_OPTIONS_Y, 253);
 use crate::{config::normalize_path, dialogs, startup, update};
 use std::time::{Duration, Instant};
 fn wide(s: &str) -> Vec<u16> {
@@ -92,7 +91,6 @@ enum Action {
     Guide,
     OpenMixer,
     Tips,
-    AllowAutoVolumeIncrease,
     PreferMixerVolume,
     All,
     Startup,
@@ -913,7 +911,9 @@ fn tip(a: Action, live: bool) -> &'static str {
         Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
         OpenMixer => "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
         Guide => "使い方ガイドをもう一度表示します。",
-        Bypass => "自動音量調整を一時停止します。もう一度押すと再開します。",
+        Bypass => {
+            "自動調整を一時停止します。初回計測中は一時的に下げた音量がすぐ戻ることがあります。もう一度押すと再開します。"
+        }
         Row(_) => "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
         All => {
             "除外中のゲームと再生セッションの0%固定はそのままに、対象ゲームの手動固定を解除して音量を再計算します。ゲーム別の目標音量があればそちらを優先します。"
@@ -936,9 +936,6 @@ fn tip(a: Action, live: bool) -> &'static str {
         Check => "GitHub の最新版を確認します。",
         Install => "更新内容を確認し、同意した場合のみ更新します。",
         Tips => "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
-        AllowAutoVolumeIncrease => {
-            "既定はオフ。オンにすると小さい音が続くときに少しずつ上げます。オフでも初回の一時減衰は、計測後に元の音量を超えない範囲で戻します。手動の再計測は別です。"
-        }
         PreferMixerVolume => {
             "次に開いた再生セッションの音量が100%未満なら、自動の音量調整を見送ります。手動固定、再計測、非アクティブ時の消音は使えます。"
         }
@@ -949,11 +946,15 @@ fn tip(a: Action, live: bool) -> &'static str {
         Enable if live => "選択したアプリを音量管理の対象に追加し、有効にします。",
         Enable => "選択したゲームの音量管理を有効/無効に切り替えます。",
         AddDir => "自動検出するゲームフォルダを追加します。",
-        AddIgnore => "選んだ実行ファイルと同じ名前を除外します。",
+        AddIgnore => {
+            "選んだ実行ファイルと同じ名前を除外します。初回計測中は一時的に下げた音量がすぐ戻ることがあります。"
+        }
         AutoDirs => {
             "対象フォルダや Steam などのゲームを自動検出します。オフからオンにすると再検索します。"
         }
-        Ignore => "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。",
+        Ignore => {
+            "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。初回計測中は一時的に下げた音量がすぐ戻ることがあります。"
+        }
         Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
         Set | Slider(_) => "スライダーの音量で、選択したアプリを手動固定します。",
         _ => "",
@@ -1918,10 +1919,8 @@ impl Ui {
         self.displayed_rows.clear();
         self.scrollbar = None;
         let (w, h) = (c.width, c.height);
-        let (check_x, check_y, check_width) = AUTO_INCREASE_CHECK;
         let anchors = [
             rect(35, 129, w - 480, 24),
-            rect(check_x, check_y, check_width, 30),
             rect(30, h - 95, 73, 30),
             rect(279, h - 95, 152, 30),
             rect(RULE_LEFT, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, 30),
@@ -2110,16 +2109,7 @@ impl Ui {
         };
         d.text(k + 320, y + 10, 65, state, col);
         d.check(
-            check_x,
-            check_y,
-            check_width,
-            "自動調整で音量アップを許可",
-            AllowAutoVolumeIncrease,
-            cfg.allow_auto_volume_increase,
-            true,
-        );
-        d.check(
-            295,
+            35,
             SETTINGS_OPTIONS_Y,
             190,
             "ミキサー設定を優先",
@@ -2702,7 +2692,6 @@ impl Ui {
                 | Action::Startup
                 | Action::OpenMixer
                 | Action::Tips
-                | Action::AllowAutoVolumeIncrease
                 | Action::PreferMixerVolume
                 | Action::Bypass
                 | Action::Reset(_)
@@ -2736,9 +2725,6 @@ impl Ui {
             }
             Action::Startup => return None,
             Action::Tips => Some(SettingPress::Toggle(cfg.show_tooltips)),
-            Action::AllowAutoVolumeIncrease => {
-                Some(SettingPress::Toggle(cfg.allow_auto_volume_increase))
-            }
             Action::PreferMixerVolume => {
                 Some(SettingPress::Toggle(cfg.prefer_existing_mixer_volume))
             }
@@ -3293,10 +3279,6 @@ impl Ui {
                         .unwrap_or_else(|| {
                             format!("Windows 起動時に自動起動：{}", on(self.autostart.checked()))
                         }),
-                    AllowAutoVolumeIncrease => format!(
-                        "自動調整で音量アップを許可：{}",
-                        on(cfg.allow_auto_volume_increase)
-                    ),
                     PreferMixerVolume => format!(
                         "ミキサー設定を優先：{}",
                         on(cfg.prefer_existing_mixer_volume)
@@ -3564,7 +3546,6 @@ impl Ui {
             }
             OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
             Tips => self.send(Command::ToggleTooltips),
-            AllowAutoVolumeIncrease => self.send(Command::ToggleAllowAutoVolumeIncrease),
             PreferMixerVolume => self.send(Command::TogglePreferMixerVolume),
             Check => update::check_async(),
             Install => {
@@ -5272,7 +5253,6 @@ mod tests {
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
             Action::OpenMixer,
-            Action::AllowAutoVolumeIncrease,
             Action::PreferMixerVolume,
             Action::SessionMute(true),
             Action::Enable,
@@ -5433,18 +5413,7 @@ mod tests {
                 unsafe { DestroyWindow(hwnd) };
                 continue;
             }
-            if matches!(
-                action,
-                Action::AllowAutoVolumeIncrease | Action::PreferMixerVolume
-            ) {
-                let increase = action == Action::AllowAutoVolumeIncrease;
-                let received_toggle = |command| {
-                    matches!(
-                        (increase, command),
-                        (true, Ok(Command::ToggleAllowAutoVolumeIncrease))
-                            | (false, Ok(Command::TogglePreferMixerVolume))
-                    )
-                };
+            if action == Action::PreferMixerVolume {
                 for mode in 0..5 {
                     ui.click(20, 20);
                     assert!(
@@ -5460,22 +5429,24 @@ mod tests {
                         2 => ui.key(u32::from(VK_ESCAPE), &mut None),
                         3 => {
                             let settings = &mut ui.view.as_mut().unwrap().settings;
-                            if increase {
-                                settings.allow_auto_volume_increase = true;
-                            } else {
-                                settings.prefer_existing_mixer_volume = true;
-                            }
+                            settings.prefer_existing_mixer_volume = true;
                         }
                         _ => (),
                     }
                     ui.finish_drag(if mode == 0 { 80 } else { 20 }, 20);
                     if mode == 4 {
-                        assert!(received_toggle(command_rx.try_recv()));
+                        assert!(matches!(
+                            command_rx.try_recv(),
+                            Ok(Command::TogglePreferMixerVolume)
+                        ));
                     }
                     assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
                 }
                 ui.key(u32::from(VK_RETURN), &mut None);
-                assert!(received_toggle(command_rx.try_recv()));
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(Command::TogglePreferMixerVolume)
+                ));
                 assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
                 unsafe {
                     DestroyWindow(hwnd);
