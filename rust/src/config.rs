@@ -743,14 +743,37 @@ fn migrate(data: &str) -> Result<Settings, String> {
 }
 
 pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
+    use std::io::Read;
+
     if to.try_exists().map_err(|e| e.to_string())? {
         return Err("Destination already exists".into());
     }
-    let data = fs::read_to_string(from).map_err(|e| e.to_string())?;
+    let mut source = fs::File::open(from).map_err(|e| e.to_string())?;
+    let mut data = String::new();
+    source
+        .read_to_string(&mut data)
+        .map_err(|e| e.to_string())?;
     let settings = migrate(&data)?;
     let backup = backup_path(to);
-    if backup.try_exists().map_err(|e| e.to_string())? {
-        publish(&backup, &encode(&settings)?, true, &NEXT)?;
+    match fs::File::open(&backup) {
+        Ok(existing) => {
+            #[cfg(windows)]
+            let same_file = file_identity(&source)
+                .and_then(|id| file_identity(&existing).map(|existing_id| id == existing_id));
+            #[cfg(not(windows))]
+            let same_file = fs::canonicalize(from)
+                .and_then(|source| fs::canonicalize(&backup).map(|backup| source == backup));
+            if same_file.map_err(|e| e.to_string())? {
+                return Err("Python import source is the settings backup".into());
+            }
+            drop(existing);
+            if to.try_exists().map_err(|e| e.to_string())? {
+                return Err("Destination already exists".into());
+            }
+            publish(&backup, &encode(&settings)?, true, &NEXT)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     persist(to, &settings, false)
 }
@@ -895,6 +918,27 @@ mod tests {
         assert!(load_read_only(&path).is_err());
         assert_eq!(load(&path).unwrap(), expected);
         assert_eq!(fs::read(sidecar(&path, ".corrupt")).unwrap(), truncated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn python_import_does_not_overwrite_its_source_backup() {
+        let dir = fixture_dir("gvk-import-source-backup");
+        let path = dir.join("config.json");
+        let backup = backup_path(&path);
+        let original = br#"{"games":{"a.exe":{"volume":0.2}}}"#;
+        fs::write(&backup, original).unwrap();
+        assert!(import_python(&backup, &path).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(!path.exists());
+        #[cfg(windows)]
+        {
+            let alias = dir.join("python.json");
+            fs::hard_link(&backup, &alias).unwrap();
+            assert!(import_python(&alias, &path).is_err());
+            assert_eq!(fs::read(&backup).unwrap(), original);
+            assert!(!path.exists());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
