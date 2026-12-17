@@ -43,6 +43,7 @@ pub struct SessionView {
     pub identity_verified: bool,
     pub reference_lufs: Option<f64>,
     pub session_fixed: bool,
+    pub mixer_priority: bool,
     pub session_reason: Option<String>,
     pub key: String,
     pub remeasure_block: Option<&'static str>,
@@ -1910,7 +1911,10 @@ impl Controller {
                 self.temporary.remove(&s.key);
             }
             if managed {
-                self.managed_session_seen.insert(s.key.clone());
+                // A mixer-priority skip is not the first application of a remembered level.
+                if !prefer_mixer || fixed.is_some() || pending_before.is_some() {
+                    self.managed_session_seen.insert(s.key.clone());
+                }
                 self.applied.insert(s.key.clone(), s.volume);
             } else {
                 self.applied.remove(&s.key);
@@ -2452,6 +2456,20 @@ impl Controller {
             }
             let remeasure_block = block.map(RemeasureBlock::message);
             let session_fixed = exact && self.session_override.contains_key(&s.key);
+            let mixer_priority = self.armed
+                && enabled
+                && self.cfg.level_setup_completed
+                && !self.cfg.bypass
+                && !session_fixed
+                && g.is_some_and(|g| g.manual_volume.is_none())
+                && !self.pending_undo.contains_key(&s.key)
+                && !self.pending_volume_feedback.contains_key(&s.key)
+                && !(self.remeasure.contains(&p)
+                    && self
+                        .scoped_remeasure
+                        .get(&p)
+                        .is_none_or(|(_, key, _)| *key == s.key))
+                && self.prefers_mixer_volume(&s.key);
             let session_reason = if exact && self.pending_volume_feedback.contains_key(&s.key) {
                 Some("計測完了・音量を反映中".into())
             } else if exact
@@ -2476,10 +2494,7 @@ impl Controller {
                 Some(reason.into())
             } else if session_fixed {
                 Some("この再生セッションの音量を固定".into())
-            } else if enabled
-                && self.prefers_mixer_volume(&s.key)
-                && g.is_some_and(|g| g.manual_volume.is_none())
-            {
+            } else if mixer_priority {
                 Some("Windows のミキサー設定を優先".into())
             } else {
                 None
@@ -2492,6 +2507,7 @@ impl Controller {
                     None
                 },
                 session_fixed,
+                mixer_priority,
                 session_reason,
                 remeasure_block,
                 key: s.key.clone(),
@@ -3207,6 +3223,28 @@ mod tests {
         c.session_override.insert("existing".into(), 0.4);
         c.apply(&mixer, &mut rows, &fg(), false);
         assert_eq!(rows[0].volume, 0.4);
+    }
+
+    #[test]
+    fn disabling_mixer_priority_keeps_undo_for_first_remembered_decrease() {
+        let mut c = state();
+        c.cfg.prefer_existing_mixer_volume = true;
+        let path = normalize_path(EXE);
+        let game = c.cfg.games.get_mut(&path).unwrap();
+        game.fixed_volume = Some(0.3);
+        game.measured_lufs = Some(-20.);
+        let mixer = Mock::default();
+        let mut rows = [session("existing", false)];
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.8);
+        assert!(c.view(&rows, &fg()).sessions[0].mixer_priority);
+        c.change(Command::TogglePreferMixerVolume, &rows);
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.3);
+        assert!(!c.view(&rows, &fg()).sessions[0].mixer_priority);
+        assert!(c.session_undo(&rows[0], &path));
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.8);
     }
 
     #[test]

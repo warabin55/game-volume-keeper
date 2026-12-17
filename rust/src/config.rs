@@ -334,21 +334,34 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 fn read_settings(path: &Path, recover: bool) -> Result<Settings, String> {
-    let data = match fs::read_to_string(path) {
+    let data = match fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return decode_settings(serde_json::json!({}));
         }
         Err(e) => return Err(e.to_string()),
     };
-    let original = match parse(&data) {
-        Ok(settings) => return Ok(settings),
-        Err(e) if !recover => return Err(e),
-        Err(e) => e,
+    let (text, original, incomplete_utf8) = match std::str::from_utf8(&data) {
+        Ok(text) => match parse(text) {
+            Ok(settings) => return Ok(settings),
+            Err(e) if !recover => return Err(e),
+            Err(e) => (text, e, false),
+        },
+        Err(e) if recover && e.error_len().is_none() => (
+            std::str::from_utf8(&data[..e.valid_up_to()]).expect("valid UTF-8 prefix"),
+            e.to_string(),
+            true,
+        ),
+        Err(e) => return Err(e.to_string()),
     };
-    // Only a truncated object or an empty file. Never roll back an unfamiliar
-    // schema, duplicate keys, explicit Python imports or access errors.
-    let text = data.trim_start_matches('\u{feff}').trim_start();
+    // Recover only an empty file or a truncated object. An incomplete UTF-8
+    // tail must occur within a JSON string, not after an otherwise complete value.
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if incomplete_utf8
+        && !serde_json::from_str::<UniqueJson>(&format!("{text}x")).is_err_and(|e| e.is_eof())
+    {
+        return Err(original);
+    }
     if !(text.is_empty() || text.starts_with('{'))
         || !serde_json::from_str::<UniqueJson>(text).is_err_and(|e| e.is_eof())
     {
@@ -365,49 +378,89 @@ fn read_settings(path: &Path, recover: bool) -> Result<Settings, String> {
         return Err(format!("{original}; incomplete settings backup"));
     }
     let recovered = parse(&previous)?;
-    // Keep the original intact even if publishing the replacement fails.
-    // Never overwrite an earlier incident. Stage and sync before checking
-    // the original, minimizing the window for edits outside GVK's lock.
-    publish_checked(path, previous.as_bytes(), true, &NEXT, || {
-        let evidence = sidecar(path, ".corrupt");
-        fs::hard_link(path, &evidence)?;
-        verify_original(path, &evidence, &data)
+    restore_settings(path, &data, previous.as_bytes(), |tmp, path| {
+        fs::rename(tmp, path)
     })
     .map_err(|e| format!("{original}; cannot safely restore settings: {e}"))?;
     Ok(recovered)
 }
 
-fn verify_original(path: &Path, evidence: &Path, expected: &str) -> std::io::Result<()> {
-    let changed = || std::io::Error::other("Settings changed during recovery");
-    if fs::read_to_string(evidence)? != expected || fs::read_to_string(path)? != expected {
-        return Err(changed());
-    }
+fn restore_settings(
+    path: &Path,
+    original: &[u8],
+    recovered: &[u8],
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let id = |file: &fs::File| {
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: the handle is borrowed from a live File, and info
-            // is valid writable storage for the duration of the call.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(std::io::Error::last_os_error());
+    let original_file = fs::File::open(path).map_err(|e| e.to_string())?;
+    publish_checked(
+        path,
+        recovered,
+        true,
+        &NEXT,
+        || {
+            let verify = || {
+                let changed = || std::io::Error::other("Settings changed during recovery");
+                if fs::read(path)? != original {
+                    return Err(changed());
+                }
+                #[cfg(windows)]
+                if file_identity(&original_file)? != file_identity(&fs::File::open(path)?)? {
+                    return Err(changed());
+                }
+                Ok(())
+            };
+            verify()?;
+            // Evidence is a separate, complete snapshot, not another name for
+            // the live file. A failed replacement cannot poison future attempts.
+            for n in 0..1000 {
+                let suffix = if n == 0 {
+                    ".corrupt".to_owned()
+                } else {
+                    format!(".corrupt.{n}")
+                };
+                let evidence = sidecar(path, &suffix);
+                match fs::read(&evidence) {
+                    Ok(bytes) if bytes == original => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        publish(&evidence, original, false, &NEXT)
+                            .map_err(std::io::Error::other)?;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                if n == 999 {
+                    return Err(std::io::Error::other(
+                        "Too many settings recovery snapshots",
+                    ));
+                }
             }
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        let preserved = fs::File::open(evidence)?;
-        let current = fs::File::open(path)?;
-        if id(&preserved)? != id(&current)? {
-            return Err(changed());
-        }
+            verify()?;
+            #[cfg(windows)]
+            drop(original_file);
+            Ok(())
+        },
+        rename,
+    )
+}
+
+#[cfg(windows)]
+fn file_identity(file: &fs::File) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed File handle is live and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -454,7 +507,14 @@ fn persist_numbered(
 }
 
 fn publish(path: &Path, bytes: &[u8], replace: bool, next: &AtomicU64) -> Result<(), String> {
-    publish_checked(path, bytes, replace, next, || Ok(()))
+    publish_checked(
+        path,
+        bytes,
+        replace,
+        next,
+        || Ok(()),
+        |tmp, path| fs::rename(tmp, path),
+    )
 }
 
 fn publish_checked(
@@ -463,6 +523,7 @@ fn publish_checked(
     replace: bool,
     next: &AtomicU64,
     before_commit: impl FnOnce() -> std::io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing configuration directory")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -475,7 +536,7 @@ fn publish_checked(
         // Both operations publish the complete file in one step. Hard-link creation
         // fails if a racing import or application has created the destination.
         if replace {
-            fs::rename(&tmp, path)
+            rename(&tmp, path)
         } else {
             fs::hard_link(&tmp, path)
         }
@@ -686,7 +747,12 @@ pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
         return Err("Destination already exists".into());
     }
     let data = fs::read_to_string(from).map_err(|e| e.to_string())?;
-    persist(to, &migrate(&data)?, false)
+    let settings = migrate(&data)?;
+    let backup = backup_path(to);
+    if backup.try_exists().map_err(|e| e.to_string())? {
+        publish(&backup, &encode(&settings)?, true, &NEXT)?;
+    }
+    persist(to, &settings, false)
 }
 
 #[cfg(test)]
@@ -783,26 +849,71 @@ mod tests {
         assert_eq!(load(&path).unwrap(), old);
         assert_eq!(load(&path).unwrap(), old);
         fs::write(&path, "").unwrap();
-        assert!(load(&path).is_err());
+        assert_eq!(load(&path).unwrap(), old);
         assert_eq!(
             fs::read_to_string(sidecar(&path, ".corrupt")).unwrap(),
             damaged
         );
-        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read(sidecar(&path, ".corrupt.1")).unwrap(), b"");
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
-    fn recovery_rejects_replaced_file_even_with_identical_bytes() {
-        let dir = fixture_dir("gvk-recovery-identity");
+    fn recovery_can_retry_after_failed_replace_without_losing_evidence() {
+        let dir = fixture_dir("gvk-recovery-retry");
         let path = dir.join("config.json");
         let evidence = sidecar(&path, ".corrupt");
+        let restored = encode(&Settings::default()).unwrap();
         fs::write(&path, "{").unwrap();
-        fs::hard_link(&path, &evidence).unwrap();
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, "{").unwrap();
-        assert!(verify_original(&path, &evidence, "{").is_err());
+        assert!(
+            restore_settings(&path, b"{", &restored, |_, _| {
+                Err(std::io::Error::other("injected replacement failure"))
+            })
+            .is_err()
+        );
+        fs::write(&path, b"{  ").unwrap();
+        assert_eq!(fs::read(&evidence).unwrap(), b"{");
+        restore_settings(&path, b"{  ", &restored, |tmp, path| fs::rename(tmp, path)).unwrap();
+        assert_eq!(fs::read(&evidence).unwrap(), b"{");
+        assert_eq!(fs::read(sidecar(&path, ".corrupt.1")).unwrap(), b"{  ");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_accepts_incomplete_final_utf8_only_inside_string() {
+        let dir = fixture_dir("gvk-recovery-utf8");
+        let path = dir.join("config.json");
+        let expected = Settings::default();
+        fs::write(backup_path(&path), encode(&expected).unwrap()).unwrap();
+        for invalid in [b"{\xff".as_slice(), b"{}\xe3", b"{\xe3"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        let truncated = b"{\"name\":\"\xe3\x81";
+        fs::write(&path, truncated).unwrap();
+        assert!(load_read_only(&path).is_err());
+        assert_eq!(load(&path).unwrap(), expected);
+        assert_eq!(fs::read(sidecar(&path, ".corrupt")).unwrap(), truncated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn python_import_does_not_revive_previous_installation_backup() {
+        let dir = fixture_dir("gvk-import-backup");
+        let source = dir.join("python.json");
+        let path = dir.join("config.json");
+        let previous = Settings {
+            target_lufs: -40.,
+            ..Settings::default()
+        };
+        fs::write(backup_path(&path), encode(&previous).unwrap()).unwrap();
+        fs::write(&source, br#"{"games":{"a.exe":{"volume":0.2}}}"#).unwrap();
+        import_python(&source, &path).unwrap();
+        let imported = load(&path).unwrap();
+        assert_ne!(previous, imported);
+        fs::write(&path, b"").unwrap();
+        assert_eq!(load(&path).unwrap(), imported);
         fs::remove_dir_all(dir).unwrap();
     }
 

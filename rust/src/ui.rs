@@ -1672,6 +1672,8 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
             "個別固定".into()
         } else if g.is_some_and(|g| g.manual_volume.is_some()) {
             "手動固定".into()
+        } else if session.is_some_and(|s| s.mixer_priority) {
+            "ミキサー優先".into()
         } else if vol.is_some() {
             "自動固定".into()
         } else {
@@ -6979,6 +6981,58 @@ mod tests {
         assert_eq!(remembered[0].key, path);
         assert_eq!(remembered[0].volume, 20);
         assert_eq!(remembered[0].cells.len(), 8);
+    }
+
+    #[test]
+    fn live_rows_show_mixer_priority_without_changing_remembered_state() {
+        let mut v = View::default();
+        let path = normalize_path(r"C:\Games\Example.exe");
+        v.settings.games.insert(
+            path.clone(),
+            crate::config::GameSettings {
+                enabled: true,
+                fixed_volume: Some(0.3),
+                ..Default::default()
+            },
+        );
+        for (key, mixer_priority, volume) in [("preferred", true, 0.8), ("normal", false, 1.)] {
+            v.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                enabled: true,
+                active: true,
+                key: key.into(),
+                exe_path: path.clone(),
+                mixer_priority,
+                volume,
+                ..Default::default()
+            });
+        }
+        let states = |view: &View| {
+            let rows = entries(view, 0);
+            let preferred = rows.iter().find(|r| r.key == "preferred").unwrap();
+            let normal = rows.iter().find(|r| r.key == "normal").unwrap();
+            (preferred.cells[1].clone(), normal.cells[1].clone())
+        };
+        assert_eq!(states(&v), ("ミキサー優先".into(), "自動固定".into()));
+        assert_eq!(entries(&v, 1)[0].cells[4], "自動固定");
+        v.settings.games.get_mut(&path).unwrap().fixed_volume = None;
+        assert_eq!(states(&v), ("ミキサー優先".into(), "待機中".into()));
+        v.sessions[0].session_fixed = true;
+        assert_eq!(states(&v).0, "個別固定");
+        v.sessions[0].session_fixed = false;
+        v.sessions[0].muted = true;
+        assert_eq!(states(&v).0, "ミュート");
+        v.sessions[0].muted = false;
+        v.measurement_session_keys
+            .insert(path.clone(), "preferred".into());
+        v.overlay = Some(crate::engine::OverlayView {
+            exe_path: path,
+            samples: 12,
+            total: 60,
+            remeasuring: true,
+            ..Default::default()
+        });
+        assert!(states(&v).0.starts_with("再計測中"));
     }
 
     #[test]
