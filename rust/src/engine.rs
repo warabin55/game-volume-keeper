@@ -328,6 +328,7 @@ struct InitialJob {
     minute: MinuteEstimator,
     last_rise: Option<(Instant, usize)>,
     pending_finish: Option<StartStep>,
+    last_settling_drop: Option<Instant>,
 }
 impl InitialJob {
     fn new(key: String, now: Instant, total: usize) -> Self {
@@ -338,8 +339,78 @@ impl InitialJob {
             minute: MinuteEstimator::new(total),
             last_rise: None,
             pending_finish: None,
+            last_settling_drop: None,
         }
     }
+    fn candidate(&mut self, poll: InitialPoll<'_>) -> Option<StartStep> {
+        if let Some(step) = self
+            .pending_finish
+            .filter(|step| same_mixer_volume(step.volume, poll.current))
+        {
+            return Some(step);
+        }
+        if !poll.started {
+            // Do not accumulate any evidence until our initial write succeeded
+            // (or the floor made it a no-op) and the exact lease is live.
+            return Some(StartStep {
+                volume: poll
+                    .current
+                    .min((poll.current * INITIAL_FACTOR).max(poll.floor)),
+                completed: None,
+            });
+        }
+        let audible =
+            self.minute.sample_count() + poll.hops.iter().filter(|hop| hop.audible).count();
+        let release_allowed = audible >= 20
+            && poll.raw_audible
+            && self.last_rise.is_none_or(|(at, count)| {
+                poll.now.saturating_duration_since(at) >= Duration::from_secs(1)
+                    && audible.saturating_sub(count) >= 10
+            });
+        let was_complete = self.minute.complete();
+        let step = initial_step(
+            &mut self.minute,
+            poll.hops,
+            poll.current,
+            poll.original,
+            poll.target,
+            poll.floor,
+            (poll.unsettled, release_allowed),
+        );
+        if !was_complete && self.minute.complete() {
+            // The configured audible evidence is frozen now. Even at the
+            // 1% floor, 20 paced steps span 4.5 seconds plus polling time.
+            self.deadline = poll.now + Duration::from_secs(8);
+        }
+        let step = step?;
+        if self.minute.complete()
+            && step.volume < poll.current
+            && !same_mixer_volume(step.volume, poll.current)
+        {
+            if self.last_settling_drop.is_some_and(|at| {
+                poll.now.saturating_duration_since(at) < Duration::from_millis(225)
+            }) {
+                return None;
+            }
+            self.last_settling_drop = Some(poll.now);
+        }
+        if step.volume > poll.current {
+            self.last_rise = Some((poll.now, self.minute.sample_count()));
+        }
+        Some(step)
+    }
+}
+
+struct InitialPoll<'a> {
+    now: Instant,
+    started: bool,
+    hops: &'a [LoudnessHop],
+    raw_audible: bool,
+    unsettled: f64,
+    current: f32,
+    original: f32,
+    target: f64,
+    floor: f32,
 }
 
 struct Stream {
@@ -576,7 +647,7 @@ fn initial_step(
         // Use only the frozen evidence for final attenuation. If the latest
         // audio doesn't make a release safe, confirm and keep today's value.
         let volume = if final_goal <= current {
-            final_goal
+            final_goal.max(current * 0.794_328_2) // at most -2 dB per settling step
         } else {
             let release = final_goal.min(current * 1.059_253_7);
             if last_audible && release_allowed && release <= safe {
@@ -587,7 +658,8 @@ fn initial_step(
         };
         return Some(StartStep {
             volume,
-            completed: Some(reference),
+            completed: (final_goal >= current || same_mixer_volume(volume, final_goal))
+                .then_some(reference),
         });
     }
     if !last_audible {
@@ -2636,44 +2708,17 @@ impl Controller {
                     .initial_jobs
                     .entry(p.clone())
                     .or_insert_with(|| InitialJob::new(s.key.clone(), now, st.total));
-                let step = if let Some(candidate) = job
-                    .pending_finish
-                    .filter(|candidate| same_mixer_volume(candidate.volume, s.volume))
-                {
-                    Some(candidate)
-                } else if starting {
-                    let audible =
-                        job.minute.sample_count() + hops.iter().filter(|h| h.audible).count();
-                    let release_allowed = audible >= 20
-                        && st.meter.recent_audible()
-                        && job.last_rise.is_none_or(|(at, count)| {
-                            now.saturating_duration_since(at) >= Duration::from_secs(1)
-                                && audible.saturating_sub(count) >= 10
-                        });
-                    initial_step(
-                        &mut job.minute,
-                        hops,
-                        s.volume,
-                        original,
-                        target,
-                        self.cfg.min_volume,
-                        (st.meter.unsettled_lufs(), release_allowed),
-                    )
-                } else {
-                    for &hop in hops {
-                        job.minute.push(hop);
-                    }
-                    Some(StartStep {
-                        volume: s
-                            .volume
-                            .min((s.volume * INITIAL_FACTOR).max(self.cfg.min_volume)),
-                        completed: None,
-                    })
-                };
-                if let Some(step) = step {
-                    if step.volume > s.volume {
-                        job.last_rise = Some((now, job.minute.sample_count()));
-                    }
+                if let Some(step) = job.candidate(InitialPoll {
+                    now,
+                    started: starting,
+                    hops,
+                    raw_audible: fresh && st.meter.recent_audible(),
+                    unsettled: st.meter.unsettled_lufs(),
+                    current: s.volume,
+                    original,
+                    target,
+                    floor: self.cfg.min_volume,
+                }) {
                     steps.push((index, p, step, st.captured_at));
                 }
                 continue;
@@ -3770,16 +3815,140 @@ mod tests {
             volume: 0.2,
             completed: Some(-15.),
         };
+        c.initial_jobs.insert(
+            path.clone(),
+            InitialJob::new(ss[0].key.clone(), Instant::now(), 600),
+        );
         m.fail_confirmation_once.set(true);
         c.apply_start(&m, &mut ss[0], path.clone(), candidate, None);
         assert!(c.cfg.games[&path].fixed_volume.is_none());
         assert_eq!(ss[0].volume, 0.2);
         assert!(c.temporary.contains_key(&ss[0].key));
         let writes = m.volumes.borrow().len();
-        c.apply_start(&m, &mut ss[0], path.clone(), candidate, None);
+        let retry = c
+            .initial_jobs
+            .get_mut(&path)
+            .unwrap()
+            .candidate(InitialPoll {
+                now: Instant::now(),
+                started: true,
+                hops: &[],
+                raw_audible: false,
+                unsettled: f64::NEG_INFINITY,
+                current: ss[0].volume,
+                original: 0.8,
+                target: -30.,
+                floor: 0.01,
+            })
+            .unwrap();
+        assert_eq!(retry.volume, candidate.volume);
+        c.apply_start(&m, &mut ss[0], path.clone(), retry, None);
         assert_eq!(m.volumes.borrow().len(), writes);
         assert_eq!(c.cfg.games[&path].fixed_volume, Some(0.2));
         assert!(!c.temporary.contains_key(&ss[0].key));
+    }
+
+    #[test]
+    fn repeated_seed_failures_never_advance_initial_measurement() {
+        let mut c = state();
+        let m = Mock::default();
+        let mut row = session("a", false);
+        let path = normalize_path(EXE);
+        let now = Instant::now();
+        c.initial_jobs
+            .insert(path.clone(), InitialJob::new(row.key.clone(), now, 150));
+        let heard = LoudnessHop {
+            momentary_lufs: Some(-42.),
+            audible: true,
+        };
+        for _ in 0..160 {
+            let started = c.has_owned_guard(&path, Some(&row.key));
+            let step = c
+                .initial_jobs
+                .get_mut(&path)
+                .unwrap()
+                .candidate(InitialPoll {
+                    now,
+                    started,
+                    hops: &[heard],
+                    raw_audible: true,
+                    unsettled: f64::NEG_INFINITY,
+                    current: row.volume,
+                    original: 0.8,
+                    target: -30.,
+                    floor: 0.01,
+                })
+                .unwrap();
+            m.fail_volume_once.set(true);
+            c.apply_start(&m, &mut row, path.clone(), step, Some(now));
+        }
+        assert_eq!(c.initial_jobs[&path].minute.sample_count(), 0);
+        assert!(!c.has_owned_guard(&path, Some(&row.key)));
+        let hops = [heard];
+        let poll = |started, current| InitialPoll {
+            now,
+            started,
+            hops: &hops,
+            raw_audible: true,
+            unsettled: f64::NEG_INFINITY,
+            current,
+            original: 0.8,
+            target: -30.,
+            floor: 0.01,
+        };
+        let step = c
+            .initial_jobs
+            .get_mut(&path)
+            .unwrap()
+            .candidate(poll(false, row.volume))
+            .unwrap();
+        c.apply_start(&m, &mut row, path.clone(), step, Some(now));
+        assert!(c.has_owned_guard(&path, Some(&row.key)));
+        let job = c.initial_jobs.get_mut(&path).unwrap();
+        assert_eq!(job.minute.sample_count(), 0);
+        job.candidate(poll(true, row.volume));
+        assert_eq!(job.minute.sample_count(), 1);
+    }
+
+    #[test]
+    fn late_peak_can_lower_the_frozen_goal_only_in_paced_steps() {
+        let now = Instant::now();
+        let mut job = InitialJob::new("a".into(), now, 150);
+        for _ in 0..149 {
+            job.minute.push(LoudnessHop {
+                momentary_lufs: Some(-40.),
+                audible: true,
+            });
+        }
+        let last = LoudnessHop {
+            momentary_lufs: Some(-4.),
+            audible: true,
+        };
+        let poll = |now, hops, current| InitialPoll {
+            now,
+            started: true,
+            hops,
+            raw_audible: true,
+            unsettled: f64::NEG_INFINITY,
+            current,
+            original: 0.8,
+            target: -40.,
+            floor: 0.01,
+        };
+        let first = job
+            .candidate(poll(now, std::slice::from_ref(&last), 0.8))
+            .unwrap();
+        assert!(job.minute.complete() && first.completed.is_none());
+        assert!((first.volume / 0.8 - 0.794_328_2).abs() < 0.0001);
+        assert!(
+            job.candidate(poll(now + Duration::from_millis(150), &[], first.volume))
+                .is_none()
+        );
+        let next = job
+            .candidate(poll(now + Duration::from_millis(225), &[], first.volume))
+            .unwrap();
+        assert!(next.volume < first.volume && next.volume >= first.volume * 0.794_328_2);
+        assert_eq!(job.minute.sample_count(), 150);
     }
 
     #[test]
