@@ -936,7 +936,7 @@ fn tip(a: Action, live: bool) -> &'static str {
         Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
         OpenMixer => "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
         InitialDuration(_) => {
-            "初回の自動計測に必要な有音時間を変更します。次の初回計測から適用します。"
+            "初回の自動計測と手動の再計測に使う有音時間を変更します。変更は次の計測から適用します。"
         }
         Guide => "使い方ガイドをもう一度表示します。",
         Bypass => {
@@ -954,7 +954,9 @@ fn tip(a: Action, live: bool) -> &'static str {
         }
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
         Undo => "直前の自動調整前の音量に戻します。",
-        Measure => "選択したアプリの音量を測り直します。",
+        Measure => {
+            "選択したアプリの音量を少しずつ調整しながら測り直します。完了までは記憶音量を変えません。"
+        }
         Reference if live => {
             "選択した操作可能な再生セッションのうち、一覧で先頭の 1 件の計測値と現在音量を使って、全体の目標音量を設定します。"
         }
@@ -2151,7 +2153,7 @@ impl Ui {
         );
         let duration_y = SETTINGS_OPTIONS_Y;
         let count = cfg.initial_sample_count;
-        d.text(230, duration_y, 118, "初回計測（有音）", FG);
+        d.text(230, duration_y, 118, "計測時間（有音）", FG);
         d.btn(
             354,
             duration_y,
@@ -3342,7 +3344,7 @@ impl Ui {
                         on(cfg.prefer_existing_mixer_volume)
                     ),
                     InitialDuration(increase) => format!(
-                        "初回計測の有音時間：{}。{}",
+                        "計測の有音時間：{}。{}",
                         initial_duration_text(cfg.initial_sample_count),
                         if increase {
                             "延ばす"

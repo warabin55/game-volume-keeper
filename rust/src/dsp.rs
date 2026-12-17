@@ -325,112 +325,18 @@ pub fn gain_for_target(measured: f64, target: f64, floor: f32) -> f32 {
     (10f64.powf((target - measured).min(0.) / 20.) as f32).max(floor.max(0.01))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CalibrationResult {
-    pub volume: f32,
-    pub measured_lufs: f64,
-}
-
-#[derive(Debug)]
-pub struct SessionCalibrator {
-    target: f64,
-    required: usize,
-    floor: f32,
-    levels: Vec<f64>,
-    loud_run: Vec<f64>,
-    guarded: bool,
-}
-
-impl SessionCalibrator {
-    pub fn new(target: f64, measure_samples: usize, min_volume: f32) -> Self {
-        Self {
-            target,
-            required: measure_samples.max(10),
-            floor: min_volume.max(0.01),
-            levels: Vec::new(),
-            loud_run: Vec::new(),
-            guarded: false,
-        }
-    }
-
-    pub fn sample_count(&self) -> usize {
-        self.levels.len()
-    }
-
-    fn result(&self, levels: &[f64]) -> Option<CalibrationResult> {
-        // Calibrate to the loudest audible 400 ms window, not the average
-        // across playback or the amplitude of one individual sample.
-        let measured_lufs = levels
-            .iter()
-            .copied()
-            .filter(|level| level.is_finite() && *level > ABSOLUTE_GATE)
-            .reduce(f64::max)?;
-        Some(CalibrationResult {
-            volume: gain_for_target(measured_lufs, self.target, self.floor),
-            measured_lufs,
-        })
-    }
-
-    /// Returns (temporary guard volume, completed calibration). A guard
-    /// never changes the baseline. Ongoing automatic monitoring only decreases.
-    pub fn feed(
-        &mut self,
-        lufs: f64,
-        volume: f32,
-        monitoring: bool,
-    ) -> (Option<f32>, Option<CalibrationResult>) {
-        let audible = lufs
-            + if volume > 1e-6 {
-                20. * f64::from(volume).log10()
-            } else {
-                -80.
-            };
-        let margin = if monitoring { 3. } else { 6. };
-        if lufs.is_finite() && audible > self.target + margin {
-            self.loud_run.push(lufs);
-        } else {
-            self.loud_run.clear();
-        }
-        if monitoring {
-            if self.loud_run.len() >= 30 {
-                let result = self.result(&self.loud_run).filter(|r| r.volume < volume);
-                self.loud_run.clear();
-                return (None, result);
-            }
-        } else if lufs.is_finite() && lufs > ABSOLUTE_GATE {
-            if self.levels.len() < self.required {
-                self.levels.push(lufs);
-            }
-            if self.levels.len() >= self.required {
-                self.loud_run.clear();
-                return (None, self.result(&self.levels));
-            }
-            if self.loud_run.len() >= 3 && !self.guarded {
-                self.guarded = true;
-                let guard = (volume * 10f32.powf(-3. / 20.)).max(self.floor);
-                return ((guard < volume).then_some(guard), None);
-            }
-        }
-        (None, None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
 
     #[test]
-    fn typed_floor_drives_gain_and_stream_calibration() {
+    fn gain_respects_user_floor_and_never_boosts() {
         for floor in [0.005, 0.2] {
             assert_eq!(gain_for_target(0., -60., floor), floor.max(0.01));
-            let mut cal = SessionCalibrator::new(-60., 10, floor);
-            let mut result = None;
-            for _ in 0..10 {
-                result = cal.feed(0., 1., false).1;
-            }
-            assert_eq!(result.unwrap().volume, floor.max(0.01));
         }
+        assert_eq!(gain_for_target(5., -60., 0.01), 0.01);
+        assert_eq!(gain_for_target(-50., -34.5, 0.01), 1.);
     }
 
     #[test]
@@ -499,55 +405,6 @@ mod tests {
         assert_eq!(integrated_lufs(&[-75., -70., f64::NEG_INFINITY]), None);
         assert!((integrated_lufs(&[-18., -38., -80.]).unwrap() + 18.).abs() < 1e-9);
         assert!((integrated_lufs(&[-20., -26.]).unwrap() + 22.04).abs() < 0.01);
-    }
-
-    #[test]
-    fn calibration_uses_a_single_loud_window_and_ignores_silence() {
-        let mut c = SessionCalibrator::new(-30., 10, 0.01);
-        for level in [f64::NEG_INFINITY, f64::NAN, -80., -70.] {
-            assert!(c.feed(level, 1., false).1.is_none());
-        }
-        assert_eq!(c.sample_count(), 0);
-        for _ in 0..8 {
-            assert!(c.feed(-42., 1., false).1.is_none());
-        }
-        assert!(c.feed(-12., 1., false).1.is_none());
-        let result = c.feed(-42., 1., false).1.unwrap();
-        assert_eq!(result.measured_lufs, -12.);
-        assert!((result.volume - 10f32.powf(-18. / 20.)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn ongoing_monitor_never_raises_for_sustained_quiet_sound() {
-        let mut cal = SessionCalibrator::new(-30., 10, 0.01);
-        for _ in 0..200 {
-            assert_eq!(cal.feed(-43., 0.2, true), (None, None));
-        }
-    }
-
-    #[test]
-    fn guard_then_monitor() {
-        assert_eq!(gain_for_target(5., -60., 0.01), 0.01);
-        assert_eq!(gain_for_target(-50., -34.5, 0.01), 1.);
-        let mut cal = SessionCalibrator::new(-30., 10, 0.005);
-        for level in [-70., -12., -12.] {
-            assert_eq!(cal.feed(level, 1., false), (None, None));
-        }
-        assert_eq!(cal.sample_count(), 2);
-        let guard = cal.feed(-12., 1., false).0.unwrap();
-        assert!((guard - 0.707946).abs() < 1e-6);
-        for _ in 0..6 {
-            assert_eq!(cal.feed(-12., guard, false), (None, None));
-        }
-        let base = cal.feed(-12., guard, false).1.unwrap().volume;
-        for level in [-6.; 29].into_iter().chain([-12.]).chain([-6.; 29]) {
-            assert_eq!(cal.feed(level, base, true), (None, None));
-        }
-        let lower = cal.feed(-6., base, true).1.unwrap();
-        assert!((lower.volume - 10f32.powf(-24. / 20.)).abs() < 1e-6);
-        for _ in 0..60 {
-            assert_eq!(cal.feed(-40., lower.volume, true), (None, None));
-        }
     }
 }
 
