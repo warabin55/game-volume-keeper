@@ -113,3 +113,84 @@ jobs:
             notes=$(printf '%s\n\n%s' '自動更新用の移行版です。v0.3.3以前からは、この版を経由して最新版に更新できます。' "$notes")
           fi
           gh release create "$TAG" "${assets[@]}" "${flags[@]}" --title "$TAG" --notes "$notes"
+
+  dispatch-private-sync:
+    name: Dispatch private Rust sync
+    needs: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'warabin55/game-volume-keeper'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # No checkout or public artifact execution in the job that uses the App key.
+      - name: Check published release and dispatch configuration
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ vars.PRIVATE_SYNC_REPOSITORY }}
+          APP_CLIENT_ID: ${{ vars.PRIVATE_SYNC_APP_CLIENT_ID }}
+          APP_CONFIGURED: ${{ secrets.PRIVATE_SYNC_APP_PRIVATE_KEY != '' }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [[ "$(printf '%s\n' v0.3.10 "$tag" | LC_ALL=C sort -V | tail -n 1)" != "$tag" ]]; then
+            echo 'Private Rust sync skipped: tag is not an eligible stable release.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          if [[ "$latest" != "$tag" ]]; then
+            echo 'Private Rust sync skipped: this release is not the current public Latest.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo '::error::Invalid release commit SHA.'
+            exit 1
+          fi
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
+          kind=$(jq -er '.object.type' <<< "$ref")
+          sha=$(jq -er '.object.sha' <<< "$ref")
+          if [[ "$kind" == tag ]]; then
+            obj=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha")
+            kind=$(jq -er '.object.type' <<< "$obj")
+            sha=$(jq -er '.object.sha' <<< "$obj")
+          fi
+          if [[ "$kind" != commit || "$sha" != "$GITHUB_SHA" ]]; then
+            echo '::error::The published tag no longer resolves to the verified release commit.'
+            exit 1
+          fi
+          if [[ -z "$APP_CLIENT_ID" || -z "$TARGET_REPOSITORY" || "$APP_CONFIGURED" != true ]]; then
+            echo '::notice::Private Rust dispatch is not configured. The private scheduled sync is the fallback.'
+            echo 'Private Rust dispatch is not configured. The private scheduled sync is the fallback.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ || "${TARGET_REPOSITORY,,}" == "${GITHUB_REPOSITORY,,}" ]]; then
+            echo '::error::Invalid private sync repository configuration.'
+            exit 1
+          fi
+          {
+            printf 'owner=%s\n' "${TARGET_REPOSITORY%%/*}"
+            printf 'repository=%s\n' "${TARGET_REPOSITORY#*/}"
+            printf 'eligible=true\n'
+          } >> "$GITHUB_OUTPUT"
+      - name: Mint Actions-only token for the private repository
+        if: steps.gate.outputs.eligible == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PRIVATE_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_SYNC_APP_PRIVATE_KEY }}
+          owner: ${{ steps.gate.outputs.owner }}
+          repositories: ${{ steps.gate.outputs.repository }}
+          permission-actions: write
+      - name: Request private build and release
+        if: steps.gate.outputs.eligible == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TARGET_REPOSITORY: ${{ vars.PRIVATE_SYNC_REPOSITORY }}
+        run: |
+          jq -cn --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" \
+            '{ref:"main",inputs:{publish:true,public_tag:$tag,public_sha:$sha}}' \
+            | gh api --method POST "repos/$TARGET_REPOSITORY/actions/workflows/upstream-sync.yml/dispatches" --input - --silent
+          echo 'Private Rust workflow dispatch accepted. Private CI and release checks still apply.' >> "$GITHUB_STEP_SUMMARY"
