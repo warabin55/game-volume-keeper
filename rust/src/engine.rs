@@ -344,7 +344,7 @@ impl InitialJob {
             verified_settle_mute_at: None,
         }
     }
-    fn pause_settling_for_explicit_mute(&mut self, now: Instant, verified_muted: bool) {
+    fn pause_settling_for_mute(&mut self, now: Instant, verified_muted: bool) {
         if self.minute.complete() && verified_muted {
             // Count only intervals bounded by two verified observations.
             // An unknown/missing/replaced source cannot extend the deadline.
@@ -2563,7 +2563,6 @@ impl Controller {
                 s.active
                     && s.muted
                     && controllable(s)
-                    && !self.mutes.owns(s)
                     && !self.uncertain_capture(s.pid)
                     && !self.has_other_active_output(s, ss)
                     && self
@@ -2574,7 +2573,7 @@ impl Controller {
             .map(|s| s.key.as_str())
             .collect();
         for job in self.initial_jobs.values_mut() {
-            job.pause_settling_for_explicit_mute(now, verified_muted.contains(job.key.as_str()));
+            job.pause_settling_for_mute(now, verified_muted.contains(job.key.as_str()));
         }
         let expired: Vec<_> = self
             .initial_jobs
@@ -4151,48 +4150,55 @@ mod tests {
     }
 
     #[test]
-    fn settling_deadline_only_pauses_between_verified_explicit_mute_observations() {
+    fn settling_deadline_only_pauses_between_verified_mute_observations() {
         let start = Instant::now();
         let mut job = InitialJob::new("a".into(), start, 150);
         let hop = LoudnessHop {
             momentary_lufs: Some(-30.),
             audible: true,
         };
-        job.pause_settling_for_explicit_mute(start, true);
+        job.pause_settling_for_mute(start, true);
         assert!(job.verified_settle_mute_at.is_none());
         for _ in 0..150 {
             job.minute.push(hop);
         }
         job.deadline = start + Duration::from_secs(8);
-        job.pause_settling_for_explicit_mute(start + Duration::from_secs(1), true);
-        job.pause_settling_for_explicit_mute(start + Duration::from_secs(11), true);
+        job.pause_settling_for_mute(start + Duration::from_secs(1), true);
+        job.pause_settling_for_mute(start + Duration::from_secs(11), true);
         assert_eq!(job.deadline, start + Duration::from_secs(18));
-        job.pause_settling_for_explicit_mute(start + Duration::from_secs(16), false);
+        job.pause_settling_for_mute(start + Duration::from_secs(16), false);
         assert_eq!(job.deadline, start + Duration::from_secs(18));
         assert!(job.verified_settle_mute_at.is_none());
     }
 
     #[test]
-    fn expired_settle_waits_only_for_same_active_explicitly_muted_session() {
-        let (mut c, m, mut ss, path) = trimmed();
-        let now = Instant::now();
-        let mut job = InitialJob::new(ss[0].key.clone(), now, 150);
-        for _ in 0..150 {
-            job.minute.push(LoudnessHop {
-                momentary_lufs: Some(-30.),
-                audible: true,
-            });
+    fn expired_settle_waits_for_same_active_session_with_manual_or_automatic_mute() {
+        for owned in [false, true] {
+            let (mut c, m, mut ss, path) = trimmed();
+            let now = Instant::now();
+            let mut job = InitialJob::new(ss[0].key.clone(), now, 150);
+            for _ in 0..150 {
+                job.minute.push(LoudnessHop {
+                    momentary_lufs: Some(-30.),
+                    audible: true,
+                });
+            }
+            job.deadline = now;
+            c.initial_jobs.insert(path.clone(), job);
+            if owned {
+                c.mutes.apply(&m, &mut ss[0], true).unwrap();
+                assert!(c.mutes.owns(&ss[0]));
+            } else {
+                ss[0].muted = true;
+            }
+            let rules = ExclusionRules::new(&c.cfg);
+            c.measure(&m, &mut ss, &rules);
+            assert!(c.initial_jobs.contains_key(&path));
+            assert!(c.temporary.contains_key(&ss[0].key));
+            ss[0].active = false;
+            c.measure(&m, &mut ss, &rules);
+            assert!(!c.initial_jobs.contains_key(&path));
         }
-        job.deadline = now;
-        c.initial_jobs.insert(path.clone(), job);
-        ss[0].muted = true;
-        let rules = ExclusionRules::new(&c.cfg);
-        c.measure(&m, &mut ss, &rules);
-        assert!(c.initial_jobs.contains_key(&path));
-        assert!(c.temporary.contains_key(&ss[0].key));
-        ss[0].active = false;
-        c.measure(&m, &mut ss, &rules);
-        assert!(!c.initial_jobs.contains_key(&path));
     }
 
     #[test]
