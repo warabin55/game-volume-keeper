@@ -26,19 +26,6 @@ Open PowerShell in that folder. Check that the following command returns `True`.
 (Get-FileHash .\GameVolumeKeeper.exe -Algorithm SHA256).Hash -eq ((Get-Content .\GameVolumeKeeper.exe.sha256 -Raw) -split '\s+')[0]
 ```
 
-## Migrating from Python? Import before first launch
-
-Do not use Update in the old Python edition. Download the Rust edition to a separate folder. To bring your settings over, follow these steps before opening even a preview.
-
-1. Turn off Windows startup in the old app, exit it from the tray, and back up its `data\config.json`.
-2. With the Rust app also closed, replace the example path below with the path to your old settings file and run:
-
-```powershell
-Start-Process -FilePath .\GameVolumeKeeper.exe -ArgumentList '--import-python "C:\Games\GameVolumeKeeper\data\config.json"' -Wait -PassThru | Select-Object ExitCode
-```
-
-An `ExitCode` of `0` indicates success. The import writes to `%LOCALAPPDATA%\GameVolumeKeeper-Rust\config.json`. It leaves the Python file untouched and won't overwrite or merge existing Rust settings. The Rust app doesn't include the old chat mode (ducking).
-
 ## Using the app
 
 **To control mixer volume**, launch the app from PowerShell as shown below. For repeated manual launches, you can also append a space and `--armed` after the executable path in a Windows shortcut's Target field.
@@ -58,7 +45,7 @@ An `ExitCode` of `0` indicates success. The import writes to `%LOCALAPPDATA%\Gam
 
 The app checks GitHub Releases at startup. Choosing Update downloads the Rust executable and verifies its SHA-256 before replacement. Stable builds skip prereleases. v0.3.0 is the first public Rust release. See the [technical notes in Japanese](rust/README.md) for details.
 
-To build from source, use Rust 1.88 or later (Windows x64 MSVC) and Microsoft C++ Build Tools. Run these commands at the repository root. No Python installation is needed.
+To build from source, use Rust 1.88 or later (Windows x64 MSVC) and Microsoft C++ Build Tools. Run these commands at the repository root.
 
 ```powershell
 cargo test --locked --manifest-path rust/Cargo.toml

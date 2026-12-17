@@ -44,7 +44,7 @@ use windows_sys::Win32::{
     },
 };
 
-const HELPER: &str = "--gvk-rust-update-helper";
+pub(crate) const HELPER: &str = "--gvk-rust-update-helper";
 const PLAN: &str = "GVK_RUST_INSTALL_PLAN";
 const READY: &str = "GVK_RUST_INSTALL_READY";
 const COMMIT: &str = "GVK_RUST_INSTALL_COMMIT";

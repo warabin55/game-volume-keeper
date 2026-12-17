@@ -26,19 +26,6 @@ GameVolumeKeeper は、ゲームごとに Windows 音量ミキサーの音量を
 (Get-FileHash .\GameVolumeKeeper.exe -Algorithm SHA256).Hash -eq ((Get-Content .\GameVolumeKeeper.exe.sha256 -Raw) -split '\s+')[0]
 ```
 
-## Python 版から移行する場合は初回起動の前に
-
-旧 Python 版の「更新」は使わず、Rust 版を別のフォルダにダウンロードしてください。設定を引き継ぐ場合は、プレビューを開く前に次の手順を行ってください。
-
-1. 旧版の自動起動をオフにし、タスクトレイから終了します。旧版の `data\config.json` をバックアップしてください。
-2. Rust 版も終了した状態で、以下のパスを旧版の設定ファイルに置き換えて実行します。
-
-```powershell
-Start-Process -FilePath .\GameVolumeKeeper.exe -ArgumentList '--import-python "C:\Games\GameVolumeKeeper\data\config.json"' -Wait -PassThru | Select-Object ExitCode
-```
-
-`ExitCode` が `0` なら取り込み成功です。取り込み先は `%LOCALAPPDATA%\GameVolumeKeeper-Rust\config.json` です。旧版の設定は変更せず、既存の Rust 設定にも上書き・統合しません。旧版の雑談モード（ダッキング）は Rust 版にはありません。
-
 ## 使い方
 
 **音量を調整するには**、PowerShell で次のように起動します。毎回手動で起動する場合は、ショートカットのリンク先でも EXE のパスの後ろに半角スペースと `--armed` を追加できます。
@@ -59,7 +46,7 @@ Start-Process -FilePath .\GameVolumeKeeper.exe -ArgumentList '--import-python "C
 
 起動時に GitHub Releases を確認します。「更新」を選ぶと Rust 版の EXE をダウンロードし、SHA-256 を照合してから差し替えます。正式版はプレリリースに更新しません。公開 Rust 版は v0.3.0 からです。[更新手順と動作の詳細](rust/README.md) も参照してください。
 
-ソースからビルドするには Windows x64 の Rust 1.88 以上（MSVC）と Microsoft C++ Build Tools を用意し、リポジトリ直下で実行します。Python は不要です。
+ソースからビルドするには Windows x64 の Rust 1.88 以上（MSVC）と Microsoft C++ Build Tools を用意し、リポジトリ直下で実行します。
 
 ```powershell
 cargo test --locked --manifest-path rust/Cargo.toml

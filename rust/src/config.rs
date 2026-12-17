@@ -1,4 +1,4 @@
-//! Rust settings have their own file. Python files are read only on explicit import.
+//! Rust settings have their own file. Unsupported legacy settings are not modified.
 #[path = "discovery.rs"]
 mod discovery;
 #[cfg(windows)]
@@ -287,7 +287,7 @@ fn decode_settings(mut raw: Value) -> Result<Settings, String> {
     let defaults = raw.get("game_dirs").is_none();
     let legacy_setup_done = raw.get("level_setup_completed").is_none()
         && raw.get("tutorial_completed").and_then(Value::as_bool) == Some(true);
-    // Older Rust versions retained this Python field as untyped metadata.
+    // Older Rust versions retained this field as untyped metadata.
     if let Some(map) = raw.as_object_mut()
         && let Some(v) = map.remove("min_volume").as_ref().and_then(number)
     {
@@ -329,7 +329,7 @@ fn parse(data: &str) -> Result<Settings, String> {
                 })
             })
     {
-        return Err("Python settings require explicit import (--import-python PATH); existing Rust settings are not overwritten".into());
+        return Err("Unsupported settings format; existing settings are not overwritten".into());
     }
     let s = decode_settings(raw)?;
     validate(s)
@@ -513,10 +513,7 @@ fn encode(settings: &Settings) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(&validate(settings.clone())?).map_err(|e| e.to_string())
 }
 
-fn persist(path: &Path, settings: &Settings, replace: bool) -> Result<(), String> {
-    persist_numbered(path, settings, replace, &NEXT)
-}
-
+#[cfg(test)]
 fn persist_numbered(
     path: &Path,
     settings: &Settings,
@@ -660,142 +657,6 @@ fn parse_unique_json(data: &str) -> Result<Value, String> {
     serde_json::from_str::<UniqueJson>(data.trim_start_matches('\u{feff}'))
         .map(|UniqueJson(value)| value)
         .map_err(|e| e.to_string())
-}
-
-fn migrate(data: &str) -> Result<Settings, String> {
-    let mut raw = parse_unique_json(data)?;
-    let map = raw
-        .as_object_mut()
-        .ok_or("Expected Python settings object")?;
-    if ["sample_count", "chat_factor", "exclude_exes"]
-        .iter()
-        .any(|key| map.contains_key(*key))
-        || map
-            .get("games")
-            .and_then(Value::as_object)
-            .is_some_and(|games| {
-                games.values().any(|game| {
-                    game.get("fixed_volume").is_some() || game.get("manual_volume").is_some()
-                })
-            })
-    {
-        return Err("This is a Rust settings file, not Python settings".into());
-    }
-    if ![
-        "games",
-        "measure_samples",
-        "ignore_exes",
-        "chat_mode_duck_db",
-    ]
-    .iter()
-    .any(|k| map.contains_key(*k))
-    {
-        return Err("Not a GameVolumeKeeper settings file".into());
-    }
-    // Python previously treated an existing config with no onboarding flags as
-    // complete. Only extend that fallback to a recognizable legacy Python file
-    // with a saved LUFS target, never to an empty or ambiguous settings object.
-    if !map.contains_key("level_setup_completed") {
-        let legacy_with_target = ["measure_samples", "ignore_exes", "chat_mode_duck_db"]
-            .iter()
-            .any(|k| map.contains_key(*k))
-            && map.get("target_lufs").and_then(number).is_some();
-        let completed = map
-            .get("tutorial_completed")
-            .and_then(Value::as_bool)
-            .unwrap_or(legacy_with_target);
-        map.insert("level_setup_completed".into(), Value::Bool(completed));
-    }
-    if let Some(v) = map.remove("measure_samples").as_ref().and_then(number) {
-        map.insert(
-            "sample_count".into(),
-            Value::from(v.clamp(10., 36000.) as usize),
-        );
-    }
-    // Preserve the legacy ducking setting for older Rust releases.
-    if let Some(v) = map.remove("chat_mode_duck_db").as_ref().and_then(number) {
-        map.insert(
-            "chat_factor".into(),
-            Value::from(10f64.powf(v.clamp(-36., -1.) / 20.)),
-        );
-    }
-    if let Some(v) = map.remove("ignore_exes") {
-        map.insert("exclude_exes".into(), v);
-    }
-    if let Some(v) = map.remove("target_lufs").as_ref().and_then(number) {
-        map.insert("target_lufs".into(), Value::from(v));
-    }
-    let games = map.remove("games").unwrap_or_else(|| serde_json::json!({}));
-    let mut s = decode_settings(raw)?;
-    for (key, v) in games.as_object().ok_or("Invalid Python games")? {
-        if !v.is_object() {
-            return Err(format!("Expected a Python game object for {key:?}"));
-        }
-        let path = normalize_path(
-            v["exe_path"]
-                .as_str()
-                .filter(|p| !p.trim().is_empty())
-                .unwrap_or(key),
-        );
-        if path.is_empty() {
-            return Err(format!("Invalid Python game path for {key:?}"));
-        }
-        let mut fields = v.clone();
-        fields["measured_lufs"] = Value::Null;
-        let mut g: GameSettings = serde_json::from_value(fields).map_err(|e| e.to_string())?;
-        let volume = number(&v["volume"]).map(|n| n.clamp(0.005, 1.) as f32);
-        g.measured_lufs = volume.and_then(|_| number(&v["measured_lufs"]));
-        g.manual_volume = None;
-        g.fixed_volume = None;
-        if v["locked"] == true {
-            g.manual_volume = volume;
-        } else if g.measured_lufs.is_some() {
-            g.fixed_volume = volume;
-        }
-        for field in ["locked", "volume", "exe_path"] {
-            g.extra.remove(field);
-        }
-        if s.games.insert(path, g).is_some() {
-            return Err("Duplicate Python game path".into());
-        }
-    }
-    validate(s)
-}
-
-pub fn import_python(from: &Path, to: &Path) -> Result<(), String> {
-    use std::io::Read;
-
-    if to.try_exists().map_err(|e| e.to_string())? {
-        return Err("Destination already exists".into());
-    }
-    let mut source = fs::File::open(from).map_err(|e| e.to_string())?;
-    let mut data = String::new();
-    source
-        .read_to_string(&mut data)
-        .map_err(|e| e.to_string())?;
-    let settings = migrate(&data)?;
-    let backup = backup_path(to);
-    match fs::File::open(&backup) {
-        Ok(existing) => {
-            #[cfg(windows)]
-            let same_file = file_identity(&source)
-                .and_then(|id| file_identity(&existing).map(|existing_id| id == existing_id));
-            #[cfg(not(windows))]
-            let same_file = fs::canonicalize(from)
-                .and_then(|source| fs::canonicalize(&backup).map(|backup| source == backup));
-            if same_file.map_err(|e| e.to_string())? {
-                return Err("Python import source is the settings backup".into());
-            }
-            drop(existing);
-            if to.try_exists().map_err(|e| e.to_string())? {
-                return Err("Destination already exists".into());
-            }
-            publish(&backup, &encode(&settings)?, true, &NEXT)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    persist(to, &settings, false)
 }
 
 #[cfg(test)]
@@ -963,46 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn python_import_does_not_overwrite_its_source_backup() {
-        let dir = fixture_dir("gvk-import-source-backup");
-        let path = dir.join("config.json");
-        let backup = backup_path(&path);
-        let original = br#"{"games":{"a.exe":{"volume":0.2}}}"#;
-        fs::write(&backup, original).unwrap();
-        assert!(import_python(&backup, &path).is_err());
-        assert_eq!(fs::read(&backup).unwrap(), original);
-        assert!(!path.exists());
-        #[cfg(windows)]
-        {
-            let alias = dir.join("python.json");
-            fs::hard_link(&backup, &alias).unwrap();
-            assert!(import_python(&alias, &path).is_err());
-            assert_eq!(fs::read(&backup).unwrap(), original);
-            assert!(!path.exists());
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn python_import_does_not_revive_previous_installation_backup() {
-        let dir = fixture_dir("gvk-import-backup");
-        let source = dir.join("python.json");
-        let path = dir.join("config.json");
-        let previous = Settings {
-            target_lufs: -40.,
-            ..Settings::default()
-        };
-        fs::write(backup_path(&path), encode(&previous).unwrap()).unwrap();
-        fs::write(&source, br#"{"games":{"a.exe":{"volume":0.2}}}"#).unwrap();
-        import_python(&source, &path).unwrap();
-        let imported = load(&path).unwrap();
-        assert_ne!(previous, imported);
-        fs::write(&path, b"").unwrap();
-        assert_eq!(load(&path).unwrap(), imported);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn recovery_never_masks_invalid_schema_or_resurrects_deleted_settings() {
         let dir = fixture_dir("gvk-no-recovery");
         let path = dir.join("config.json");
@@ -1064,8 +885,8 @@ mod tests {
         }
     }
     #[test]
-    fn python_volume_floor_is_typed_and_round_trips() {
-        let s = migrate(r#"{"measure_samples":60,"min_volume":"0.2","future_field":42}"#).unwrap();
+    fn legacy_rust_volume_floor_is_typed_and_round_trips() {
+        let s = parse(r#"{"min_volume":"0.2","future_field":42}"#).unwrap();
         assert_eq!(s.min_volume, 0.2);
         assert_eq!(s.extra["future_field"], 42);
         assert!(!s.extra.contains_key("min_volume"));
@@ -1074,7 +895,7 @@ mod tests {
         assert_eq!(parse(r#"{"min_volume":0.9}"#).unwrap().min_volume, 0.5);
         assert_eq!(parse(r#"{"min_volume":"0.2"}"#).unwrap().min_volume, 0.2);
         assert_eq!(
-            migrate(r#"{"games":{},"min_volume":"invalid"}"#)
+            parse(r#"{"games":{},"min_volume":"invalid"}"#)
                 .unwrap()
                 .min_volume,
             DEFAULT_MIN_VOLUME
@@ -1097,8 +918,8 @@ mod tests {
         );
     }
     #[test]
-    fn migrate_display_options() {
-        let s = migrate(
+    fn rust_display_options_round_trip() {
+        let s = parse(
             r#"{"games":{},"game_dirs":[],"show_tooltips":false,"hide_ignored_sessions":true}"#,
         )
         .unwrap();
@@ -1108,33 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_migration_preserves_explicit_flags_and_legacy_setup() {
-        for (input, expected) in [
-            (r#"{"games":{},"game_dirs":[]}"#, false),
-            (
-                r#"{"measure_samples":60,"target_lufs":"-45","game_dirs":[]}"#,
-                true,
-            ),
-            (r#"{"measure_samples":60,"game_dirs":[]}"#, false),
-            (
-                r#"{"measure_samples":60,"target_lufs":-45,"tutorial_completed":false,"game_dirs":[]}"#,
-                false,
-            ),
-            (
-                r#"{"games":{},"tutorial_completed":true,"game_dirs":[]}"#,
-                true,
-            ),
-            (
-                r#"{"games":{},"tutorial_completed":true,"level_setup_completed":false,"game_dirs":[]}"#,
-                false,
-            ),
-            (
-                r#"{"games":{},"tutorial_completed":false,"level_setup_completed":true,"game_dirs":[]}"#,
-                true,
-            ),
-        ] {
-            assert_eq!(migrate(input).unwrap().level_setup_completed, expected);
-        }
+    fn rust_onboarding_preserves_explicit_flags_and_legacy_setup() {
         assert!(!parse(r#"{"game_dirs":[]}"#).unwrap().level_setup_completed);
         assert!(
             parse(r#"{"game_dirs":[],"tutorial_completed":true}"#)
@@ -1155,21 +950,6 @@ mod tests {
             r"c:\games\x.exe"
         );
         assert_eq!(normalize_path(r"\\NAS\games\..\x"), r"\\nas\games\x");
-    }
-    #[test]
-    fn python_volume_ownership() {
-        let s=migrate(r#"{"measure_samples":42,"ignore_exes":["a"],"target_lufs":-70,"chat_mode_duck_db":-20,"future":8,"games":{"A":{"volume":0.3,"locked":true,"future":7},"B":{"volume":0.4,"measured_lufs":-17},"C":{"volume":"NaN","locked":true},"D":{"volume":1.0}}}"#).unwrap();
-        assert_eq!(s.target_lufs, -60.);
-        assert_eq!(s.sample_count, 42);
-        assert_eq!(s.chat_factor, 0.1);
-        assert_eq!(s.exclude_exes, ["a"]);
-        assert_eq!(s.games["a"].manual_volume, Some(0.3));
-        assert_eq!(s.games["b"].fixed_volume, Some(0.4));
-        assert_eq!(s.games["c"].manual_volume, None);
-        assert_eq!(s.games["d"].fixed_volume, None);
-        let again = parse(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(again.extra["future"], 8);
-        assert_eq!(again.games["a"].extra["future"], 7);
     }
     #[test]
     #[cfg(windows)]
@@ -1206,90 +986,29 @@ mod tests {
     }
 
     #[test]
-    fn isolated_migration_and_corruption_guard() {
-        let dir = std::env::temp_dir().join(format!(
-            "gvk-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let source = dir.join("python.json");
-        let dest = dir.join("rust.json");
-        let duplicate_python = r#"{"games":{"a.exe":{"volume":0.2},"a.exe":{"volume":0.4}}}"#;
-        fs::write(&source, duplicate_python).unwrap();
-        assert!(
-            import_python(&source, &dest)
-                .unwrap_err()
-                .contains("duplicate JSON property")
-        );
-        assert!(!dest.exists());
-        assert_eq!(fs::read(&source).unwrap(), duplicate_python.as_bytes());
-        for (malformed, expected) in [
-            (
-                r#"{"games":{"a.exe":{"volume":0.2},"z.exe":null}}"#,
-                "Expected a Python game object",
-            ),
-            (
-                r#"{"games":{"a.exe":{"volume":0.2},"z.exe":{"exe_path":"\u0000"}}}"#,
-                "Invalid Python game path",
-            ),
+    fn unsupported_and_corrupt_settings_are_not_overwritten() {
+        let dir = fixture_dir("gvk-unsupported-settings");
+        let dest = dir.join("config.json");
+        let s = Settings::default();
+        for unsupported in [
+            r#"{"games":{"a.exe":{"volume":0.2,"locked":true}}}"#,
+            r#"{"games":{"a.exe":{"fixed_volume":0.4,"locked":null}}}"#,
+            r#"{"measure_samples":60,"games":{}}"#,
         ] {
-            fs::write(&source, malformed).unwrap();
+            fs::write(&dest, unsupported).unwrap();
             assert!(
-                import_python(&source, &dest)
+                load(&dest)
                     .unwrap_err()
-                    .contains(expected)
+                    .contains("Unsupported settings format")
             );
-            assert!(!dest.exists());
-            assert_eq!(fs::read_to_string(&source).unwrap(), malformed);
+            assert!(
+                save(&dest, &s)
+                    .unwrap_err()
+                    .contains("Unsupported settings format")
+            );
+            assert_eq!(fs::read_to_string(&dest).unwrap(), unsupported);
+            assert!(!backup_path(&dest).exists());
         }
-        let repaired = r#"{"games":{"a.exe":{"volume":0.2},"z.exe":{"volume":0.3}}}"#;
-        fs::write(&source, repaired).unwrap();
-        import_python(&source, &dest).unwrap();
-        assert_eq!(load(&dest).unwrap().games.len(), 2);
-        fs::remove_file(&dest).unwrap();
-        let legacy_python = r#"{"games":{"a.exe":{"volume":0.2,"locked":true,"future":7}}}"#;
-        let guidance = "--import-python PATH";
-        assert!(parse(legacy_python).unwrap_err().contains(guidance));
-        let mixed = r#"{"games":{"a.exe":{"fixed_volume":0.4,"locked":null}}}"#;
-        assert!(parse(mixed).unwrap_err().contains(guidance));
-        assert!(migrate(mixed).is_err());
-        fs::write(&dest, legacy_python).unwrap();
-        assert!(
-            save(&dest, &Settings::default())
-                .unwrap_err()
-                .contains(guidance)
-        );
-        assert_eq!(fs::read_to_string(&dest).unwrap(), legacy_python);
-        fs::remove_file(&dest).unwrap();
-        fs::write(&source, legacy_python).unwrap();
-        import_python(&source, &dest).unwrap();
-        let imported = load(&dest).unwrap();
-        assert_eq!(imported.games["a.exe"].manual_volume, Some(0.2));
-        assert_eq!(imported.games["a.exe"].extra["future"], 7);
-        fs::remove_file(&dest).unwrap();
-        let rust = r#"{"games":{"manual.exe":{"manual_volume":0.2},"auto.exe":{"fixed_volume":0.4,"measured_lufs":-30}}}"#;
-        fs::write(&source, rust).unwrap();
-        assert!(
-            import_python(&source, &dest)
-                .unwrap_err()
-                .contains("Rust settings file")
-        );
-        assert!(!dest.exists());
-        assert_eq!(fs::read_to_string(&source).unwrap(), rust);
-        assert!(migrate(&serde_json::to_string(&Settings::default()).unwrap()).is_err());
-        let data = r#"{"games":{}}"#;
-        fs::write(&source, data).unwrap();
-        import_python(&source, &dest).unwrap();
-        assert!(import_python(&source, &dest).is_err());
-        assert_eq!(fs::read_to_string(&source).unwrap(), data);
-        let mut s = load(&dest).unwrap();
-        s.bypass = true;
-        save(&dest, &s).unwrap();
-        assert!(load(&dest).unwrap().bypass);
         let duplicate_rust = r#"{"bypass":true,"bypass":false}"#;
         fs::write(&dest, duplicate_rust).unwrap();
         assert!(
@@ -1302,9 +1021,6 @@ mod tests {
         assert!(load(&dest).is_err());
         assert!(save(&dest, &s).is_err());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "[");
-        fs::remove_file(source).unwrap();
-        fs::remove_file(backup_path(&dest)).unwrap();
-        fs::remove_file(dest).unwrap();
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

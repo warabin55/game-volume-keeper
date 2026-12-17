@@ -32,7 +32,6 @@ mod view_mailbox;
 #[cfg(windows)]
 mod app {
     use std::ffi::OsString;
-    use std::path::PathBuf;
     use std::ptr::null_mut;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -99,7 +98,7 @@ mod app {
                 Some("--background") if !flags.background => flags.background = true,
                 Some("--watchdog") if watchdog => {}
                 Some(update_install::PROVISIONAL_ARG) if !flags.provisional => flags.provisional = true,
-                _ => return Err("Usage: game-volume-keeper-rust [--armed | --preview] [--background] | --probe | --version | --import-python PATH".into()),
+                _ => return Err("Usage: game-volume-keeper-rust [--armed | --preview] [--background] | --probe | --version".into()),
             }
         }
         if flags.provisional && (flags.mode.is_none() || flags.watchdog) {
@@ -163,13 +162,6 @@ mod app {
         Err(reason.into())
     }
 
-    fn check_import_reservation(reserved: std::io::Result<bool>) -> Result<(), String> {
-        if reserved.map_err(|e| e.to_string())? {
-            return Err("GameVolumeKeeper Rust is updating. Try importing Python settings again after the update finishes.".into());
-        }
-        Ok(())
-    }
-
     fn probe_report(
         sessions: &[audio::AudioSession],
         catalog: Option<&std::collections::HashSet<String>>,
@@ -214,17 +206,6 @@ mod app {
             let catalog = backend.authoritative_active_endpoint_ids();
             println!("{}", probe_report(&sessions, catalog.as_ref(), &covered)?);
             return Ok(());
-        }
-        if args.len() == 2 && args[0] == "--import-python" {
-            check_import_reservation(update_install::competing_launch())?;
-            // Do not let a running preview or controller keep stale settings in
-            // memory and then replace the just-imported file on its next save.
-            let _lock = Instance::acquire(RUST_SINGLETON)?
-                .ok_or("Close GameVolumeKeeper Rust before importing Python settings")?;
-            check_import_reservation(update_install::competing_launch())?;
-            let path = config::default_path();
-            let _settings_lock = config::lock_directory(&path)?;
-            return config::import_python(&PathBuf::from(&args[1]), &path);
         }
         if update_install::competing_launch().map_err(|e| e.to_string())? {
             return Ok(());
@@ -285,8 +266,7 @@ mod app {
         if update_install::competing_launch().map_err(|e| e.to_string())? {
             return Ok(());
         }
-        // The Python tray uses this same mutex. Neither binary can take over or
-        // auto-restore a mixer session while its counterpart owns the mutex.
+        // Keep the existing mixer lock name to exclude older running builds.
         let _mix_lock = if armed {
             Some(
                 Instance::acquire(MIXER_SINGLETON)?
@@ -421,17 +401,13 @@ mod app {
         }
 
         #[test]
-        fn import_during_update_reports_failure() {
-            assert!(
-                check_import_reservation(Ok(true))
-                    .unwrap_err()
-                    .contains("is updating")
-            );
-            assert_eq!(check_import_reservation(Ok(false)), Ok(()));
-            assert_eq!(
-                check_import_reservation(Err(std::io::Error::other("event check failed"))),
-                Err("event check failed".into())
-            );
+        fn removed_import_option_is_rejected() {
+            let args = ["--import-python", "legacy.json"].map(OsString::from);
+            let Err(error) = launch_flags(&args) else {
+                panic!("removed option was accepted");
+            };
+            assert!(error.starts_with("Usage:"));
+            assert!(!error.contains("--import-python"));
         }
 
         #[test]
@@ -493,6 +469,9 @@ fn write_launch_error(
 ) -> std::io::Result<()> {
     let path = config_path.with_file_name(if is_probe(args) {
         "probe-error.log"
+    } else if args.iter().any(|arg| arg == update_install::HELPER) {
+        // Rollback can report a helper error after the provisional startup failed.
+        "update-helper-error.log"
     } else {
         "run-error.log"
     });
@@ -504,7 +483,7 @@ fn write_launch_error(
 
 #[cfg(all(windows, test))]
 #[test]
-fn failed_probe_preserves_launch_diagnostics() {
+fn failed_probe_and_update_helper_preserve_launch_diagnostics() {
     let dir = std::env::temp_dir().join(format!(
         "gvk-probe-log-{}-{}",
         std::process::id(),
@@ -515,13 +494,26 @@ fn failed_probe_preserves_launch_diagnostics() {
     ));
     std::fs::create_dir(&dir).unwrap();
     let config = dir.join("config.json");
-    write_launch_error(&config, &[], "original startup error").unwrap();
+    write_launch_error(
+        &config,
+        &[update_install::PROVISIONAL_ARG.into()],
+        "provisional startup error",
+    )
+    .unwrap();
     write_launch_error(&config, &["--probe".into()], "probe error").unwrap();
+    write_launch_error(
+        &config,
+        &[update_install::HELPER.into()],
+        "update helper error",
+    )
+    .unwrap();
     let launch = std::fs::read_to_string(dir.join("run-error.log"));
     let probe = std::fs::read_to_string(dir.join("probe-error.log"));
+    let helper = std::fs::read_to_string(dir.join("update-helper-error.log"));
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(launch.unwrap(), "original startup error");
+    assert_eq!(launch.unwrap(), "provisional startup error");
     assert_eq!(probe.unwrap(), "probe error");
+    assert_eq!(helper.unwrap(), "update helper error");
 }
 
 fn main() {

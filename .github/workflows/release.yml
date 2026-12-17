@@ -16,7 +16,9 @@ jobs:
   publish:
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'warabin55/game-volume-keeper'
-    concurrency: rust-release-${{ github.ref }}
+    concurrency:
+      group: rust-release-publish
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -68,7 +70,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")
+          existing=$(jq -r '.[][] | .tag_name' <<< "$releases")
           if grep -Fxq "$TAG" <<< "$existing"; then
             echo 'A release or draft already exists for this tag.' >&2
             exit 1
@@ -84,13 +87,21 @@ jobs:
           elif [[ "$TAG" == v0.3.4 ]]; then
             flags+=(--latest=false)
           else
-            flags+=(--latest)
+            # Workflow queue order is not version order (builds and reruns can finish late).
+            stable=$(jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$") and . != "v0.3.4")' <<< "$releases")
+            candidate=${TAG#rust-}
+            highest=$(printf '%s\n' "$stable" "$candidate" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$highest" == "$candidate" ]]; then
+              flags+=(--latest)
+            else
+              flags+=(--latest=false)
+            fi
           fi
           notes="Windows x64 / Rust. SHA-256: $DIGEST
 
-          初回は --armed で音量制御を有効にできます。旧 Python 版の「更新」は使わず、README の移行手順を参照してください。
+          初回は --armed で音量制御を有効にできます。
 
-          Use --armed for volume control. Do not use Update in the old Python edition; follow the migration instructions in the README."
+          Use --armed for volume control."
           if [[ "$TAG" == rust-v0.3.2 ]]; then
             notes=$(printf '%s\n\n%s' 'タグ移行版です。旧Rust版から自動更新する場合は、先にこの版へ更新してください。 For automatic updates from older Rust versions, install this bridge release first.' "$notes")
           fi
