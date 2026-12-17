@@ -42,8 +42,8 @@ fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
         format!("{remeasure} なら操作中の対象ゲームを再計測できます。")
     };
     [
-    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。通常は目標を超える音だけ下げ、ゲームごとに記憶します。初回に一時的に下げた音量は、計測後に元の音量を超えない範囲で徐々に戻します。".into(),
-    format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。手動固定は再計測するまで維持されます。{remeasure}"),
+    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。大きい音が続くと一時的に下げ、小さめの音が続くと記憶音量を超えずに徐々に戻します。初回計測では、下げる前の音量が上限です。".into(),
+    format!("一覧の「再計測」は音量を計算し直し、以前より上がることもあります。既定で音が鳴っている区間を約15秒分計測します。戦闘など大きな音が出る場面を再生してください。手動固定は再計測するまで維持されます。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
     "自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。".into(),
     ]
@@ -1156,9 +1156,9 @@ mod tests {
     fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
         let text = steps("");
         assert_eq!(text.len(), 4);
-        assert!(text[0].contains("目標を超える音だけ下げ"));
+        assert!(text[0].contains("記憶音量を超えず"));
         assert!(text.iter().all(|s| !s.contains("音量アップを許可")));
-        assert!(text[0].contains("元の音量を超えない範囲"));
+        assert!(text[0].contains("下げる前の音量が上限"));
         assert!(text[1].contains("以前より上がることもあります"));
         assert!(text[1].contains("手動固定は再計測するまで維持"));
         assert_eq!(

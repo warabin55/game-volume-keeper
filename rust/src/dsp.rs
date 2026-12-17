@@ -248,7 +248,13 @@ impl SessionCalibrator {
     }
 
     fn result(&self, levels: &[f64]) -> Option<CalibrationResult> {
-        let measured_lufs = integrated_lufs(levels)?;
+        // Calibrate to the loudest audible 400 ms window, not the average
+        // across playback or the amplitude of one individual sample.
+        let measured_lufs = levels
+            .iter()
+            .copied()
+            .filter(|level| level.is_finite() && *level > ABSOLUTE_GATE)
+            .reduce(f64::max)?;
         Some(CalibrationResult {
             volume: gain_for_target(measured_lufs, self.target, self.floor),
             measured_lufs,
@@ -383,6 +389,22 @@ mod tests {
         assert_eq!(integrated_lufs(&[-75., -70., f64::NEG_INFINITY]), None);
         assert!((integrated_lufs(&[-18., -38., -80.]).unwrap() + 18.).abs() < 1e-9);
         assert!((integrated_lufs(&[-20., -26.]).unwrap() + 22.04).abs() < 0.01);
+    }
+
+    #[test]
+    fn calibration_uses_a_single_loud_window_and_ignores_silence() {
+        let mut c = SessionCalibrator::new(-30., 10, 0.01);
+        for level in [f64::NEG_INFINITY, f64::NAN, -80., -70.] {
+            assert!(c.feed(level, 1., false).1.is_none());
+        }
+        assert_eq!(c.sample_count(), 0);
+        for _ in 0..8 {
+            assert!(c.feed(-42., 1., false).1.is_none());
+        }
+        assert!(c.feed(-12., 1., false).1.is_none());
+        let result = c.feed(-42., 1., false).1.unwrap();
+        assert_eq!(result.measured_lufs, -12.);
+        assert!((result.volume - 10f32.powf(-18. / 20.)).abs() < 1e-6);
     }
 
     #[test]

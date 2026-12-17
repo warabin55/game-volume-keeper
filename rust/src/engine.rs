@@ -195,8 +195,12 @@ fn discovered_with_launcher(cfg: &Settings, path: &str, launcher_match: bool) ->
                 valid_game_dir(d) && path.strip_prefix(d).is_some_and(|s| s.starts_with('\\'))
             }))
 }
+fn measurement_samples(configured: usize, manual: bool) -> usize {
+    configured.clamp(if manual { 150 } else { 10 }, 36000)
+}
+
 fn remeasure_timeout(sample_count: usize) -> Duration {
-    let windows = sample_count.clamp(10, 36000) as u64;
+    let windows = measurement_samples(sample_count, true) as u64;
     Duration::from_millis((400 + (windows - 1) * 100 + 30_000).max(90_000))
 }
 fn name(s: &AudioSession) -> String {
@@ -317,6 +321,7 @@ struct Stream {
     meter: LoudnessMeter,
     cal: SessionCalibrator,
     last_start_rise: Option<Instant>,
+    scene_recovery: SceneRecovery,
     captured_at: Option<Instant>,
 }
 impl Stream {
@@ -338,12 +343,14 @@ impl Stream {
             meter,
             cal: SessionCalibrator::new(target, total, floor),
             last_start_rise: None,
+            scene_recovery: SceneRecovery::default(),
             captured_at: None,
         }))
     }
     fn levels(&mut self, target: f64, total: usize, floor: f32) -> Result<Vec<f64>, String> {
         self.captured_at = self.cap.read_into(&mut self.pcm)?;
         if self.cap.take_gap() {
+            self.scene_recovery = SceneRecovery::default();
             self.meter = LoudnessMeter::new(
                 self.cap.sample_rate(),
                 self.cap.channels(),
@@ -422,6 +429,9 @@ struct Controller {
     guard: HashMap<String, (String, f32)>,
     // Exact key whose guard is a startup trim, not an ordinary overload guard.
     starting: HashMap<String, String>,
+    // Same guard/temporary mixer ownership as initial measurement, but
+    // no calibration result from this lease may replace the remembered level.
+    scenes: HashMap<String, SceneOwner>,
     remeasure: HashSet<String>,
     undo: HashMap<String, HashMap<String, (f32, f32)>>,
     undo_pending: HashSet<String>,
@@ -497,6 +507,81 @@ fn decision_volume(original: f32, calculated: f32, manual: bool) -> f32 {
 }
 
 const START_CAP: f32 = 0.25;
+
+struct SceneOwner {
+    key: String,
+    prior_undo: Option<(f32, f32)>,
+}
+
+#[derive(Default)]
+struct SceneRecovery {
+    since: Option<Instant>,
+    last_quiet: Option<Instant>,
+    last_rise: Option<Instant>,
+}
+
+impl SceneRecovery {
+    fn step(
+        &mut self,
+        captured: Option<Instant>,
+        levels: &[f64],
+        tail: (Option<f64>, f64),
+        ceiling: f32,
+        target: f64,
+        now: Instant,
+    ) -> bool {
+        let quiet_at_reference = |level: f64| {
+            level.is_finite()
+                && level > crate::dsp::ABSOLUTE_GATE
+                && level + 20. * f64::from(ceiling).log10() <= target + 0.05
+        };
+        // An empty poll supplies no new evidence, but a long gap invalidates
+        // the previous quiet run. Evaluate even sub-hop PCM for an onset.
+        let fresh = captured
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(225));
+        let Some(at) = captured.filter(|_| fresh) else {
+            if self
+                .last_quiet
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(225))
+            {
+                self.since = None;
+                self.last_quiet = None;
+            }
+            return false;
+        };
+        let tail_safe = |level: f64| {
+            level.is_finite() && level + 20. * f64::from(ceiling).log10() <= target + 2.
+        };
+        if !tail
+            .0
+            .is_some_and(|level| level > crate::dsp::ABSOLUTE_GATE && tail_safe(level))
+            || (tail.1.is_finite() && !tail_safe(tail.1))
+            || levels.iter().any(|&v| !quiet_at_reference(v))
+        {
+            self.since = None;
+            self.last_quiet = None;
+            return false;
+        }
+        if self
+            .last_quiet
+            .is_some_and(|t| at.saturating_duration_since(t) > Duration::from_millis(225))
+        {
+            self.since = None;
+        }
+        self.last_quiet = Some(at);
+        let since = *self.since.get_or_insert(at);
+        if !levels.is_empty()
+            && at.saturating_duration_since(since) >= Duration::from_secs(3)
+            && self
+                .last_rise
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400))
+        {
+            self.last_rise = Some(now);
+            return true;
+        }
+        false
+    }
+}
 
 fn new_game_trim(g: &GameSettings, volume: f32) -> bool {
     g.enabled
@@ -640,11 +725,18 @@ impl Controller {
 
     fn clear_measurement(&mut self, path: &str) {
         self.guard.remove(path);
+        self.scenes.remove(path);
         self.clear_measurement_job(path);
     }
 
-    fn has_start_guard(&self, path: &str, key: Option<&str>) -> bool {
-        self.starting.get(path).is_some_and(|starting| {
+    fn guard_owner(&self, path: &str) -> Option<&String> {
+        self.starting
+            .get(path)
+            .or_else(|| self.scenes.get(path).map(|owner| &owner.key))
+    }
+
+    fn has_owned_guard(&self, path: &str, key: Option<&str>) -> bool {
+        self.guard_owner(path).is_some_and(|starting| {
             key.is_none_or(|key| key == starting)
                 && self
                     .guard
@@ -658,7 +750,7 @@ impl Controller {
             .scoped_remeasure
             .get(path)
             .map(|(_, key, _)| key.as_str());
-        if !self.has_start_guard(path, None)
+        if !self.has_owned_guard(path, None)
             && self
                 .guard
                 .get(path)
@@ -779,11 +871,7 @@ impl Controller {
         } else {
             g.fixed_volume = None;
         }
-        if self
-            .starting
-            .get(path)
-            .is_some_and(|key| self.guard.get(path).is_some_and(|(owner, _)| owner == key))
-        {
+        if self.has_owned_guard(path, None) {
             self.clear_measurement_job(path);
         } else {
             self.clear_measurement(path);
@@ -1161,7 +1249,7 @@ impl Controller {
             }
             return;
         }
-        if !self.has_start_guard(&path, Some(&s.key))
+        if !self.has_owned_guard(&path, Some(&s.key))
             && self.guard.get(&path).is_some_and(|(key, _)| *key == s.key)
         {
             self.guard.remove(&path);
@@ -1608,12 +1696,12 @@ impl Controller {
                 for s in ss.iter().filter(|s| normalize_path(&s.exe_path) == path) {
                     self.allowed_raise.remove(&s.key);
                 }
-                if self.has_start_guard(&path, None)
-                    && let Some(row) = ss.iter().find(|s| self.starting.get(&path) == Some(&s.key))
-                {
-                    // Transfer only this verified session to the confirmed-result
-                    // path. The manual result may raise; the pending request may not.
-                    self.begin_session_measurement(row, ss, false, None);
+                if self.has_owned_guard(&path, None) {
+                    if let Some(row) = ss.iter().find(|s| self.guard_owner(&path) == Some(&s.key)) {
+                        self.begin_session_measurement(row, ss, false, None);
+                    } else {
+                        self.status = "調整中の再生セッションを確認できません".into();
+                    }
                     return;
                 }
                 self.clear_measurement(&path);
@@ -2130,8 +2218,9 @@ impl Controller {
                 });
             if let Err(e) = m.volume(&key, c.expected, c.volume) {
                 if matches!(e, VolumeWriteError::ExternalChange) {
-                    if self.has_start_guard(&c.path, Some(&key)) {
+                    if self.has_owned_guard(&c.path, Some(&key)) {
                         self.starting.remove(&c.path);
+                        self.scenes.remove(&c.path);
                         self.guard.remove(&c.path);
                         self.first_write_conflicts.insert(key.clone(), s.volume);
                     }
@@ -2167,8 +2256,9 @@ impl Controller {
                 }
                 self.dirty = true;
             }
-            if self.has_start_guard(&c.path, Some(&key)) {
+            if self.has_owned_guard(&c.path, Some(&key)) {
                 self.starting.remove(&c.path);
+                self.scenes.remove(&c.path);
                 self.guard.remove(&c.path);
                 if same_mixer_volume(before, c.volume) {
                     self.release_undo_checkpoint(&c.path, &key);
@@ -2298,6 +2388,86 @@ impl Controller {
         }
     }
 
+    fn apply_scene(
+        &mut self,
+        m: &impl Mixer,
+        s: &mut AudioSession,
+        path: String,
+        value: f32,
+        ceiling: f32,
+        received: Option<Instant>,
+    ) {
+        let original = self.temporary.get(&s.key).map_or(s.volume, |(_, v, _)| *v);
+        let value = value.min(ceiling).min(original);
+        if same_mixer_volume(value, s.volume) {
+            return;
+        }
+        if !self.write_measured(m, s, &path, value, received) {
+            return;
+        }
+        if same_mixer_volume(value, ceiling.min(original)) {
+            self.temporary.remove(&s.key);
+            self.guard.remove(&path);
+            let prior = self.scenes.remove(&path).and_then(|lease| lease.prior_undo);
+            self.release_undo_checkpoint(&path, &s.key);
+            if let Some((before, after)) =
+                prior.filter(|(_, after)| same_mixer_volume(*after, value))
+            {
+                self.undo
+                    .entry(path)
+                    .or_default()
+                    .insert(s.key.clone(), (before, after));
+            }
+        } else {
+            self.scenes
+                .entry(path.clone())
+                .or_insert_with(|| SceneOwner {
+                    key: s.key.clone(),
+                    prior_undo: self.undo.get(&path).and_then(|e| e.get(&s.key)).copied(),
+                });
+            self.undo
+                .entry(path.clone())
+                .or_default()
+                .insert(s.key.clone(), (original, value));
+            self.temporary
+                .insert(s.key.clone(), (value, original, value));
+            self.guard.insert(path, (s.key.clone(), value));
+        }
+    }
+
+    fn write_measured(
+        &mut self,
+        m: &impl Mixer,
+        s: &mut AudioSession,
+        path: &str,
+        value: f32,
+        received: Option<Instant>,
+    ) -> bool {
+        let deadline = if value > s.volume {
+            let Some(deadline) = received.map(|t| t + Duration::from_millis(225)) else {
+                return false;
+            };
+            if Instant::now() > deadline {
+                return false;
+            }
+            Some(deadline)
+        } else {
+            None
+        };
+        if let Err(e) = m.starting_volume(&s.key, s.volume, value, deadline) {
+            if matches!(e, VolumeWriteError::ExternalChange) {
+                self.invalidate_session_measurement(path, &s.key);
+                self.release_volume_undo(path, &s.key);
+                self.first_write_conflicts.insert(s.key.clone(), s.volume);
+            }
+            self.status = e.message();
+            return false;
+        }
+        s.volume = value;
+        self.applied.insert(s.key.clone(), value);
+        true
+    }
+
     fn apply_start(
         &mut self,
         m: &impl Mixer,
@@ -2308,28 +2478,9 @@ impl Controller {
     ) {
         let original = self.temporary.get(&s.key).map_or(s.volume, |v| v.1);
         let value = step.volume.min(original);
-        let deadline = if value > s.volume {
-            let Some(deadline) = received.map(|t| t + Duration::from_millis(225)) else {
-                return;
-            };
-            if Instant::now() > deadline {
-                return;
-            }
-            Some(deadline)
-        } else {
-            None
-        };
-        let changed = !same_mixer_volume(s.volume, value);
-        // Registration without a trim does not take ownership or write.
-        if (changed || step.completed.is_some())
-            && let Err(e) = m.starting_volume(&s.key, s.volume, value, deadline)
+        if (!same_mixer_volume(s.volume, value) || step.completed.is_some())
+            && !self.write_measured(m, s, &path, value, received)
         {
-            if matches!(e, VolumeWriteError::ExternalChange) {
-                self.invalidate_session_measurement(&path, &s.key);
-                self.release_volume_undo(&path, &s.key);
-                self.first_write_conflicts.insert(s.key.clone(), s.volume);
-            }
-            self.status = e.message();
             return;
         }
         s.volume = value;
@@ -2368,7 +2519,13 @@ impl Controller {
     fn measure(&mut self, m: &impl Mixer, ss: &mut [AudioSession], rules: &ExclusionRules) {
         self.starting
             .retain(|p, k| self.guard.get(p).is_some_and(|(owner, _)| owner == k));
+        self.scenes.retain(|p, lease| {
+            self.guard
+                .get(p)
+                .is_some_and(|(owner, _)| owner == &lease.key)
+        });
         let mut steps = Vec::new();
+        let mut scene_steps = Vec::new();
         if !self.armed || self.cfg.bypass || !self.cfg.level_setup_completed {
             return;
         }
@@ -2398,7 +2555,6 @@ impl Controller {
             self.reasons.insert(path, message.into());
         }
         self.choose_game_capture(ss, &active_counts, Instant::now(), rules);
-        let total = self.cfg.sample_count.max(10);
         for (index, s) in ss
             .iter()
             .enumerate()
@@ -2411,6 +2567,7 @@ impl Controller {
                 continue;
             }
             let explicit = self.remeasure.contains(&p);
+            let total = measurement_samples(self.cfg.sample_count, explicit);
             let scoped = self.scoped_remeasure.get(&p);
             if scoped.is_some_and(|(pid, key, _)| *pid != s.pid || *key != s.key)
                 || self
@@ -2432,6 +2589,7 @@ impl Controller {
             }
             let starting = self.starting.get(&p).is_some_and(|key| *key == s.key);
             let single = !explicit && self.initial_capture_safe(&p, &s.key, ss);
+            let scene = self.scenes.get(&p).is_some_and(|lease| lease.key == s.key);
             if self.first_write_conflicts.contains_key(&s.key)
                 || (!explicit && self.starting.contains_key(&p) && (!starting || !single))
                 || (!explicit
@@ -2452,11 +2610,18 @@ impl Controller {
             else {
                 continue;
             };
+            let target = g.target_lufs.unwrap_or(self.cfg.target_lufs);
+            let monitoring = !explicit && g.fixed_volume.is_some();
+            if monitoring
+                && (!single
+                    || (self.guard.contains_key(&p) && !scene)
+                    || (!scene && self.temporary.len() >= 4096))
+            {
+                continue;
+            }
             if !seen.insert(p.clone()) || self.retry.get(&p).is_some_and(|t| *t > Instant::now()) {
                 continue;
             }
-            let target = g.target_lufs.unwrap_or(self.cfg.target_lufs);
-            let monitoring = !explicit && g.fixed_volume.is_some();
             if !self
                 .streams
                 .get(&p)
@@ -2535,6 +2700,38 @@ impl Controller {
                 }
                 continue;
             }
+            if monitoring {
+                let ceiling = original.min(g.fixed_volume.unwrap());
+                let tail = (st.meter.recent_lufs(), st.meter.unsettled_lufs());
+                let now = Instant::now();
+                if tail.0.is_some()
+                    && let Some(choice) = self.game_capture_choice.get_mut(&p)
+                {
+                    choice.last_progress = now;
+                }
+                let lowered = levels
+                    .iter()
+                    .filter_map(|&level| st.cal.feed(level, s.volume, true).1)
+                    .map(|r| r.volume)
+                    .reduce(f32::min);
+                if let Some(value) = lowered.filter(|_| {
+                    tail.0.is_some()
+                        && st.captured_at.is_some_and(|at| {
+                            now.saturating_duration_since(at) <= Duration::from_millis(225)
+                        })
+                }) {
+                    st.scene_recovery = SceneRecovery::default();
+                    scene_steps.push((index, p, value, ceiling, st.captured_at));
+                } else if scene
+                    && st
+                        .scene_recovery
+                        .step(st.captured_at, &levels, tail, ceiling, target, now)
+                {
+                    let value = ceiling.min(s.volume * 10f32.powf(1. / 20.));
+                    scene_steps.push((index, p, value, ceiling, st.captured_at));
+                }
+                continue;
+            }
             for level in levels {
                 let previous_count = st.cal.sample_count();
                 let (guard, result) = st.cal.feed(
@@ -2545,11 +2742,7 @@ impl Controller {
                         .map_or(base, |(_, volume)| *volume),
                     monitoring,
                 );
-                // Monitoring does not accumulate initial calibration samples.
-                // Keep a PID that actually produces audio long enough for its
-                // 10-second opt-in rise window; rotate a silent one.
-                if (st.cal.sample_count() > previous_count
-                    || (monitoring && level.is_finite() && level > crate::dsp::ABSOLUTE_GATE))
+                if st.cal.sample_count() > previous_count
                     && let Some(choice) = self.game_capture_choice.get_mut(&p)
                 {
                     choice.last_progress = Instant::now();
@@ -2609,9 +2802,7 @@ impl Controller {
                     }
                     self.reasons.insert(
                         p.clone(),
-                        if monitoring {
-                            "目標を超えたため再調整"
-                        } else if explicit {
+                        if explicit {
                             "再計測完了"
                         } else {
                             "計測完了"
@@ -2631,6 +2822,9 @@ impl Controller {
         }
         self.streams.retain(|p, _| seen.contains(p));
         self.baseline.retain(|p, _| seen.contains(p));
+        for (index, path, value, ceiling, received) in scene_steps {
+            self.apply_scene(m, &mut ss[index], path, value, ceiling, received);
+        }
         for (index, path, step, received) in steps {
             self.apply_start(m, &mut ss[index], path, step, received);
         }
@@ -2725,7 +2919,7 @@ impl Controller {
                     exe_path: s.exe_path.clone(),
                     name: label.clone(),
                     samples: st.cal.sample_count(),
-                    total: self.cfg.sample_count.max(10),
+                    total: measurement_samples(self.cfg.sample_count, false),
                     target_lufs,
                     remeasuring: false,
                     waiting: None,
@@ -2917,7 +3111,7 @@ impl Controller {
             exe_path: p.clone(),
             name,
             samples,
-            total: self.cfg.sample_count.max(10),
+            total: measurement_samples(self.cfg.sample_count, true),
             target_lufs: game.target_lufs.unwrap_or(self.cfg.target_lufs),
             remeasuring: true,
             waiting,
@@ -3715,6 +3909,96 @@ mod tests {
     }
 
     #[test]
+    fn scenes_recover_at_reference_only_after_sustained_audio() {
+        let mut r = SceneRecovery::default();
+        let time = Instant::now();
+        let reference = 0.5;
+        let mut tick = |i: u64, level: f64| {
+            let at = time + Duration::from_millis(i * 100);
+            r.step(
+                Some(at),
+                &[level],
+                (Some(level), level),
+                reference,
+                -30.,
+                at,
+            )
+        };
+        // At reference 50%, -24 dBFS yields -30.02: normal, not unusually quiet.
+        for i in 0..25 {
+            assert!(!tick(i, -24.));
+        }
+        assert!(!tick(25, f64::NEG_INFINITY));
+        for i in 26..56 {
+            assert!(!tick(i, -24.));
+        }
+        assert!(tick(56, -24.));
+        for i in 57..60 {
+            assert!(!tick(i, -24.));
+        }
+        assert!(tick(60, -24.));
+        // Sounds quiet only *because* we lowered it: never authorize release.
+        for i in 61..110 {
+            assert!(!tick(i, -19.));
+        }
+        assert!(!tick(110, -24.));
+        assert!(!tick(150, -24.)); // Capture stall must not count toward dwell.
+    }
+
+    #[test]
+    fn scenes_only_borrow_the_mixer_level_and_return_to_saved_ceiling() {
+        let mut c = state();
+        let mixer = Mock::default();
+        let mut ss = [session("a", false)];
+        let p = normalize_path(EXE);
+        c.cfg.games.get_mut(&p).unwrap().fixed_volume = Some(0.5);
+        c.cfg.games.get_mut(&p).unwrap().measured_lufs = Some(-24.);
+        c.scanned(&ss);
+        c.apply(&mixer, &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.5);
+        c.dirty = false;
+        for _ in 0..2 {
+            c.apply_scene(
+                &mixer,
+                &mut ss[0],
+                p.clone(),
+                0.2,
+                0.5,
+                Some(Instant::now()),
+            );
+            c.apply(&mixer, &mut ss, &fg(), false);
+            assert_eq!(c.undo_baseline(&ss[0], &p), Some(0.5));
+            assert_eq!(ss[0].volume, 0.2);
+            c.apply_scene(
+                &mixer,
+                &mut ss[0],
+                p.clone(),
+                0.9,
+                0.5,
+                Some(Instant::now()),
+            );
+            assert_eq!(ss[0].volume, 0.5);
+            assert_eq!(c.undo_baseline(&ss[0], &p), Some(0.8));
+        }
+        assert!(!c.dirty);
+        assert_eq!(c.cfg.games[&p].fixed_volume, Some(0.5));
+        assert_eq!(c.cfg.games[&p].measured_lufs, Some(-24.));
+        assert!(c.scenes.is_empty() && c.temporary.is_empty() && c.guard.is_empty());
+    }
+
+    #[test]
+    fn startup_game_remeasure_does_not_release_an_absent_guard_owner() {
+        let (mut c, m, mut ss, p) = trimmed();
+        let mut other = session("b", false);
+        other.pid += 1;
+        c.change(Command::Remeasure(p.clone()), &[other]);
+        assert!(!c.remeasure.contains(&p));
+        c.apply(&m, &mut ss, &fg(), false);
+        assert!(c.has_owned_guard(&p, Some("a")));
+        assert_eq!(*m.volumes.borrow(), [0.25]);
+    }
+
+    #[test]
     fn startup_hot_pcm_after_last_hop_prevents_release() {
         let mut meter = LoudnessMeter::new(8000, 1, 4).unwrap();
         let mut cal = SessionCalibrator::new(-30., 10, 0.01);
@@ -3804,7 +4088,7 @@ mod tests {
                 },
                 &ss,
             );
-            assert!(c.remeasure.contains(&p) && c.has_start_guard(&p, Some("a")));
+            assert!(c.remeasure.contains(&p) && c.has_owned_guard(&p, Some("a")));
             c.apply(&m, &mut ss, &fg(), false);
             assert_eq!(*m.volumes.borrow(), [0.25]);
             // Simulate measurement finishing, but before the authoritative
@@ -4893,6 +5177,33 @@ mod tests {
             &ExclusionRules::new(&c.cfg),
         );
         assert!(!c.game_capture_choice.contains_key(&path));
+    }
+
+    #[test]
+    fn manual_measurement_gets_more_audible_windows_in_all_entry_points() {
+        let default = Settings::default().sample_count;
+        assert_eq!(measurement_samples(default, false), 60);
+        assert_eq!(measurement_samples(default, true), 150);
+        assert_eq!(measurement_samples(200, false), 200);
+        assert_eq!(measurement_samples(200, true), 200);
+        for count in [default, 200, 1200] {
+            let sessions = [session("a", false)];
+            for cmd in [
+                Command::Remeasure(EXE.into()),
+                Command::RemeasureSession("a".into()),
+                Command::RemeasureForeground(sessions[0].pid),
+            ] {
+                let mut c = state();
+                c.cfg.sample_count = count;
+                c.scanned(&sessions);
+                let earliest = Instant::now() + remeasure_timeout(count);
+                c.change(cmd, &sessions);
+                let overlay = c.pending_overlay(&sessions, &fg()).unwrap();
+                assert!(overlay.remeasuring);
+                assert_eq!(overlay.total, count.max(150));
+                assert!(c.remeasure_deadlines[&normalize_path(EXE)] >= earliest);
+            }
+        }
     }
 
     #[test]
