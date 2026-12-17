@@ -17,6 +17,16 @@ pub(crate) const DEFAULT_INITIAL_SAMPLE_COUNT: usize = 600;
 pub(crate) const MIN_INITIAL_SAMPLE_COUNT: usize = 150;
 pub(crate) const MAX_INITIAL_SAMPLE_COUNT: usize = 3000;
 
+pub(crate) fn step_initial_sample_count(current: usize, increase: bool) -> usize {
+    const STEP: usize = 150;
+    let next = if increase {
+        (current / STEP + 1) * STEP
+    } else {
+        (current.saturating_sub(1) / STEP) * STEP
+    };
+    next.clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT)
+}
+
 const DEFAULT_MIN_VOLUME: f32 = 0.005;
 const MAX_MIN_VOLUME: f32 = 0.5;
 

@@ -74,7 +74,7 @@ pub struct OverlayView {
 pub enum Command {
     SetGlobalTarget(f64, u64),
     SetRemeasureHotkey(String),
-    SetInitialSampleCount(usize),
+    StepInitialSampleCount(bool),
     ToggleTooltips,
     TogglePreferMixerVolume,
     ToggleHideIgnored,
@@ -329,6 +329,7 @@ struct InitialJob {
     last_rise: Option<(Instant, usize)>,
     pending_finish: Option<StartStep>,
     last_settling_drop: Option<Instant>,
+    verified_settle_mute_at: Option<Instant>,
 }
 impl InitialJob {
     fn new(key: String, now: Instant, total: usize) -> Self {
@@ -340,8 +341,21 @@ impl InitialJob {
             last_rise: None,
             pending_finish: None,
             last_settling_drop: None,
+            verified_settle_mute_at: None,
         }
     }
+    fn pause_settling_for_explicit_mute(&mut self, now: Instant, verified_muted: bool) {
+        if self.minute.complete() && verified_muted {
+            // Count only intervals bounded by two verified observations.
+            // An unknown/missing/replaced source cannot extend the deadline.
+            if let Some(last) = self.verified_settle_mute_at.replace(now) {
+                self.deadline += now.saturating_duration_since(last);
+            }
+        } else {
+            self.verified_settle_mute_at = None;
+        }
+    }
+
     fn candidate(&mut self, poll: InitialPoll<'_>) -> Option<StartStep> {
         if let Some(step) = self
             .pending_finish
@@ -985,11 +999,13 @@ impl Controller {
                 self.slider_revision = *revision;
                 return true;
             }
-            Command::SetInitialSampleCount(total) => {
-                self.cfg.initial_sample_count = (*total).clamp(
-                    config::MIN_INITIAL_SAMPLE_COUNT,
-                    config::MAX_INITIAL_SAMPLE_COUNT,
-                );
+            Command::StepInitialSampleCount(increase) => {
+                let next =
+                    config::step_initial_sample_count(self.cfg.initial_sample_count, *increase);
+                if next == self.cfg.initial_sample_count {
+                    return true;
+                }
+                self.cfg.initial_sample_count = next;
             }
             Command::SetRemeasureHotkey(measure) => {
                 self.cfg.remeasure_hotkey = measure.trim().into();
@@ -2541,11 +2557,31 @@ impl Controller {
             .retain(|p, k| self.guard.get(p).is_some_and(|(owner, _)| owner == k));
         let mut steps = Vec::new();
         let now = Instant::now();
+        let verified_muted: HashSet<_> = ss
+            .iter()
+            .filter(|s| {
+                s.active
+                    && s.muted
+                    && controllable(s)
+                    && !self.mutes.owns(s)
+                    && !self.uncertain_capture(s.pid)
+                    && !self.has_other_active_output(s, ss)
+                    && self
+                        .initial_jobs
+                        .get(&normalize_path(&s.exe_path))
+                        .is_some_and(|job| job.key == s.key && job.minute.complete())
+            })
+            .map(|s| s.key.as_str())
+            .collect();
+        for job in self.initial_jobs.values_mut() {
+            job.pause_settling_for_explicit_mute(now, verified_muted.contains(job.key.as_str()));
+        }
         let expired: Vec<_> = self
             .initial_jobs
             .iter()
             .filter(|(path, job)| {
                 now >= job.deadline
+                    && job.verified_settle_mute_at.is_none()
                     && !self.remeasure.contains(*path)
                     && !self
                         .pending_volume_feedback
@@ -3872,14 +3908,16 @@ mod tests {
     fn duration_changes_until_first_audible_job_then_snapshots() {
         let mut c = state();
         let path = normalize_path(EXE);
-        c.preference(&Command::SetInitialSampleCount(450), &[]);
+        c.preference(&Command::StepInitialSampleCount(false), &[]);
         assert_eq!(c.initial_total(&path, "a"), 450);
         let total = c.initial_total(&path, "a");
         c.initial_jobs.insert(
             path.clone(),
             InitialJob::new("a".into(), Instant::now(), total),
         );
-        c.preference(&Command::SetInitialSampleCount(900), &[]);
+        for _ in 0..3 {
+            c.preference(&Command::StepInitialSampleCount(true), &[]);
+        }
         assert_eq!(c.initial_total(&path, "a"), 450);
         assert_eq!(c.initial_total(&path, "b"), 900);
     }
@@ -4110,6 +4148,51 @@ mod tests {
             .unwrap();
         assert!(next.volume < first.volume && next.volume >= first.volume * 0.794_328_2);
         assert_eq!(job.minute.sample_count(), 150);
+    }
+
+    #[test]
+    fn settling_deadline_only_pauses_between_verified_explicit_mute_observations() {
+        let start = Instant::now();
+        let mut job = InitialJob::new("a".into(), start, 150);
+        let hop = LoudnessHop {
+            momentary_lufs: Some(-30.),
+            audible: true,
+        };
+        job.pause_settling_for_explicit_mute(start, true);
+        assert!(job.verified_settle_mute_at.is_none());
+        for _ in 0..150 {
+            job.minute.push(hop);
+        }
+        job.deadline = start + Duration::from_secs(8);
+        job.pause_settling_for_explicit_mute(start + Duration::from_secs(1), true);
+        job.pause_settling_for_explicit_mute(start + Duration::from_secs(11), true);
+        assert_eq!(job.deadline, start + Duration::from_secs(18));
+        job.pause_settling_for_explicit_mute(start + Duration::from_secs(16), false);
+        assert_eq!(job.deadline, start + Duration::from_secs(18));
+        assert!(job.verified_settle_mute_at.is_none());
+    }
+
+    #[test]
+    fn expired_settle_waits_only_for_same_active_explicitly_muted_session() {
+        let (mut c, m, mut ss, path) = trimmed();
+        let now = Instant::now();
+        let mut job = InitialJob::new(ss[0].key.clone(), now, 150);
+        for _ in 0..150 {
+            job.minute.push(LoudnessHop {
+                momentary_lufs: Some(-30.),
+                audible: true,
+            });
+        }
+        job.deadline = now;
+        c.initial_jobs.insert(path.clone(), job);
+        ss[0].muted = true;
+        let rules = ExclusionRules::new(&c.cfg);
+        c.measure(&m, &mut ss, &rules);
+        assert!(c.initial_jobs.contains_key(&path));
+        assert!(c.temporary.contains_key(&ss[0].key));
+        ss[0].active = false;
+        c.measure(&m, &mut ss, &rules);
+        assert!(!c.initial_jobs.contains_key(&path));
     }
 
     #[test]

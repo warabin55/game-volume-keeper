@@ -39,7 +39,10 @@ const RULE_LEFT: i32 = 30;
 const RULE_BUTTON_BOTTOM: i32 = 68;
 const ADD_RULE_WIDTH: i32 = 112;
 const FIRST: i32 = LIST_TOP + 45;
-use crate::{config::normalize_path, dialogs, startup, update};
+use crate::{
+    config::{normalize_path, step_initial_sample_count},
+    dialogs, startup, update,
+};
 use std::time::{Duration, Instant};
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -409,16 +412,6 @@ fn overlay_log(event: &str, trace: &PopupTrace, reason: &str) {
             }
         );
     }
-}
-fn initial_duration_step(current: usize, increase: bool) -> usize {
-    use crate::config::{MAX_INITIAL_SAMPLE_COUNT, MIN_INITIAL_SAMPLE_COUNT};
-    const STEP: usize = 150;
-    let next = if increase {
-        (current / STEP + 1) * STEP
-    } else {
-        (current.saturating_sub(1) / STEP) * STEP
-    };
-    next.clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT)
 }
 
 fn sample_seconds(count: usize) -> String {
@@ -1128,7 +1121,6 @@ enum PressIdentity {
 #[derive(Debug, PartialEq, Eq)]
 enum SettingPress {
     Toggle(bool),
-    InitialDuration(usize),
     Startup(startup::Status),
     Hotkey { spec: String, registered: bool },
     Request,
@@ -2166,7 +2158,7 @@ impl Ui {
             30,
             "−",
             InitialDuration(false),
-            initial_duration_step(count, false) != count,
+            step_initial_sample_count(count, false) != count,
         );
         d.text(390, duration_y, 66, &initial_duration_text(count), LIGHT);
         d.btn(
@@ -2175,7 +2167,7 @@ impl Ui {
             30,
             "＋",
             InitialDuration(true),
-            initial_duration_step(count, true) != count,
+            step_initial_sample_count(count, true) != count,
         );
         c.label(
             c.area(35, SETTINGS_OPTIONS_Y + 34, w - 70, 22),
@@ -2791,8 +2783,8 @@ impl Ui {
             }
             Action::InitialDuration(increase) => {
                 let count = cfg.initial_sample_count;
-                (initial_duration_step(count, increase) != count)
-                    .then_some(SettingPress::InitialDuration(count))
+                (step_initial_sample_count(count, increase) != count)
+                    .then_some(SettingPress::Request)
             }
             Action::Bypass if view.armed => Some(SettingPress::Toggle(view.bypass)),
             Action::Bypass => return None,
@@ -3622,13 +3614,7 @@ impl Ui {
             OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
             Tips => self.send(Command::ToggleTooltips),
             PreferMixerVolume => self.send(Command::TogglePreferMixerVolume),
-            InitialDuration(increase) => {
-                let count = cfg.initial_sample_count;
-                let next = initial_duration_step(count, increase);
-                if next != count {
-                    self.send(Command::SetInitialSampleCount(next));
-                }
-            }
+            InitialDuration(increase) => self.send(Command::StepInitialSampleCount(increase)),
             Check => update::check_async(),
             Install => {
                 if !self.ready || UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
@@ -5304,12 +5290,12 @@ pub fn run(
 mod tests {
     #[test]
     fn initial_duration_buttons_step_by_fifteen_seconds_and_stop_at_bounds() {
-        assert_eq!(initial_duration_step(600, false), 450);
-        assert_eq!(initial_duration_step(600, true), 750);
-        assert_eq!(initial_duration_step(601, false), 600);
-        assert_eq!(initial_duration_step(601, true), 750);
-        assert_eq!(initial_duration_step(150, false), 150);
-        assert_eq!(initial_duration_step(3000, true), 3000);
+        assert_eq!(step_initial_sample_count(600, false), 450);
+        assert_eq!(step_initial_sample_count(600, true), 750);
+        assert_eq!(step_initial_sample_count(601, false), 600);
+        assert_eq!(step_initial_sample_count(601, true), 750);
+        assert_eq!(step_initial_sample_count(150, false), 150);
+        assert_eq!(step_initial_sample_count(3000, true), 3000);
         assert_eq!(initial_duration_text(600), "60 秒");
         assert_eq!(initial_duration_text(601), "60.1 秒");
         assert_eq!(audible_progress(600, 3000), "有音 60 / 300 秒");
