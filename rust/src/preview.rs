@@ -27,21 +27,27 @@ fn phase(midi: i32) -> f64 {
     TAU * 440. * 2f64.powf((midi - 69) as f64 / 12.)
 }
 
-// PCG64 XSL-RR initialized with the same state as numpy.default_rng(42).
+fn smooth_unit(x: f64) -> f64 {
+    let x = x.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+// Deterministic band-limited texture, not an audio asset. Two low-pass
+// stages remove hiss; subtracting a slow follower removes the rumble.
 fn ground_noise() -> Vec<f64> {
-    let mut state = 274674114334540486603088602300644985544u128;
-    let mut noise = vec![0.; FRAMES + 30];
-    for sample in &mut noise[15..15 + FRAMES] {
-        state = state
-            .wrapping_mul(47026247687942121848144207491837523525)
-            .wrapping_add(332724090758049132448979897138935081983);
-        let bits = ((state >> 64) as u64 ^ state as u64).rotate_right((state >> 122) as u32);
-        *sample = (bits >> 11) as f64 / (1u64 << 52) as f64 - 1.;
-    }
-    let kernel: [f64; 31] = std::array::from_fn(|i| (1. - (TAU * i as f64 / 30.).cos()) / 30.);
-    noise
-        .windows(31)
-        .map(|w| w.iter().zip(&kernel).map(|(x, k)| x * k).sum())
+    let mut state = 0x6d2b_79f5u32;
+    let (mut fast, mut rounded, mut slow) = (0., 0., 0.);
+    (0..FRAMES)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let raw = f64::from(state) / 2147483648. - 1.;
+            fast += 0.12 * (raw - fast);
+            rounded += 0.12 * (fast - rounded);
+            slow += 0.018 * (rounded - slow);
+            rounded - slow
+        })
         .collect()
 }
 
@@ -65,76 +71,81 @@ impl Scene {
                 frame[1] += r * value;
             }
         };
-        let swell = |a: f64| (a / 0.27).min(1.) * ((1.83 - a) / 0.43).clamp(0., 1.);
+        // Low mids carry the weight when the sub-bass can't be reproduced.
+        // Gently overlapping voices, with fundamentals about 110-294 Hz.
         let chords = [
-            [45, 60, 64, 67],
-            [41, 60, 65, 69],
-            [48, 62, 64, 67],
-            [43, 59, 62, 67],
+            [45, 52, 57, 60],
+            [41, 53, 57, 60],
+            [48, 55, 60, 64],
+            [43, 55, 59, 62],
         ];
-        for (i, chord) in chords.iter().enumerate() {
+        for (i, chord) in chords.into_iter().enumerate() {
             let start = 1.6 * i as f64;
             let bass = phase(chord[0]);
-            add(start, 1.83, 0., &|a, _| {
-                0.105 * swell(a) * ((bass * a).sin() + 0.25 * (2. * bass * a).sin())
+            let body = |a: f64| smooth_unit(a / 0.24) * smooth_unit((1.95 - a) / 0.53);
+            add(start, 1.95, 0., &|a, _| {
+                let p = bass * a;
+                body(a) * (0.10 * p.sin() + 0.18 * (2. * p).sin() + 0.06 * (3. * p).sin())
             });
-            for (j, &note) in chord[1..].iter().enumerate() {
+            for (j, note) in chord[1..].iter().enumerate() {
                 let j = j as f64;
-                let freq = phase(note);
-                add(start, 1.83, (j - 1.) * 0.58, &|a, _| {
-                    let shimmer = 0.23 * (TAU * (0.33 + j * 0.11) * a + j).sin();
-                    0.12 * swell(a) * ((freq * a + shimmer).sin() + 0.16 * (2. * freq * a).sin())
+                let w = phase(*note);
+                add(start, 1.95, (j - 1.) * 0.52, &|a, _| {
+                    let p = w * a + 0.28 * (TAU * (0.36 + j * 0.09) * a + j).sin();
+                    let chorus = (w * 1.0025 * a + j).sin();
+                    body(a) * (0.10 * p.sin() + 0.042 * chorus + 0.021 * (2. * p).sin())
                 });
             }
         }
-        let melody = [
-            (0.25, 72),
-            (0.72, 76),
-            (1.33, 79),
-            (2.04, 77),
-            (2.49, 76),
-            (3.23, 74),
-            (3.81, 76),
-            (4.20, 79),
-            (4.98, 74),
-            (5.52, 72),
-        ];
-        for (i, (start, note)) in melody.into_iter().enumerate() {
-            let freq = phase(note);
-            add(
-                start,
-                6.4,
-                if i % 2 == 0 { 0.32 } else { -0.32 },
-                &|a, _| {
-                    let p = freq * a;
-                    let env = (a / 0.022).min(1.) * (-a / 0.26).exp();
-                    0.29 * env
-                        * (p.sin()
-                            + 0.33 * (2. * p).sin()
-                            + 0.17 * (3. * p).sin()
-                            + 0.10 * (5. * p).sin())
-                },
-            );
-        }
+
+        // Short, rounded action cues: downward resonance plus a softer,
+        // wider pair of reflections. Bright details are lower in the mix.
         let ground = ground_noise();
-        for (start, pan) in [(1.07, -0.45), (1.64, 0.30), (2.21, -0.30), (3.67, 0.48)] {
-            add(start, 6.4, pan, &|a, i| {
-                let hit = (a / 0.016).min(1.) * (-a / 0.062).exp();
-                0.28 * hit
-                    * ((TAU * (78. * a + 2. * (1. - (-a / 0.07).exp()))).sin() + 2.9 * ground[i])
+        for (start, pan, strength) in [
+            (0.58, -0.22, 0.80),
+            (1.55, 0.36, 1.0),
+            (3.22, -0.35, 0.78),
+            (4.46, 0.22, 1.15),
+        ] {
+            add(start, 0.78, pan, &|a, i| {
+                let hit =
+                    smooth_unit(a / 0.019) * (-a / 0.15).exp() * smooth_unit((0.78 - a) / 0.15);
+                let p = TAU * (104. * a + 4.4 * (1. - (-a / 0.052).exp()));
+                strength
+                    * hit
+                    * (0.26 * p.sin()
+                        + 0.14 * (1.84 * p).sin()
+                        + 0.9 * ground[i] * (-a / 0.095).exp())
             });
+            for (delay, side) in [(0.056, -0.65), (0.091, 0.65)] {
+                add(start + delay, 0.73, side, &|a, i| {
+                    let air =
+                        smooth_unit(a / 0.055) * (-a / 0.21).exp() * smooth_unit((0.73 - a) / 0.19);
+                    // A short, soft upper-mid reflection gives small speakers
+                    // an audible edge without making the low-mid bed brighter.
+                    let edge = smooth_unit(a / 0.010) * (-a / 0.078).exp();
+                    let detail =
+                        (TAU * (1880. * a + side)).sin() + 0.57 * (TAU * (2710. * a - side)).sin();
+                    strength
+                        * (air * (0.045 * (TAU * 177. * a).sin() + 0.27 * ground[i])
+                            + 0.14 * edge * detail)
+                });
+            }
         }
-        for (i, note) in [79, 84, 88].into_iter().enumerate() {
-            let freq = phase(note);
-            add(
-                4.52 + i as f64 * 0.094,
-                6.4,
-                0.47 - i as f64 * 0.23,
-                &|a, _| {
-                    let ring = (a / 0.014).min(1.) * (-a / 0.13).exp();
-                    0.35 * ring * ((freq * a).sin() + 0.19 * (3. * freq * a).sin())
-                },
-            );
+        for (start, note, pan) in [
+            (0.32, 60, 0.24),
+            (1.99, 64, -0.26),
+            (3.72, 62, 0.34),
+            (4.67, 67, -0.24),
+            (5.37, 60, 0.28),
+        ] {
+            let w = phase(note);
+            add(start, 0.83, pan, &|a, _| {
+                let env =
+                    smooth_unit(a / 0.055) * (-a / 0.25).exp() * smooth_unit((0.83 - a) / 0.22);
+                let p = w * a;
+                env * (0.12 * p.sin() + 0.044 * (2. * p).sin() + 0.014 * (3. * p).sin())
+            });
         }
         let shape = [
             (0., 0.60),
@@ -157,8 +168,8 @@ impl Scene {
             let (t1, v1) = shape[k + 1];
             let phrase = v0 + (v1 - v0) * (t - t0) / (t1 - t0);
             let fade =
-                ((FRAMES - 1 - i) as f64 / (0.38 * RATE as f64)).min(1.) * (t / 0.10).min(1.);
-            pcm.extend(frame.map(|x| ((3.1 * x * phrase).tanh() * fade) as f32));
+                smooth_unit((FRAMES - 1 - i) as f64 / (0.38 * RATE as f64)) * smooth_unit(t / 0.10);
+            pcm.extend(frame.map(|x| ((2.4 * x * phrase).tanh() * fade) as f32));
         }
         let peak = pcm.iter().map(|s| s.abs()).fold(0f32, f32::max) as f64;
         let mut meter = LoudnessMeter::new(RATE as u32, 2, 3).expect("valid stereo format");
@@ -493,19 +504,45 @@ mod tests {
     }
 
     #[test]
-    fn python_scene_reference() {
+    fn scene_has_low_mid_body_dynamic_contrast_and_safe_level() {
         let scene = Scene::reference();
-        assert_eq!(scene.pcm.len(), 2 * 307200);
+        assert_eq!(scene.pcm.len(), 2 * FRAMES);
+        assert_eq!(&scene.pcm[..2], &[0.; 2]);
+        assert_eq!(&scene.pcm[2 * FRAMES - 2..], &[0.; 2]);
+        let rms = |start: usize, end: usize| {
+            let section = &scene.pcm[2 * start..2 * end];
+            (section.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / section.len() as f64)
+                .sqrt()
+        };
+        let quiet = rms(RATE * 26 / 10, RATE * 29 / 10);
+        let loud = rms(RATE * 45 / 10, RATE * 48 / 10);
         assert!(
-            (scene.lufs + 7.625344381589333).abs() < 1e-5,
-            "{}",
-            scene.lufs
+            quiet > 0.025 && (1.7..7.).contains(&(loud / quiet)),
+            "{quiet} {loud}"
         );
-        assert!(
-            (scene.peak - 0.9753523428089792).abs() < 1e-6,
-            "{}",
-            scene.peak
-        );
+
+        // Spectral check on a settled 0.25-s bed section with three 100-320 Hz voices.
+        let n = RATE / 4;
+        let frames = &scene.pcm[RATE * 2..2 * (RATE + n)];
+        let power = |hz: usize| {
+            let (re, im) = frames
+                .chunks_exact(2)
+                .enumerate()
+                .fold((0., 0.), |(re, im), (i, x)| {
+                    let a = TAU * i as f64 / n as f64;
+                    let y = 0.25 * (1. - a.cos()) * f64::from(x[0] + x[1]);
+                    let (sin, cos) = (TAU * i as f64 * hz as f64 / RATE as f64).sin_cos();
+                    (re + y * cos, im + y * sin)
+                });
+            re * re + im * im
+        };
+        let body = (100..=320).step_by(4).map(power).sum::<f64>();
+        let other = (20..100)
+            .step_by(4)
+            .chain((324..=1996).step_by(4))
+            .map(power)
+            .sum::<f64>();
+        assert!(body > 2. * other, "low-mid/body ratio {}", body / other);
         assert_eq!(scene.gain(0.), scene.gain(-15.));
         assert_eq!(scene.gain(-80.), scene.gain(-60.));
         assert_eq!(scene.gain(f32::NAN), scene.gain(-34.5));
