@@ -526,6 +526,26 @@ impl AudioBackend {
             .ok_or_else(|| "Audio session no longer available".into())
     }
 
+    // The inventory may be up to one scan old. Check the exact retained
+    // session immediately before every temporary trim / release step.
+    pub fn set_starting_volume(
+        &self,
+        key: &str,
+        expected: f32,
+        value: f32,
+    ) -> Result<(), VolumeWriteError> {
+        let mixer = self.mixer(key)?;
+        let control: IAudioSessionControl2 = mixer.cast().map_err(win_error)?;
+        unsafe {
+            if control.GetState().map_err(win_error)? != AudioSessionStateActive
+                || mixer.GetMute().map_err(win_error)?.as_bool()
+            {
+                return Err("音声セッションの再生待ち".to_string().into());
+            }
+        }
+        self.set_volume(key, expected, value)
+    }
+
     pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {
         let target = volume_target(value)?;
         let mixer = self.mixer(key)?;

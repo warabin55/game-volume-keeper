@@ -50,7 +50,7 @@ An `ExitCode` of `0` indicates success. The import writes to `%LOCALAPPDATA%\Gam
 - Double-clicking an executable not registered for Windows startup opens a preview. It saves settings but doesn't change the mixer. Exit from the tray before switching modes.
 - With fresh settings, the first time you close the control window with ×, “Start with Windows” is selected by default. Clear it before confirming if you don't want it. Once registered, double-clicking that same executable also enables mixer control.
 - Play audio in a game and check the list in Settings. The app detects games from Steam and other launchers. If a game isn't listed, add the running app or specify its folder. Exclusions take precedence over detection.
-- By default, automatic adjustment only lowers volume. Manual remeasurement can also raise it to match your LUFS target. You can pin a game's level or have the app mute it while it's in the background.
+- For a game with no saved level, once capture starts on a single session, the app temporarily caps its volume at 25% (or your configured minimum if higher). It never turns up a lower starting level. After measurement it gradually releases the trim during audible playback, never above the original level. Sound before detection is unaffected. Regular automatic adjustment only lowers volume by default. Manual remeasurement can also raise it to match your LUFS target. You can pin a game's level or have the app mute it while it's in the background.
 
 ## Updates and development
 

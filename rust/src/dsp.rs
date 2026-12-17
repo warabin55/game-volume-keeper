@@ -217,6 +217,10 @@ impl SessionCalibrator {
         }
     }
 
+    pub fn restart(&mut self) {
+        *self = Self::new(self.target, self.required, self.floor);
+    }
+
     pub fn sample_count(&self) -> usize {
         self.levels.len()
     }
