@@ -1,5 +1,5 @@
 //! Calibration preview. All levels are target LUFS, never mixer percentages.
-use crate::dsp::{LoudnessMeter, integrated_lufs};
+use crate::dsp::{LoudnessMeter, MinuteEstimator};
 use std::{
     f64::consts::TAU,
     sync::{
@@ -19,7 +19,7 @@ type Pcm = [i16; BLOCK * 2];
 
 struct Scene {
     pcm: Vec<f32>,
-    lufs: f64,
+    reference_lufs: f64,
     peak: f64,
 }
 
@@ -49,6 +49,19 @@ fn ground_noise() -> Vec<f64> {
             rounded - slow
         })
         .collect()
+}
+
+// Meter one complete cycle without giving the beginning of the repeating
+// sample fewer 400 ms windows. A 400 ms warm-up also settles K-weighting.
+fn loop_reference(pcm: &[f32]) -> Option<f64> {
+    let mut meter = LoudnessMeter::new(RATE as u32, 2, 3).expect("valid stereo format");
+    let warmup = 2 * RATE * 4 / 10;
+    meter.feed_hops(&pcm[pcm.len() - warmup..]);
+    let mut estimator = MinuteEstimator::default();
+    for hop in meter.feed_hops(pcm) {
+        estimator.push(hop);
+    }
+    estimator.reference_lufs()
 }
 
 impl Scene {
@@ -172,9 +185,12 @@ impl Scene {
             pcm.extend(frame.map(|x| ((2.4 * x * phrase).tanh() * fade) as f32));
         }
         let peak = pcm.iter().map(|s| s.abs()).fold(0f32, f32::max) as f64;
-        let mut meter = LoudnessMeter::new(RATE as u32, 2, 3).expect("valid stereo format");
-        let lufs = integrated_lufs(&meter.feed(&pcm)).expect("non-silent reference");
-        Self { pcm, lufs, peak }
+        let reference_lufs = loop_reference(&pcm).expect("non-silent reference");
+        Self {
+            pcm,
+            reference_lufs,
+            peak,
+        }
     }
 
     fn gain(&self, target: f32) -> f64 {
@@ -184,7 +200,7 @@ impl Scene {
             -34.5
         };
         10f64
-            .powf((target as f64 - self.lufs) / 20.)
+            .powf((target as f64 - self.reference_lufs) / 20.)
             .min(0.5 / self.peak)
     }
 }
@@ -550,17 +566,40 @@ mod tests {
     }
 
     #[test]
+    fn game_reference_holds_at_minus_50_and_peak_is_bounded_at_maximum() {
+        let scene = Scene::reference();
+        let mut pcm = Vec::with_capacity(2 * FRAMES);
+        let mut block = [0; BLOCK * 2];
+        let mut render = Renderer::default();
+        for _ in 0..FRAMES / BLOCK {
+            render.render(scene, -50., &mut block);
+            pcm.extend(block.map(|x| x as f32 / 32767.));
+        }
+        let reference = loop_reference(&pcm).unwrap();
+        assert!((reference + 50.).abs() < 0.51, "{reference}");
+
+        let mut render = Renderer::default();
+        for _ in 0..FRAMES / BLOCK {
+            render.render(scene, MAX_AUDITION_LUFS, &mut block);
+            // Half-scale rounded to the nearest representable PCM sample.
+            assert!(block.iter().all(|x| x.unsigned_abs() <= 16_384));
+        }
+    }
+
+    #[test]
     fn offline_loop_and_ramp() {
         let scene = Scene::reference();
         let mut render = Renderer::default();
         let mut block = [0; BLOCK * 2];
-        let mut meter = LoudnessMeter::new(RATE as u32, 2, 3).unwrap();
-        let mut levels = Vec::new();
+        let mut pcm = Vec::with_capacity(2 * FRAMES);
         for _ in 0..FRAMES / BLOCK {
             render.render(scene, -34.5, &mut block);
-            levels.extend(meter.feed(&block.map(|x| x as f32 / 32767.)));
+            pcm.extend(block.map(|x| x as f32 / 32767.));
         }
-        assert!((integrated_lufs(&levels).unwrap() + 34.5).abs() < 0.001);
+        // The 0.5 LU histogram bins can reround the percentile after a
+        // gain change; allow that quantization in addition to PCM rounding.
+        let reference = loop_reference(&pcm).unwrap();
+        assert!((reference + 34.5).abs() < 0.51, "{reference}");
         assert_eq!(render.cursor, 0);
         render.render(scene, -34.5, &mut block);
         let mut unchanged = Renderer {

@@ -152,6 +152,7 @@ impl LoudnessMeter {
 
     /// Input is a packet of complete interleaved frames. Emit one level at
     /// 400 ms and every subsequent 100 ms, including -infinity for silence.
+    #[cfg(test)]
     pub fn feed(&mut self, samples: &[f32]) -> Vec<f64> {
         let mut out = Vec::new();
         self.feed_with(samples, false, |hop| {
@@ -307,6 +308,7 @@ impl MinuteEstimator {
     }
 }
 
+#[cfg(test)]
 pub fn integrated_lufs(levels: &[f64]) -> Option<f64> {
     let powers = levels
         .iter()

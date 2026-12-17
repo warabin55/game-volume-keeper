@@ -423,12 +423,71 @@ struct InitialPoll<'a> {
     floor: f32,
 }
 
+const CAPTURE_GAIN_SETTLE: Duration = Duration::from_millis(150);
+const CAPTURE_GAIN_FRESH: Duration = Duration::from_millis(225);
+
+#[derive(Default)]
+struct CaptureGainEpoch {
+    scalar: Option<f32>,
+    drain_until: Option<Instant>,
+    last_accepted: Option<Instant>,
+}
+
+impl CaptureGainEpoch {
+    // Return (reset the DSP window, post-session scalar if this batch is safe).
+    fn capture(
+        &mut self,
+        gain: f32,
+        now: Instant,
+        gap: bool,
+        received: Option<Instant>,
+        batch_duration: Duration,
+    ) -> (bool, Option<f32>) {
+        let gain = (gain.is_finite() && gain > 0.0 && gain <= 1.0).then_some(gain);
+        if gap || self.scalar != gain {
+            self.scalar = gain;
+            self.drain_until = Some(now + CAPTURE_GAIN_SETTLE);
+            self.last_accepted = None;
+            return (true, None);
+        }
+        let Some(received) = received else {
+            return (false, None);
+        };
+        if now.saturating_duration_since(received) > CAPTURE_GAIN_FRESH
+            || batch_duration > CAPTURE_GAIN_FRESH
+        {
+            self.last_accepted = None;
+            return (true, None);
+        }
+        if let Some(until) = self.drain_until {
+            // Drop the first whole batch received after the settle boundary:
+            // it can include an older frame, even when the last arrival is fresh.
+            if received >= until {
+                self.drain_until = None;
+            }
+            return (false, None);
+        }
+        let reset = self
+            .last_accepted
+            .is_some_and(|last| received.saturating_duration_since(last) > CAPTURE_GAIN_FRESH);
+        self.last_accepted = Some(received);
+        (reset, gain)
+    }
+}
+
+fn capture_source_lufs(level: f64, gain: f32) -> f64 {
+    level - 20. * f64::from(gain).log10()
+}
+
 struct Stream {
     key: String,
     pid: u32,
     cap: Capture,
     pcm: Vec<f32>,
     meter: LoudnessMeter,
+    gain_epoch: CaptureGainEpoch,
+    source_unsettled: f64,
+    source_window_ready: bool,
     initial_hops: Vec<LoudnessHop>,
     captured_at: Option<Instant>,
 }
@@ -444,20 +503,52 @@ impl Stream {
             cap,
             pcm: Vec::new(),
             meter,
+            gain_epoch: CaptureGainEpoch::default(),
+            source_unsettled: f64::NEG_INFINITY,
+            source_window_ready: false,
             initial_hops: Vec::new(),
             captured_at: None,
         }))
     }
-    fn levels(&mut self) -> Result<(), String> {
-        self.captured_at = self.cap.read_into(&mut self.pcm)?;
-        if self.cap.take_gap() {
+    fn levels(&mut self, gain: f32) -> Result<(), String> {
+        self.captured_at = None;
+        self.source_unsettled = f64::NEG_INFINITY;
+        self.initial_hops.clear();
+        let received = self.cap.read_into(&mut self.pcm)?;
+        let gap = self.cap.take_gap();
+        let channels = self.cap.channels().max(1) as usize;
+        let batch_duration = Duration::from_secs_f64(
+            (self.pcm.len() / channels) as f64 / f64::from(self.cap.sample_rate()),
+        );
+        let (reset, stable_gain) =
+            self.gain_epoch
+                .capture(gain, Instant::now(), gap, received, batch_duration);
+        if reset {
+            self.source_window_ready = false;
             self.meter = LoudnessMeter::new(
                 self.cap.sample_rate(),
                 self.cap.channels(),
                 self.cap.channel_mask(),
             )?;
         }
+        let Some(stable_gain) = stable_gain else {
+            return Ok(());
+        };
         self.initial_hops = self.meter.feed_hops(&self.pcm);
+        self.source_window_ready |= self
+            .initial_hops
+            .iter()
+            .any(|hop| hop.momentary_lufs.is_some());
+        // Process loopback is affected by session gain. Keep the actual raw
+        // audio/silence test, but estimate loudness at unity session gain so
+        // the same attenuation is not applied a second time.
+        for hop in &mut self.initial_hops {
+            hop.momentary_lufs = hop
+                .momentary_lufs
+                .map(|v| capture_source_lufs(v, stable_gain));
+        }
+        self.source_unsettled = capture_source_lufs(self.meter.unsettled_lufs(), stable_gain);
+        self.captured_at = received;
         Ok(())
     }
 }
@@ -2934,7 +3025,7 @@ impl Controller {
                 || (scoped.is_some() && self.has_same_game_sibling(&p, &s.key, ss))
                 || !self.reference_inventory_complete;
             let st = self.streams.get_mut(&p).unwrap();
-            match st.levels() {
+            match st.levels(s.volume) {
                 Ok(()) => {}
                 Err(e) => {
                     self.status = e;
@@ -2973,8 +3064,8 @@ impl Controller {
                     now,
                     started: starting,
                     hops,
-                    raw_audible: fresh && st.meter.recent_audible(),
-                    unsettled: st.meter.unsettled_lufs(),
+                    raw_audible: fresh && st.source_window_ready && st.meter.recent_audible(),
+                    unsettled: st.source_unsettled,
                     current: s.volume,
                     original,
                     target,
@@ -3008,8 +3099,8 @@ impl Controller {
                 now,
                 started: starting,
                 hops,
-                raw_audible: fresh && st.meter.recent_audible(),
-                unsettled: st.meter.unsettled_lufs(),
+                raw_audible: fresh && st.source_window_ready && st.meter.recent_audible(),
+                unsettled: st.source_unsettled,
                 current: s.volume,
                 original: 1.0,
                 target,
@@ -3950,6 +4041,100 @@ mod tests {
         game.manual_volume = None;
         game.measured_lufs = Some(-17.);
         assert!(!new_game_trim(&game, 1.));
+    }
+
+    #[test]
+    fn captured_lufs_reconstructs_same_goal_across_session_scalars() {
+        let source = -18.26;
+        let mut goals = Vec::new();
+        for gain in [1.0_f32, 0.5, 0.25] {
+            let captured = source + 20. * f64::from(gain).log10();
+            assert!((capture_source_lufs(captured, gain) - source).abs() < 1e-10);
+            assert_eq!(
+                capture_source_lufs(f64::NEG_INFINITY, gain),
+                f64::NEG_INFINITY
+            );
+            let mut estimator = MinuteEstimator::new(150);
+            for _ in 0..150 {
+                estimator.push(LoudnessHop {
+                    momentary_lufs: Some(capture_source_lufs(captured, gain)),
+                    audible: true,
+                });
+            }
+            goals.push(crate::dsp::gain_for_target(
+                estimator.reference_lufs().unwrap(),
+                -30.,
+                0.01,
+            ));
+        }
+        assert_eq!(goals, vec![goals[0]; 3]);
+        assert!(goals[0] > 0.24 && goals[0] < 0.26);
+    }
+
+    #[test]
+    fn capture_gain_epoch_drains_crossing_stale_and_gap_batches() {
+        let now = Instant::now();
+        let batch = Duration::from_millis(40);
+        let t = |ms| now + Duration::from_millis(ms);
+        let mut state = CaptureGainEpoch::default();
+        assert_eq!(
+            state.capture(0.5, t(0), false, Some(t(0)), batch),
+            (true, None)
+        );
+        assert_eq!(
+            state.capture(0.5, t(120), false, Some(t(120)), batch),
+            (false, None)
+        );
+        assert_eq!(
+            state.capture(0.5, t(160), false, Some(t(160)), batch),
+            (false, None)
+        );
+        assert_eq!(
+            state.capture(0.5, t(200), false, Some(t(200)), batch),
+            (false, Some(0.5))
+        );
+        assert_eq!(
+            state.capture(0.25, t(240), false, Some(t(240)), batch),
+            (true, None)
+        );
+        assert_eq!(
+            state.capture(0.25, t(450), false, Some(t(200)), batch),
+            (true, None)
+        );
+        assert_eq!(
+            state.capture(0.25, t(480), false, Some(t(480)), batch),
+            (false, None)
+        );
+        assert_eq!(
+            state.capture(0.25, t(520), false, Some(t(520)), batch),
+            (false, Some(0.25))
+        );
+        assert_eq!(
+            state.capture(0.25, t(560), true, Some(t(560)), batch),
+            (true, None)
+        );
+        assert_eq!(
+            state.capture(0.25, t(740), false, Some(t(740)), batch),
+            (false, None)
+        );
+        assert_eq!(
+            state.capture(0.25, t(780), false, Some(t(780)), batch),
+            (false, Some(0.25))
+        );
+        assert_eq!(
+            state.capture(
+                0.25,
+                t(810),
+                false,
+                Some(t(810)),
+                Duration::from_millis(500)
+            ),
+            (true, None)
+        );
+        assert_eq!(
+            state.capture(f32::NAN, t(850), false, Some(t(850)), batch),
+            (true, None)
+        );
     }
 
     #[test]
