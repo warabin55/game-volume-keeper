@@ -2263,7 +2263,11 @@ impl Controller {
                             .unwrap_or(original)
                             .max(original);
                         g.fixed_volume
-                            .filter(|_| !prefer_mixer && !self.manual_game_skip.contains(&s.key))
+                            .filter(|_| {
+                                (g.measured_lufs.is_none() || s.active)
+                                    && !prefer_mixer
+                                    && !self.manual_game_skip.contains(&s.key)
+                            })
                             .map(|v| v.min(ceiling))
                     })
             });
@@ -2378,7 +2382,7 @@ impl Controller {
             }
             if managed {
                 // A mixer-priority skip is not the first application of a remembered level.
-                if !prefer_mixer || fixed.is_some() || pending_before.is_some() {
+                if (s.active && !prefer_mixer) || fixed.is_some() || pending_before.is_some() {
                     self.managed_session_seen.insert(s.key.clone());
                 }
                 self.applied.insert(s.key.clone(), s.volume);
@@ -2626,7 +2630,22 @@ impl Controller {
     }
 
     fn initial_capture_safe(&self, path: &str, key: &str, ss: &[AudioSession]) -> bool {
-        self.reference_inventory_complete && !self.has_same_game_sibling(path, key, ss)
+        self.reference_inventory_complete
+            && !ss.iter().any(|other| {
+                other.key != key
+                    && normalize_path(&other.exe_path) == path
+                    && (other.active || !controllable(other))
+            })
+            && !self
+                .session_devices
+                .iter()
+                .any(|(other, (device, _, exe, _, active))| {
+                    other != key
+                        && exe == path
+                        && *active
+                        && self.endpoint_may_be_active(device)
+                        && !ss.iter().any(|row| &row.key == other)
+                })
     }
 
     fn choose_game_capture(
@@ -4822,6 +4841,47 @@ mod tests {
         c.apply(&m, &mut other, &fg(), false);
         assert!(c.temporary.is_empty() && c.guard.is_empty());
         assert_eq!(other[0].volume, 0.8);
+    }
+
+    #[test]
+    fn initial_measurement_ignores_only_verified_inactive_live_siblings() {
+        let (mut c, m, [active], path) = trimmed();
+        let mut inactive = session("inactive", false);
+        inactive.active = false;
+        let mut rows = [active, inactive];
+        c.scanned(&rows);
+        let rules = ExclusionRules::new(&c.cfg);
+        c.choose_game_capture(&rows, &HashMap::new(), Instant::now(), &rules);
+        assert_eq!(c.game_capture_choice[&path].key, "a");
+        assert!(c.initial_capture_safe(&path, "a", &rows));
+        assert!(c.session_only_scope(&path, "a", &rows, true));
+
+        rows[1].active = true;
+        c.scanned(&rows);
+        assert!(!c.initial_capture_safe(&path, "a", &rows));
+        assert!(!c.initial_capture_safe(&path, "a", &rows[..1]));
+        rows[1].active = false;
+        c.reference_inventory_complete = false;
+        assert!(!c.initial_capture_safe(&path, "a", &rows));
+        c.scanned(&rows);
+        assert!(c.initial_capture_safe(&path, "a", &rows));
+
+        c.apply_start(
+            &m,
+            &mut rows[0],
+            path.clone(),
+            StartStep {
+                volume: 0.2,
+                completed: Some(-20.),
+            },
+            Some(Instant::now()),
+        );
+        assert_eq!(c.cfg.games[&path].fixed_volume, Some(0.2));
+        c.apply(&m, &mut rows, &fg(), false);
+        assert_eq!(rows[1].volume, 0.8);
+        rows[1].active = true;
+        c.apply(&m, &mut rows, &fg(), false);
+        assert_eq!(rows[1].volume, 0.2);
     }
 
     #[test]
