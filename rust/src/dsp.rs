@@ -128,6 +128,27 @@ impl LoudnessMeter {
         })
     }
 
+    // A 400 ms LUFS window still contains earlier sound after playback
+    // stops. Also check just the last 20 ms of unfiltered PCM in this read.
+    // A shorter final read is checked as-is rather than reusing older audio.
+    pub fn recent_sound(&self, samples: &[f32]) -> bool {
+        let channels = self.channels.len();
+        let frames = samples.len() / channels;
+        let tail = frames.min((self.rate / 50) as usize);
+        let energy: f64 = samples[(frames - tail) * channels..frames * channels]
+            .chunks_exact(channels)
+            .map(|frame| {
+                self.channels
+                    .iter()
+                    .zip(frame)
+                    .filter(|(ch, x)| ch.weight > 0. && x.is_finite())
+                    .map(|(ch, x)| ch.weight * f64::from(*x).powi(2))
+                    .sum::<f64>()
+            })
+            .sum();
+        tail > 0 && energy > tail as f64 * 1e-7
+    }
+
     /// Input is a packet of complete interleaved frames. Emit one level at
     /// 400 ms and every subsequent 100 ms, including -infinity for silence.
     pub fn feed(&mut self, samples: &[f32]) -> Vec<f64> {
@@ -215,10 +236,6 @@ impl SessionCalibrator {
             quiet_run: Vec::new(),
             guarded: false,
         }
-    }
-
-    pub fn restart(&mut self) {
-        *self = Self::new(self.target, self.required, self.floor);
     }
 
     pub fn sample_count(&self) -> usize {

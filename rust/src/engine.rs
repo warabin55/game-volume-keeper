@@ -314,6 +314,7 @@ struct Stream {
     pcm: Vec<f32>,
     meter: LoudnessMeter,
     cal: SessionCalibrator,
+    last_start_rise: Option<Instant>,
 }
 impl Stream {
     fn new(
@@ -333,6 +334,7 @@ impl Stream {
             pcm: Vec::new(),
             meter,
             cal: SessionCalibrator::new(target, total, floor),
+            last_start_rise: None,
         }))
     }
     fn levels(&mut self, target: f64, total: usize, floor: f32) -> Result<Vec<f64>, String> {
@@ -494,16 +496,15 @@ fn decision_volume(original: f32, calculated: f32, manual: bool, allow_increase:
 
 const START_CAP: f32 = 0.25;
 
-fn new_game_trim(g: &GameSettings, floor: f32, volume: f32) -> bool {
+fn new_game_trim(g: &GameSettings, volume: f32) -> bool {
     g.enabled
         && g.manual_volume.is_none()
         && g.fixed_volume.is_none()
         && g.measured_lufs.is_none()
-        && volume > START_CAP.max(floor)
-        && !same_mixer_volume(volume, START_CAP.max(floor))
+        && volume > 0.
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct StartStep {
     volume: f32,
     completed: Option<f64>,
@@ -518,14 +519,8 @@ fn start_step(
     original: f32,
     target: f64,
     floor: f32,
-    starting: bool,
+    recent_sound: bool,
 ) -> Option<StartStep> {
-    if !starting {
-        return Some(StartStep {
-            volume: current.min(START_CAP.max(floor)),
-            completed: None,
-        });
-    }
     let mut decrease = current;
     let mut result = None;
     let mut peak = f64::NEG_INFINITY;
@@ -551,25 +546,33 @@ fn start_step(
             completed: None,
         });
     };
-    let goal = original.min(res.volume);
-    let safe = crate::dsp::gain_for_target(peak, target, floor);
-    // A new loud scene supersedes stale quiet calibration during the ramp.
-    if safe * 10f32.powf(3. / 20.) < goal {
-        cal.restart();
-        return (decrease.min(safe) < current).then_some(StartStep {
-            volume: decrease.min(safe),
-            completed: None,
-        });
-    }
-    if decrease < current && goal > decrease {
-        return temporary(decrease);
-    }
+    let measured_goal = original.min(res.volume);
+    let peak_goal = crate::dsp::gain_for_target(peak, target, floor);
+    // Do not discard accumulated evidence when a busy soundtrack regularly
+    // has loud peaks. A fresh loud peak can only make this step quieter.
+    let goal = if peak_goal * 10f32.powf(3. / 20.) < measured_goal {
+        peak_goal
+    } else {
+        measured_goal
+    };
+    let goal = if decrease < current {
+        goal.min(decrease)
+    } else {
+        goal
+    };
     if goal > current
-        && levels
-            .iter()
-            .any(|v| !v.is_finite() || *v <= crate::dsp::ABSOLUTE_GATE)
+        && (!recent_sound
+            || levels
+                .iter()
+                .any(|v| !v.is_finite() || *v <= crate::dsp::ABSOLUTE_GATE))
     {
         return None;
+    }
+    if !recent_sound {
+        return (goal < current).then_some(StartStep {
+            volume: goal,
+            completed: None,
+        });
     }
     let next = goal.min(current * 10f32.powf(1. / 20.));
     if !same_mixer_volume(next, goal) {
@@ -744,7 +747,15 @@ impl Controller {
         } else {
             g.fixed_volume = None;
         }
-        self.clear_measurement(path);
+        if self
+            .starting
+            .get(path)
+            .is_some_and(|key| self.guard.get(path).is_some_and(|(owner, _)| owner == key))
+        {
+            self.clear_measurement_job(path);
+        } else {
+            self.clear_measurement(path);
+        }
         if unlock {
             self.remeasure_queue.retain(|request| request.path != path);
             // An earlier Undo must not re-pin a session after explicit unlock.
@@ -2236,7 +2247,11 @@ impl Controller {
     fn apply_start(&mut self, m: &impl Mixer, s: &mut AudioSession, path: String, step: StartStep) {
         let original = self.temporary.get(&s.key).map_or(s.volume, |v| v.1);
         let value = step.volume.min(original);
-        if let Err(e) = m.starting_volume(&s.key, s.volume, value) {
+        let changed = !same_mixer_volume(s.volume, value);
+        // Registration without a trim does not take ownership or write.
+        if (changed || step.completed.is_some())
+            && let Err(e) = m.starting_volume(&s.key, s.volume, value)
+        {
             if matches!(e, VolumeWriteError::ExternalChange) {
                 self.invalidate_session_measurement(&path, &s.key);
                 self.release_volume_undo(&path, &s.key);
@@ -2267,8 +2282,12 @@ impl Controller {
             self.status = format!("{}: {:.1} LUFS → {:.0}%", name(s), level, value * 100.);
             self.dirty = true;
         } else {
-            self.temporary
-                .insert(s.key.clone(), (value, original, value));
+            if same_mixer_volume(value, original) {
+                self.temporary.remove(&s.key);
+            } else {
+                self.temporary
+                    .insert(s.key.clone(), (value, original, value));
+            }
             self.guard.insert(path.clone(), (s.key.clone(), value));
             self.starting.insert(path, s.key.clone());
         }
@@ -2403,21 +2422,39 @@ impl Controller {
             // packets) confirms activation. Never trim on spawn alone.
             if single
                 && (starting
-                    || (new_game_trim(g, self.cfg.min_volume, s.volume)
+                    || (new_game_trim(g, s.volume)
                         && !self.guard.contains_key(&p)
                         && self.temporary.len() < 4096
                         && !st.pcm.is_empty()
                         && st.cal.sample_count() == 0))
             {
-                if let Some(step) = start_step(
-                    &mut st.cal,
-                    &levels,
-                    s.volume,
-                    original,
-                    target,
-                    self.cfg.min_volume,
-                    starting,
-                ) {
+                let step = if starting {
+                    start_step(
+                        &mut st.cal,
+                        &levels,
+                        s.volume,
+                        original,
+                        target,
+                        self.cfg.min_volume,
+                        st.meter.recent_sound(&st.pcm),
+                    )
+                } else {
+                    let cap = s.volume.min(START_CAP.max(self.cfg.min_volume));
+                    Some(StartStep {
+                        volume: cap,
+                        completed: None,
+                    })
+                };
+                if let Some(step) = step {
+                    if step.volume > s.volume {
+                        let now = Instant::now();
+                        if st.last_start_rise.is_some_and(|last| {
+                            now.duration_since(last) < Duration::from_millis(100)
+                        }) {
+                            continue;
+                        }
+                        st.last_start_rise = Some(now);
+                    }
                     steps.push((index, p, step));
                 }
                 continue;
@@ -3389,7 +3426,7 @@ mod tests {
     #[test]
     fn initial_trim_requires_unknown_level_and_respects_floor_and_priority() {
         let mut game = GameSettings::default();
-        assert!(new_game_trim(&game, 0.01, 1.));
+        assert!(new_game_trim(&game, 1.));
         let mut c = state();
         c.cfg.prefer_existing_mixer_volume = true;
         let mut row = session("default", false);
@@ -3402,17 +3439,16 @@ mod tests {
         let other = session("adjusted", false);
         c.remember_mixer_baseline(&other);
         assert!(c.prefers_mixer_volume(&other.key));
-        for v in [0., 0.05, 0.25, 0.25001, 0.4] {
-            assert!(!new_game_trim(&game, 0.4, v));
-        }
+        assert!(new_game_trim(&game, 0.05));
+        assert!(!new_game_trim(&game, 0.));
         game.fixed_volume = Some(0.7);
-        assert!(!new_game_trim(&game, 0.01, 1.));
+        assert!(!new_game_trim(&game, 1.));
         game.fixed_volume = None;
         game.manual_volume = Some(0.4);
-        assert!(!new_game_trim(&game, 0.01, 1.));
+        assert!(!new_game_trim(&game, 1.));
         game.manual_volume = None;
         game.measured_lufs = Some(-17.);
-        assert!(!new_game_trim(&game, 0.01, 1.));
+        assert!(!new_game_trim(&game, 1.));
     }
 
     fn trimmed() -> (Controller, Mock, [AudioSession; 1], String) {
@@ -3423,16 +3459,10 @@ mod tests {
         c.scanned(&ss);
         c.apply(&m, &mut ss, &fg(), false);
         c.dirty = false;
-        let step = start_step(
-            &mut SessionCalibrator::new(-30., 10, 0.01),
-            &[],
-            0.8,
-            0.8,
-            -30.,
-            0.01,
-            false,
-        )
-        .unwrap();
+        let step = StartStep {
+            volume: START_CAP,
+            completed: None,
+        };
         c.apply_start(&m, &mut ss[0], path.clone(), step);
         assert_eq!(ss[0].volume, 0.25);
         assert_eq!(c.undo_baseline(&ss[0], &path), Some(0.8));
@@ -3483,13 +3513,119 @@ mod tests {
     }
 
     #[test]
+    fn startup_pcm_silence_blocks_rise_even_when_lufs_is_still_audible() {
+        let mut meter = LoudnessMeter::new(8000, 1, 4).unwrap();
+        let mut cal = SessionCalibrator::new(-30., 10, 0.01);
+        let tone: Vec<f32> = (0..800)
+            .map(|i| 0.005 * (i as f32 * std::f32::consts::TAU / 8.).sin())
+            .collect();
+        for _ in 0..12 {
+            start_step(
+                &mut cal,
+                &meter.feed(&tone),
+                0.25,
+                0.8,
+                -30.,
+                0.01,
+                meter.recent_sound(&tone),
+            );
+        }
+        let silence = [0.; 800];
+        for _ in 0..3 {
+            let levels = meter.feed(&silence);
+            assert!(levels[0] > crate::dsp::ABSOLUTE_GATE);
+            assert!(
+                start_step(
+                    &mut cal,
+                    &levels,
+                    0.25,
+                    0.8,
+                    -30.,
+                    0.01,
+                    meter.recent_sound(&silence)
+                )
+                .is_none()
+            );
+        }
+        let step = start_step(
+            &mut cal,
+            &meter.feed(&tone),
+            0.25,
+            0.8,
+            -30.,
+            0.01,
+            meter.recent_sound(&tone),
+        )
+        .unwrap();
+        assert!(step.volume > 0.25);
+
+        let tail = [tone.as_slice(), &[0.; 200]].concat();
+        assert!(!meter.recent_sound(&tail));
+    }
+
+    #[test]
+    fn startup_low_level_no_initial_write_and_retarget_keeps_owned_trim() {
+        let mut c = state();
+        let mixer = Mock::default();
+        let mut s = [session("low", false)];
+        s[0].volume = 0.2;
+        let path = normalize_path(EXE);
+        c.apply_start(
+            &mixer,
+            &mut s[0],
+            path.clone(),
+            StartStep {
+                volume: 0.2,
+                completed: None,
+            },
+        );
+        assert!(mixer.volumes.borrow().is_empty() && c.temporary.is_empty());
+        assert_eq!(c.undo_baseline(&s[0], &path), None);
+        let (mut c, m, mut ss, path) = trimmed();
+        c.change(Command::SetGlobalTarget(-43., 1), &ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        c.recalculate(&path, true);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(*m.volumes.borrow(), [0.25]);
+        assert_eq!(c.undo_baseline(&ss[0], &path), Some(0.8));
+        assert_eq!(c.cfg.games[&path].fixed_volume, None);
+    }
+
+    #[test]
+    fn startup_periodic_loud_tail_can_finish_protectively() {
+        let mut cal = SessionCalibrator::new(-30., 60, 0.01);
+        let (mut c, m, mut ss, p) = trimmed();
+        for batch in 0..3 {
+            for i in 0..60 {
+                let old = ss[0].volume;
+                if let Some(step) = start_step(
+                    &mut cal,
+                    &[if i < 56 { -24. } else { -14. }],
+                    old,
+                    0.8,
+                    -30.,
+                    0.01,
+                    true,
+                ) {
+                    c.apply_start(&m, &mut ss[0], p.clone(), step);
+                }
+                if c.cfg.games[&p].fixed_volume.is_some() {
+                    assert!(batch == 0 && ss[0].volume < 0.2);
+                    return;
+                }
+            }
+        }
+        panic!("startup never finished");
+    }
+
+    #[test]
     fn startup_new_loud_scene_beats_rise_even_in_backlog() {
         let mut cal = SessionCalibrator::new(-30., 10, 0.01);
         let step = start_step(&mut cal, &[-45.; 20], 0.25, 0.8, -30., 0.01, true).unwrap();
         assert!(step.volume > 0.25 && step.volume < 0.281);
         let lower = start_step(&mut cal, &[-8., -40.], step.volume, 0.8, -30., 0.01, true).unwrap();
-        assert!(lower.volume < 0.1 && lower.completed.is_none());
-        assert_eq!(cal.sample_count(), 0);
+        assert!(lower.volume < 0.1);
+        assert_eq!(cal.sample_count(), 10);
     }
 
     #[test]
