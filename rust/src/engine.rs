@@ -353,9 +353,7 @@ impl InitialJob {
             // Do not accumulate any evidence until our initial write succeeded
             // (or the floor made it a no-op) and the exact lease is live.
             return Some(StartStep {
-                volume: poll
-                    .current
-                    .min((poll.current * INITIAL_FACTOR).max(poll.floor)),
+                volume: poll.current.min(INITIAL_FACTOR.max(poll.floor)),
                 completed: None,
             });
         }
@@ -534,7 +532,6 @@ struct Controller {
     // Exact key whose guard is a startup trim, not an ordinary overload guard.
     starting: HashMap<String, String>,
     initial_jobs: HashMap<String, InitialJob>,
-    interrupted_seed: HashMap<(String, String), (f32, Instant)>,
     initial_suppressed: HashSet<String>,
     remeasure: HashSet<String>,
     undo: HashMap<String, HashMap<String, (f32, f32)>>,
@@ -613,8 +610,6 @@ fn decision_volume(original: f32, calculated: f32, manual: bool) -> f32 {
 #[cfg(test)]
 const START_CAP: f32 = 0.25;
 const INITIAL_FACTOR: f32 = 0.707_945_76; // -3 dB
-const INTERRUPTED_SEED_LIMIT: usize = 256;
-const INTERRUPTED_SEED_TTL: Duration = Duration::from_secs(600);
 
 fn new_game_trim(g: &GameSettings, volume: f32) -> bool {
     g.enabled
@@ -628,25 +623,6 @@ fn new_game_trim(g: &GameSettings, volume: f32) -> bool {
 struct StartStep {
     volume: f32,
     completed: Option<f64>,
-}
-
-fn inherited_seed(
-    hints: &mut HashMap<(String, String), (f32, Instant)>,
-    path: &str,
-    device: &str,
-    current: f32,
-    now: Instant,
-) -> bool {
-    let route = (path.to_owned(), device.to_owned());
-    if hints
-        .get(&route)
-        .is_some_and(|(last, deadline)| now < *deadline && same_mixer_volume(*last, current))
-    {
-        true
-    } else {
-        hints.remove(&route);
-        false
-    }
 }
 
 fn initial_step(
@@ -1833,40 +1809,6 @@ impl Controller {
                 || (!complete.contains(device)
                     && !known_endpoints.is_some_and(|ids| fresh_catalog && !ids.contains(device)))
         });
-        // Windows may keep a vanished exact session's last app gain.
-        // Remember only the last owned scalar on this route, never the old
-        // original. It may prevent another seed decrease but cannot restore
-        // anything onto a replacement identity.
-        self.interrupted_seed
-            .retain(|_, (_, deadline)| now < *deadline);
-        for (key, (device, _, path, ..)) in &self.session_devices {
-            if live.contains(key)
-                || !complete.contains(device)
-                || !self
-                    .initial_jobs
-                    .get(path)
-                    .is_some_and(|job| job.key == *key)
-                || !self.has_owned_guard(path, Some(key))
-            {
-                continue;
-            }
-            let Some(&(last, _, _)) = self.temporary.get(key) else {
-                continue;
-            };
-            let route = (path.clone(), device.clone());
-            if !self.interrupted_seed.contains_key(&route)
-                && self.interrupted_seed.len() >= INTERRUPTED_SEED_LIMIT
-                && let Some(expiring) = self
-                    .interrupted_seed
-                    .iter()
-                    .min_by_key(|(_, (_, deadline))| *deadline)
-                    .map(|(route, _)| route.clone())
-            {
-                self.interrupted_seed.remove(&expiring);
-            }
-            self.interrupted_seed
-                .insert(route, (last, now + INTERRUPTED_SEED_TTL));
-        }
         self.session_devices
             .retain(|key, (device, seen, path, _, active)| {
                 live.contains(key)
@@ -2785,13 +2727,6 @@ impl Controller {
                     .initial_jobs
                     .entry(p.clone())
                     .or_insert_with(|| InitialJob::new(s.key.clone(), now, total));
-                let seed_floor = if !starting
-                    && inherited_seed(&mut self.interrupted_seed, &p, &s.device_id, s.volume, now)
-                {
-                    s.volume
-                } else {
-                    self.cfg.min_volume
-                };
                 if let Some(step) = job.candidate(InitialPoll {
                     now,
                     started: starting,
@@ -2801,7 +2736,7 @@ impl Controller {
                     current: s.volume,
                     original,
                     target,
-                    floor: seed_floor,
+                    floor: self.cfg.min_volume,
                 }) {
                     steps.push((index, p, step, st.captured_at));
                 }
@@ -3950,31 +3885,101 @@ mod tests {
     }
 
     #[test]
-    fn inherited_route_scalar_only_prevents_repeated_seed_on_verified_retirement() {
-        let (mut c, _, ss, path) = trimmed();
+    fn initial_seed_is_idempotent_across_new_sessions_and_respects_floor() {
         let now = Instant::now();
-        let route = ss[0].device_id.clone();
-        c.initial_jobs
-            .insert(path.clone(), InitialJob::new(ss[0].key.clone(), now, 600));
-        c.scanned_with_coverage(&[], &HashSet::new());
-        assert!(c.interrupted_seed.is_empty());
-        c.scanned_with_coverage(&[], &HashSet::from([route.clone()]));
-        assert_eq!(c.interrupted_seed.len(), 1);
-        let check = |c: &mut Controller, device: &str, volume| {
-            inherited_seed(
-                &mut c.interrupted_seed,
-                &path,
-                device,
-                volume,
-                Instant::now(),
-            )
+        let start = |key: &str, current, floor| {
+            let mut job = InitialJob::new(key.into(), now, 600);
+            job.candidate(InitialPoll {
+                now,
+                started: false,
+                hops: &[],
+                raw_audible: true,
+                unsettled: f64::NEG_INFINITY,
+                current,
+                original: current,
+                target: -30.,
+                floor,
+            })
+            .unwrap()
+            .volume
         };
-        assert!(!check(&mut c, "other-output", ss[0].volume));
-        assert!(check(&mut c, &route, ss[0].volume));
-        assert!(check(&mut c, &route, ss[0].volume));
-        assert!(!check(&mut c, &route, 0.4));
-        assert!(!check(&mut c, &route, ss[0].volume));
-        assert!(c.temporary.is_empty());
+        let once = start("a", 1., 0.01);
+        assert_eq!(once, INITIAL_FACTOR);
+        assert_eq!(start("b", once, 0.01), once);
+        assert_eq!(start("c", 0.3, 0.01), 0.3);
+        assert_eq!(start("d", 1., 0.8), 0.8);
+        assert_eq!(start("e", 0.6, 0.8), 0.6);
+    }
+
+    #[test]
+    fn audible_minute_with_silent_pause_adjusts_real_mock_gain_and_then_holds() {
+        let mut c = state();
+        let m = Mock::default();
+        let mut ss = [session("a", false)];
+        ss[0].volume = 1.;
+        c.scanned(&ss);
+        let path = normalize_path(EXE);
+        let start = Instant::now();
+        c.initial_jobs
+            .insert(path.clone(), InitialJob::new(ss[0].key.clone(), start, 600));
+        let tick =
+            |c: &mut Controller, ss: &mut [AudioSession], elapsed, hops: &[LoudnessHop], raw| {
+                let now = start + Duration::from_millis(elapsed);
+                let started = c.has_owned_guard(&path, Some(&ss[0].key));
+                let job = c.initial_jobs.get_mut(&path).unwrap();
+                if let Some(step) = job.candidate(InitialPoll {
+                    now,
+                    started,
+                    hops,
+                    raw_audible: raw,
+                    unsettled: f64::NEG_INFINITY,
+                    current: ss[0].volume,
+                    original: 1.,
+                    target: -30.,
+                    floor: 0.01,
+                }) {
+                    c.apply_start(&m, &mut ss[0], path.clone(), step, Some(now));
+                }
+            };
+        let soft = LoudnessHop {
+            momentary_lufs: Some(-42.),
+            audible: true,
+        };
+        let loud = LoudnessHop {
+            momentary_lufs: Some(-18.),
+            audible: true,
+        };
+        let silent = LoudnessHop {
+            momentary_lufs: None,
+            audible: false,
+        };
+        tick(&mut c, &mut ss, 0, &[soft], true);
+        assert_eq!(ss[0].volume, INITIAL_FACTOR);
+        for i in 1..=300 {
+            tick(&mut c, &mut ss, i * 100, &[soft], true);
+        }
+        assert!(ss[0].volume > INITIAL_FACTOR && c.cfg.games[&path].fixed_volume.is_none());
+        let writes = m.volumes.borrow().len();
+        for i in 301..=400 {
+            tick(&mut c, &mut ss, i * 100, &[silent], false);
+        }
+        assert_eq!(c.initial_jobs[&path].minute.sample_count(), 300);
+        assert_eq!(m.volumes.borrow().len(), writes);
+        for i in 401..=700 {
+            tick(&mut c, &mut ss, i * 100, &[loud], true);
+        }
+        assert!(m.volumes.borrow().len() > writes);
+        assert!(ss[0].volume < INITIAL_FACTOR);
+        assert_eq!(c.cfg.games[&path].fixed_volume, Some(ss[0].volume));
+        assert!(!c.initial_jobs.contains_key(&path) && c.temporary.is_empty());
+        let writes = m.volumes.borrow().len();
+        let rules = ExclusionRules::new(&c.cfg);
+        for _ in 0..3 {
+            c.measure(&m, &mut ss, &rules);
+            c.apply(&m, &mut ss, &fg(), false);
+        }
+        assert_eq!(m.volumes.borrow().len(), writes);
+        assert!(c.streams.is_empty());
     }
 
     #[test]
