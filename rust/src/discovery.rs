@@ -330,6 +330,33 @@ pub(crate) fn discover_launchers() -> LauncherInventory {
     let mut inventory = LauncherInventory::from_dirs(roots);
     inventory.exes = discover_epic_exes();
     inventory
+        .exes
+        .extend(ffxiv_exe(&win::fixed_drives(), plain));
+    inventory
+}
+
+// Non-Steam installation: do not include the launcher, updater or other
+// Square Enix applications in the audio targets.
+#[cfg(any(windows, test))]
+fn ffxiv_exe(drives: &[u8], check: impl Fn(&Path, bool) -> bool) -> Option<String> {
+    const ROOT: &str = r"C:\Program Files (x86)\SquareEnix\FINAL FANTASY XIV - A Realm Reborn";
+    if !local(ROOT, drives) {
+        return None;
+    }
+    let root = Path::new(ROOT);
+    for dir in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !check(dir, true) {
+            return None;
+        }
+    }
+    let boot = root.join("boot");
+    let game = root.join("game");
+    let exe = game.join("ffxiv_dx11.exe");
+    (check(&boot, true)
+        && check(&boot.join("ffxivboot64.exe"), false)
+        && check(&game, true)
+        && check(&exe, false))
+    .then(|| normalize_path(&exe.to_string_lossy()))
 }
 
 // Registry keys are installation hints, not a stable API. Require the
@@ -483,23 +510,25 @@ pub(crate) fn discover_xbox_game_dirs() -> Vec<String> {
 }
 
 #[cfg(any(windows, test))]
+fn plain(path: &Path, dir: bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        if dir {
+            m.is_dir()
+        } else {
+            m.is_file() && m.len() > 0
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
 fn xbox_titles(root: &Path) -> Vec<String> {
-    fn plain(path: &Path, dir: bool) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if m.file_attributes() & 0x400 != 0 {
-                    return false;
-                }
-            }
-            if dir {
-                m.is_dir()
-            } else {
-                m.is_file() && m.len() > 0
-            }
-        })
-    }
     if !plain(root, true) {
         return Vec::new();
     }
@@ -577,6 +606,20 @@ pub(super) fn default_dirs() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ffxiv_requires_both_files_and_only_matches_the_game() {
+        assert!(ffxiv_exe(b"D", |_, _| panic!("not a fixed drive")).is_none());
+        for missing in ["boot", "ffxivboot64.exe", "game", "ffxiv_dx11.exe"] {
+            assert!(ffxiv_exe(b"C", |path, _| !path.ends_with(missing)).is_none());
+        }
+        let mut inventory = LauncherInventory::default();
+        inventory.exes.extend(ffxiv_exe(b"C", |_, _| true));
+        let root = r"c:\program files (x86)\squareenix\final fantasy xiv - a realm reborn";
+        assert!(inventory.matches(&format!(r"{root}\game\ffxiv_dx11.exe")));
+        assert!(!inventory.matches(&format!(r"{root}\boot\ffxivboot64.exe")));
+        assert!(!inventory.matches(&format!(r"{root}\game\other.exe")));
+    }
+
     #[test]
     fn gog_requires_a_local_title_with_matching_marker() {
         let plain = |p: &Path, dir| dir || p.ends_with("goggame-123.info");

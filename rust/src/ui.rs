@@ -93,6 +93,7 @@ enum Action {
     OpenMixer,
     Tips,
     AllowAutoVolumeIncrease,
+    PreferMixerVolume,
     All,
     Startup,
     HideIgnored,
@@ -937,6 +938,9 @@ fn tip(a: Action, live: bool) -> &'static str {
         Tips => "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
         AllowAutoVolumeIncrease => {
             "既定はオフ（自動で下げるだけ）。オンにすると、小さい音が続くときに少しずつ上げます。手動の再計測とは別の設定です。"
+        }
+        PreferMixerVolume => {
+            "次に開いた再生セッションの音量が100%未満なら、自動の音量調整を見送ります。手動固定、再計測、非アクティブ時の消音は使えます。"
         }
         HideIgnored => "状態が「除外」のアプリを一覧に表示しません。",
         Remove => {
@@ -2112,6 +2116,15 @@ impl Ui {
             cfg.allow_auto_volume_increase,
             true,
         );
+        d.check(
+            295,
+            SETTINGS_OPTIONS_Y,
+            190,
+            "ミキサー設定を優先",
+            PreferMixerVolume,
+            cfg.prefer_existing_mixer_volume,
+            true,
+        );
         c.label(
             c.area(35, SETTINGS_OPTIONS_Y + 34, w - 70, 22),
             "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
@@ -2688,6 +2701,7 @@ impl Ui {
                 | Action::OpenMixer
                 | Action::Tips
                 | Action::AllowAutoVolumeIncrease
+                | Action::PreferMixerVolume
                 | Action::Bypass
                 | Action::Reset(_)
                 | Action::AutoDirs
@@ -2722,6 +2736,9 @@ impl Ui {
             Action::Tips => Some(SettingPress::Toggle(cfg.show_tooltips)),
             Action::AllowAutoVolumeIncrease => {
                 Some(SettingPress::Toggle(cfg.allow_auto_volume_increase))
+            }
+            Action::PreferMixerVolume => {
+                Some(SettingPress::Toggle(cfg.prefer_existing_mixer_volume))
             }
             Action::Bypass if view.armed => Some(SettingPress::Toggle(view.bypass)),
             Action::Bypass => return None,
@@ -3278,6 +3295,10 @@ impl Ui {
                         "自動調整で音量アップを許可：{}",
                         on(cfg.allow_auto_volume_increase)
                     ),
+                    PreferMixerVolume => format!(
+                        "ミキサー設定を優先：{}",
+                        on(cfg.prefer_existing_mixer_volume)
+                    ),
                     HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
                     AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
                     Bypass => format!("バイパス：{}", on(v.bypass)),
@@ -3542,6 +3563,7 @@ impl Ui {
             OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
             Tips => self.send(Command::ToggleTooltips),
             AllowAutoVolumeIncrease => self.send(Command::ToggleAllowAutoVolumeIncrease),
+            PreferMixerVolume => self.send(Command::TogglePreferMixerVolume),
             Check => update::check_async(),
             Install => {
                 if !self.ready || UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
@@ -5249,6 +5271,7 @@ mod tests {
         for action in [
             Action::OpenMixer,
             Action::AllowAutoVolumeIncrease,
+            Action::PreferMixerVolume,
             Action::SessionMute(true),
             Action::Enable,
             Action::Ignore,
@@ -5408,7 +5431,18 @@ mod tests {
                 unsafe { DestroyWindow(hwnd) };
                 continue;
             }
-            if action == Action::AllowAutoVolumeIncrease {
+            if matches!(
+                action,
+                Action::AllowAutoVolumeIncrease | Action::PreferMixerVolume
+            ) {
+                let increase = action == Action::AllowAutoVolumeIncrease;
+                let received_toggle = |command| {
+                    matches!(
+                        (increase, command),
+                        (true, Ok(Command::ToggleAllowAutoVolumeIncrease))
+                            | (false, Ok(Command::TogglePreferMixerVolume))
+                    )
+                };
                 for mode in 0..5 {
                     ui.click(20, 20);
                     assert!(
@@ -5423,28 +5457,23 @@ mod tests {
                         },
                         2 => ui.key(u32::from(VK_ESCAPE), &mut None),
                         3 => {
-                            ui.view
-                                .as_mut()
-                                .unwrap()
-                                .settings
-                                .allow_auto_volume_increase = true
+                            let settings = &mut ui.view.as_mut().unwrap().settings;
+                            if increase {
+                                settings.allow_auto_volume_increase = true;
+                            } else {
+                                settings.prefer_existing_mixer_volume = true;
+                            }
                         }
                         _ => (),
                     }
                     ui.finish_drag(if mode == 0 { 80 } else { 20 }, 20);
                     if mode == 4 {
-                        assert!(matches!(
-                            command_rx.try_recv(),
-                            Ok(Command::ToggleAllowAutoVolumeIncrease)
-                        ));
+                        assert!(received_toggle(command_rx.try_recv()));
                     }
                     assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
                 }
                 ui.key(u32::from(VK_RETURN), &mut None);
-                assert!(matches!(
-                    command_rx.try_recv(),
-                    Ok(Command::ToggleAllowAutoVolumeIncrease)
-                ));
+                assert!(received_toggle(command_rx.try_recv()));
                 assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
                 unsafe {
                     DestroyWindow(hwnd);

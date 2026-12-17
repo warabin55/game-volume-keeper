@@ -31,6 +31,7 @@ pub struct Settings {
     pub chat_factor: f32,
     pub bypass: bool,
     pub allow_auto_volume_increase: bool,
+    pub prefer_existing_mixer_volume: bool,
     pub games: BTreeMap<String, GameSettings>,
     pub exclude_exes: Vec<String>,
     pub game_dirs: Vec<String>,
@@ -56,6 +57,7 @@ impl Default for Settings {
             chat_factor: 10f32.powf(-12. / 20.),
             bypass: false,
             allow_auto_volume_increase: false,
+            prefer_existing_mixer_volume: false,
             games: BTreeMap::new(),
             exclude_exes: [
                 "discord.exe",
@@ -313,26 +315,132 @@ fn parse(data: &str) -> Result<Settings, String> {
     validate(s)
 }
 
-pub fn load(path: &Path) -> Result<Settings, String> {
-    match fs::read_to_string(path) {
-        Ok(data) => parse(&data),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            decode_settings(serde_json::json!({}))
-        }
-        Err(e) => Err(e.to_string()),
-    }
+fn backup_path(path: &Path) -> PathBuf {
+    sidecar(path, ".bak")
 }
 
-pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    // Do not silently overwrite a damaged file after a failed load.
-    if path.try_exists().map_err(|e| e.to_string())? {
-        load(path)?;
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+pub fn load_read_only(path: &Path) -> Result<Settings, String> {
+    read_settings(path, false)
+}
+
+pub fn load(path: &Path) -> Result<Settings, String> {
+    read_settings(path, true)
+}
+
+fn read_settings(path: &Path, recover: bool) -> Result<Settings, String> {
+    let data = match fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return decode_settings(serde_json::json!({}));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let original = match parse(&data) {
+        Ok(settings) => return Ok(settings),
+        Err(e) if !recover => return Err(e),
+        Err(e) => e,
+    };
+    // Only a truncated object or an empty file. Never roll back an unfamiliar
+    // schema, duplicate keys, explicit Python imports or access errors.
+    let text = data.trim_start_matches('\u{feff}').trim_start();
+    if !(text.is_empty() || text.starts_with('{'))
+        || !serde_json::from_str::<UniqueJson>(text).is_err_and(|e| e.is_eof())
+    {
+        return Err(original);
     }
-    persist(path, settings, true)
+    let previous = fs::read_to_string(backup_path(path))
+        .map_err(|e| format!("{original}; cannot read settings backup: {e}"))?;
+    let raw = parse_unique_json(&previous)?;
+    if !raw.get("target_lufs").is_some_and(Value::is_number)
+        || !raw.get("games").is_some_and(Value::is_object)
+        || !raw.get("exclude_exes").is_some_and(Value::is_array)
+        || !raw.get("game_dirs").is_some_and(Value::is_array)
+    {
+        return Err(format!("{original}; incomplete settings backup"));
+    }
+    let recovered = parse(&previous)?;
+    // Keep the original intact even if publishing the replacement fails.
+    // Never overwrite an earlier incident. Stage and sync before checking
+    // the original, minimizing the window for edits outside GVK's lock.
+    publish_checked(path, previous.as_bytes(), true, &NEXT, || {
+        let evidence = sidecar(path, ".corrupt");
+        fs::hard_link(path, &evidence)?;
+        verify_original(path, &evidence, &data)
+    })
+    .map_err(|e| format!("{original}; cannot safely restore settings: {e}"))?;
+    Ok(recovered)
+}
+
+fn verify_original(path: &Path, evidence: &Path, expected: &str) -> std::io::Result<()> {
+    let changed = || std::io::Error::other("Settings changed during recovery");
+    if fs::read_to_string(evidence)? != expected || fs::read_to_string(path)? != expected {
+        return Err(changed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let id = |file: &fs::File| {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the handle is borrowed from a live File, and info
+            // is valid writable storage for the duration of the call.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        };
+        let preserved = fs::File::open(evidence)?;
+        let current = fs::File::open(path)?;
+        if id(&preserved)? != id(&current)? {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+    let next = encode(settings)?;
+    let backup = backup_path(path);
+    match fs::read_to_string(path) {
+        Ok(data) => {
+            // Strict validation only: a save must never trigger recovery.
+            let current = parse(&data)?;
+            if data.as_bytes() == next {
+                return Ok(());
+            }
+            publish(&backup, &encode(&current)?, true, &NEXT)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Don't let a stale backup survive a deliberate settings reset.
+            if backup.try_exists().map_err(|e| e.to_string())? {
+                publish(&backup, &next, true, &NEXT)?;
+            }
+            return publish(path, &next, false, &NEXT);
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    publish(path, &next, true, &NEXT)
+}
+
+fn encode(settings: &Settings) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(&validate(settings.clone())?).map_err(|e| e.to_string())
 }
 
 fn persist(path: &Path, settings: &Settings, replace: bool) -> Result<(), String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     persist_numbered(path, settings, replace, &NEXT)
 }
 
@@ -342,15 +450,28 @@ fn persist_numbered(
     replace: bool,
     next: &AtomicU64,
 ) -> Result<(), String> {
+    publish(path, &encode(settings)?, replace, next)
+}
+
+fn publish(path: &Path, bytes: &[u8], replace: bool, next: &AtomicU64) -> Result<(), String> {
+    publish_checked(path, bytes, replace, next, || Ok(()))
+}
+
+fn publish_checked(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    next: &AtomicU64,
+    before_commit: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing configuration directory")?;
-    let bytes =
-        serde_json::to_vec_pretty(&validate(settings.clone())?).map_err(|e| e.to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let (tmp, mut f) = open_settings_temp(parent, next).map_err(|e| e.to_string())?;
     let result = (|| {
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        before_commit()?;
         // Both operations publish the complete file in one step. Hard-link creation
         // fails if a racing import or application has created the destination.
         if replace {
@@ -639,8 +760,79 @@ mod tests {
         assert!(game.mute_when_inactive);
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
+        fs::remove_file(backup_path(&path)).unwrap();
         fs::remove_file(&path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_settings_restore_one_generation_and_preserve_original() {
+        let dir = fixture_dir("gvk-recovery");
+        let path = dir.join("config.json");
+        let old = Settings {
+            target_lufs: -42.,
+            ..Settings::default()
+        };
+        save(&path, &old).unwrap();
+        save(&path, &Settings::default()).unwrap();
+        let damaged = r#"{"target_lufs":"#;
+        fs::write(&path, damaged).unwrap();
+        assert!(save(&path, &old).is_err());
+        assert!(load_read_only(&path).is_err());
+        assert!(!sidecar(&path, ".corrupt").exists());
+        assert_eq!(load(&path).unwrap(), old);
+        assert_eq!(load(&path).unwrap(), old);
+        fs::write(&path, "").unwrap();
+        assert!(load(&path).is_err());
+        assert_eq!(
+            fs::read_to_string(sidecar(&path, ".corrupt")).unwrap(),
+            damaged
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_rejects_replaced_file_even_with_identical_bytes() {
+        let dir = fixture_dir("gvk-recovery-identity");
+        let path = dir.join("config.json");
+        let evidence = sidecar(&path, ".corrupt");
+        fs::write(&path, "{").unwrap();
+        fs::hard_link(&path, &evidence).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(verify_original(&path, &evidence, "{").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_never_masks_invalid_schema_or_resurrects_deleted_settings() {
+        let dir = fixture_dir("gvk-no-recovery");
+        let path = dir.join("config.json");
+        let old = Settings {
+            target_lufs: -42.,
+            ..Settings::default()
+        };
+        fs::write(backup_path(&path), encode(&old).unwrap()).unwrap();
+        assert_ne!(load(&path).unwrap().target_lufs, old.target_lufs);
+        assert!(!path.exists());
+        for text in [
+            r#"{"target_lufs":"future"}"#,
+            r#"{"ignore_exes":[]}"#,
+            r#"{"games":{},"games":{}}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(load(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        fs::write(&path, "{").unwrap();
+        for bad in ["{}", "{"] {
+            fs::write(backup_path(&path), bad).unwrap();
+            assert!(load(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -915,6 +1107,7 @@ mod tests {
         assert!(save(&dest, &s).is_err());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "[");
         fs::remove_file(source).unwrap();
+        fs::remove_file(backup_path(&dest)).unwrap();
         fs::remove_file(dest).unwrap();
         fs::remove_dir(dir).unwrap();
     }

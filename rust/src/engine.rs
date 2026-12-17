@@ -74,6 +74,7 @@ pub enum Command {
     SetRemeasureHotkey(String),
     ToggleTooltips,
     ToggleAllowAutoVolumeIncrease,
+    TogglePreferMixerVolume,
     ToggleHideIgnored,
     SetHideIgnored(bool),
     CompleteTutorial,
@@ -386,6 +387,8 @@ struct Controller {
     temporary: HashMap<String, (f32, f32, f32)>,
     applied: HashMap<String, f32>,
     managed_session_seen: HashSet<String>,
+    // The preference is evaluated only on first observation of each exact session.
+    mixer_priority: HashMap<String, bool>,
     first_write_conflicts: HashMap<String, f32>,
     // A confirmation scan cannot erase narrower evidence for an exact instance.
     external_session_only: HashMap<String, String>,
@@ -486,6 +489,16 @@ impl Controller {
 
     // A rejected first write has an observation baseline, not a successful
     // write. Keep those separate so Undo/restoration never claims ownership.
+    fn prefers_mixer_volume(&self, key: &str) -> bool {
+        self.cfg.prefer_existing_mixer_volume && self.mixer_priority.get(key) == Some(&true)
+    }
+
+    fn remember_mixer_baseline(&mut self, s: &AudioSession) {
+        self.mixer_priority.entry(s.key.clone()).or_insert_with(|| {
+            self.cfg.prefer_existing_mixer_volume && !same_mixer_volume(s.volume, 1.)
+        });
+    }
+
     fn observed_external_volume(&self, s: &AudioSession) -> bool {
         self.applied
             .get(&s.key)
@@ -739,6 +752,14 @@ impl Controller {
                 self.cfg.allow_auto_volume_increase = !self.cfg.allow_auto_volume_increase;
                 if !self.cfg.allow_auto_volume_increase {
                     self.allowed_raise.retain(|_, (_, manual)| *manual);
+                }
+            }
+            Command::TogglePreferMixerVolume => {
+                self.cfg.prefer_existing_mixer_volume = !self.cfg.prefer_existing_mixer_volume;
+                if !self.cfg.prefer_existing_mixer_volume {
+                    self.mixer_priority
+                        .values_mut()
+                        .for_each(|value| *value = false);
                 }
             }
             Command::ToggleHideIgnored => self.cfg.hide_ignored = !self.cfg.hide_ignored,
@@ -1578,6 +1599,8 @@ impl Controller {
         let tracked = &self.session_devices;
         self.managed_session_seen
             .retain(|key| tracked.contains_key(key));
+        self.mixer_priority
+            .retain(|key, _| tracked.contains_key(key));
         self.guard.retain(|_, (key, _)| tracked.contains_key(key));
         self.applied.retain(|k, _| tracked.contains_key(k));
         self.first_write_conflicts
@@ -1596,6 +1619,9 @@ impl Controller {
             !entries.is_empty()
         });
         for s in ss.iter().filter(|s| valid(s)) {
+            if controllable(s) {
+                self.remember_mixer_baseline(s);
+            }
             let path = normalize_path(&s.exe_path);
             if !self.cfg.games.contains_key(&path)
                 && !self.forgotten.contains(&path)
@@ -1736,6 +1762,9 @@ impl Controller {
             self.undo_retry.insert(path, keys);
         }
         for s in ss.iter_mut().filter(|s| controllable(s)) {
+            if !exit {
+                self.remember_mixer_baseline(s);
+            }
             self.session_devices.insert(
                 s.key.clone(),
                 (
@@ -1780,6 +1809,7 @@ impl Controller {
             if pending_before.is_none() {
                 self.pending_undo.remove(&s.key);
             }
+            let prefer_mixer = self.prefers_mixer_volume(&s.key);
             let fixed = game.and_then(|g| {
                 self.session_override
                     .get(&s.key)
@@ -1792,7 +1822,9 @@ impl Controller {
                             .map(|(volume, _)| *volume)
                             .unwrap_or(original)
                             .max(original);
-                        g.fixed_volume.map(|v| v.min(ceiling))
+                        g.fixed_volume
+                            .filter(|_| !prefer_mixer)
+                            .map(|v| v.min(ceiling))
                     })
             });
             let base = pending_before.or(fixed).unwrap_or(original);
@@ -1802,6 +1834,7 @@ impl Controller {
                 .is_some_and(|keys| keys.contains(&s.key));
             let managed = game.is_some();
             let guard = game
+                .filter(|_| !prefer_mixer)
                 .and_then(|_| self.guard.get(&path))
                 .filter(|(key, _)| *key == s.key)
                 .map(|(_, volume)| *volume);
@@ -1958,6 +1991,7 @@ impl Controller {
                 continue;
             }
             self.session_loudness.insert(key.clone(), c.lufs);
+            self.mixer_priority.insert(key.clone(), false);
             if c.session_only {
                 self.session_override.insert(key.clone(), c.volume);
             } else {
@@ -2062,7 +2096,8 @@ impl Controller {
                     g.enabled
                         && (explicit
                             || (g.manual_volume.is_none()
-                                && !self.session_override.contains_key(&s.key)))
+                                && !self.session_override.contains_key(&s.key)
+                                && !self.prefers_mixer_volume(&s.key)))
                 })
             {
                 by_path.entry(path).or_default().push(&s.key);
@@ -2135,7 +2170,9 @@ impl Controller {
                     .game_capture_choice
                     .get(&p)
                     .is_some_and(|choice| choice.key != s.key)
-                || (!explicit && self.session_override.contains_key(&s.key))
+                || (!explicit
+                    && (self.session_override.contains_key(&s.key)
+                        || self.prefers_mixer_volume(&s.key)))
                 || self
                     .pending_volume_feedback
                     .values()
@@ -2263,6 +2300,7 @@ impl Controller {
                                     .insert(sibling.key.clone(), (v, explicit));
                             }
                             if explicit && sibling.volume > 0. {
+                                self.mixer_priority.insert(sibling.key.clone(), false);
                                 self.session_override.remove(&sibling.key);
                             }
                         }
@@ -2438,6 +2476,11 @@ impl Controller {
                 Some(reason.into())
             } else if session_fixed {
                 Some("この再生セッションの音量を固定".into())
+            } else if enabled
+                && self.prefers_mixer_volume(&s.key)
+                && g.is_some_and(|g| g.manual_volume.is_none())
+            {
+                Some("Windows のミキサー設定を優先".into())
             } else {
                 None
             };
@@ -2825,7 +2868,11 @@ pub fn run(
 ) -> Result<(), String> {
     let mut provisional = crate::update_install::is_provisional();
     let mut state = Controller {
-        cfg: config::load(&path)?,
+        cfg: if armed && !provisional {
+            config::load(&path)?
+        } else {
+            config::load_read_only(&path)?
+        },
         armed: armed && !provisional,
         ..Default::default()
     };
@@ -3136,6 +3183,55 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn existing_mixer_preference_preserves_only_the_new_nondefault_session() {
+        let mut c = state();
+        c.cfg.prefer_existing_mixer_volume = true;
+        let game = c.cfg.games.get_mut(&normalize_path(EXE)).unwrap();
+        game.fixed_volume = Some(0.3);
+        game.measured_lufs = Some(-20.);
+        let mixer = Mock::default();
+        let mut rows = [session("existing", false), session("default", false)];
+        rows[1].pid += 1;
+        rows[1].volume = 1.;
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.8);
+        assert_eq!(rows[1].volume, 0.3);
+        let path = normalize_path(EXE);
+        let rules = ExclusionRules::new(&c.cfg);
+        c.choose_game_capture(&rows, &HashMap::new(), Instant::now(), &rules);
+        assert_eq!(c.game_capture_choice[&path].key, "default");
+        assert!(c.view(&rows, &fg()).sessions[0].session_reason.is_some());
+
+        // Explicit session fixes still override the mixer preference.
+        c.session_override.insert("existing".into(), 0.4);
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.4);
+    }
+
+    #[test]
+    fn enabling_mixer_priority_does_not_mistake_our_current_adjustment_for_user_settings() {
+        let mut c = state();
+        c.cfg
+            .games
+            .get_mut(&normalize_path(EXE))
+            .unwrap()
+            .fixed_volume = Some(0.3);
+        let mixer = Mock::default();
+        let mut rows = [session("old", false)];
+        c.apply(&mixer, &mut rows, &fg(), false);
+        assert_eq!(rows[0].volume, 0.3);
+        c.change(Command::TogglePreferMixerVolume, &rows);
+        assert!(!c.prefers_mixer_volume("old"));
+        let mut next = [session("new", false)];
+        c.apply(&mixer, &mut next, &fg(), false);
+        assert!(c.prefers_mixer_volume("new"));
+        c.change(Command::TogglePreferMixerVolume, &next);
+        assert!(!c.prefers_mixer_volume("new"));
+        c.change(Command::TogglePreferMixerVolume, &next);
+        assert!(!c.prefers_mixer_volume("new"));
+    }
+
     #[test]
     fn manual_session_mute_unregistered_single_row_no_lease_or_volume_change() {
         let mut c = state();
@@ -4063,8 +4159,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let target = config::load(&path).unwrap().target_lufs;
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(target, -27.9);
     }
 
