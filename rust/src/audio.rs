@@ -364,6 +364,27 @@ pub(crate) fn check_volume_deadline(deadline: Option<Instant>) -> Result<(), Vol
     Ok(())
 }
 
+fn confirm_mixer_value(current: f32, expected: f32) -> Result<f32, VolumeWriteError> {
+    if current > 0. && current <= 1. && same_mixer_volume(current, expected) {
+        Ok(current)
+    } else {
+        Err(VolumeWriteError::ExternalChange)
+    }
+}
+
+#[test]
+fn confirmation_returns_the_observed_scalar_and_rejects_conflicts() {
+    assert_eq!(confirm_mixer_value(0.25001, 0.25).ok(), Some(0.25001));
+    for value in [0., 0.24, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            confirm_mixer_value(value, 0.25),
+            Err(VolumeWriteError::ExternalChange)
+        ));
+    }
+    assert!(confirm_mixer_value(0., 0.).is_err());
+    assert!(confirm_mixer_value(1.00001, 1.).is_err());
+}
+
 fn volume_target(value: f32) -> Result<f32, String> {
     if value.is_finite() {
         Ok(value.clamp(0., 1.0))
@@ -551,6 +572,22 @@ impl AudioBackend {
         value: f32,
         rise_deadline: Option<Instant>,
     ) -> Result<(), VolumeWriteError> {
+        self.playing_mixer(key)?;
+        self.set_volume_before(key, expected, value, rise_deadline)
+    }
+
+    // Confirmation is separate: a read failure cannot undo a successful write.
+    pub(crate) fn confirmed_volume(
+        &self,
+        key: &str,
+        expected: f32,
+    ) -> Result<f32, VolumeWriteError> {
+        let mixer = self.playing_mixer(key)?;
+        let current = unsafe { mixer.GetMasterVolume().map_err(win_error)? };
+        confirm_mixer_value(current, expected)
+    }
+
+    fn playing_mixer(&self, key: &str) -> Result<&ISimpleAudioVolume, VolumeWriteError> {
         let mixer = self.mixer(key)?;
         let control: IAudioSessionControl2 = mixer.cast().map_err(win_error)?;
         unsafe {
@@ -560,7 +597,7 @@ impl AudioBackend {
                 return Err("音声セッションの再生待ち".to_string().into());
             }
         }
-        self.set_volume_before(key, expected, value, rise_deadline)
+        Ok(mixer)
     }
 
     pub fn set_volume(&self, key: &str, expected: f32, value: f32) -> Result<(), VolumeWriteError> {

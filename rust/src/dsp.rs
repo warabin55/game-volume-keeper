@@ -2,6 +2,10 @@
 //! The two causal biquads retain their state across WASAPI packets. Unlike
 //! the Python overlap-FFT implementation, this needs no 200 ms PCM buffer.
 
+use crate::config::{
+    DEFAULT_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT, MIN_INITIAL_SAMPLE_COUNT,
+};
+
 pub const ABSOLUTE_GATE: f64 = -70.0;
 
 #[derive(Debug)]
@@ -76,10 +80,10 @@ pub struct LoudnessMeter {
     rate: u32,
     ticks: u32,
     pending_energy: f64,
+    pending_raw_energy: f64,
     pending_frames: u32,
     hops: [f64; 4],
     filled: usize,
-    recent_lufs: Option<f64>,
 }
 
 impl LoudnessMeter {
@@ -123,17 +127,11 @@ impl LoudnessMeter {
             rate: sample_rate,
             ticks: 0,
             pending_energy: 0.,
+            pending_raw_energy: 0.,
             pending_frames: 0,
             hops: [0.; 4],
             filled: 0,
-            recent_lufs: None,
         })
-    }
-
-    /// Loudness of up to 20 ms at the end of the last read; raw PCM gates
-    /// silence independently of overlap and K-weighting filter ring-down.
-    pub fn recent_lufs(&self) -> Option<f64> {
-        self.recent_lufs
     }
 
     pub fn unsettled_lufs(&self) -> f64 {
@@ -149,11 +147,23 @@ impl LoudnessMeter {
     /// 400 ms and every subsequent 100 ms, including -infinity for silence.
     pub fn feed(&mut self, samples: &[f32]) -> Vec<f64> {
         let mut out = Vec::new();
-        let count = samples.len() / self.channels.len();
-        let tail = count.min((self.rate / 50) as usize);
-        let mut raw = 0.;
-        let mut weighted = 0.;
-        for (index, frame) in samples.chunks_exact(self.channels.len()).enumerate() {
+        self.feed_with(samples, false, |hop| {
+            if let Some(level) = hop.momentary_lufs {
+                out.push(level);
+            }
+        });
+        out
+    }
+
+    /// Report every 100 ms hop, including the first three and silent hops.
+    pub fn feed_hops(&mut self, samples: &[f32]) -> Vec<LoudnessHop> {
+        let mut out = Vec::new();
+        self.feed_with(samples, true, |hop| out.push(hop));
+        out
+    }
+
+    fn feed_with(&mut self, samples: &[f32], tagged: bool, mut emit: impl FnMut(LoudnessHop)) {
+        for frame in samples.chunks_exact(self.channels.len()) {
             for (ch, &x) in self.channels.iter_mut().zip(frame) {
                 if ch.weight == 0. {
                     continue;
@@ -163,9 +173,8 @@ impl LoudnessMeter {
                 let y = self.filters[1].apply(&mut ch.rlb, y);
                 let energy = ch.weight * y * y;
                 self.pending_energy += energy;
-                if index >= count - tail {
-                    weighted += energy;
-                    raw += ch.weight * x * x;
+                if tagged {
+                    self.pending_raw_energy += ch.weight * x * x;
                 }
             }
             self.pending_frames += 1;
@@ -176,6 +185,10 @@ impl LoudnessMeter {
             self.ticks -= self.rate;
             self.hops.rotate_left(1);
             self.hops[3] = self.pending_energy / f64::from(self.pending_frames);
+            let audible = tagged
+                && self.pending_raw_energy > f64::from(self.pending_frames) * 1e-7
+                && self.hops[3] > 10f64.powf((ABSOLUTE_GATE + 0.691) / 10.);
+            self.pending_raw_energy = 0.;
             self.pending_frames = 0;
             self.pending_energy = 0.;
             // Prevent denormal slowdown in long silent stretches.
@@ -187,13 +200,95 @@ impl LoudnessMeter {
                 }
             }
             self.filled = (self.filled + 1).min(4);
-            if self.filled == 4 {
-                out.push(-0.691 + 10. * (self.hops.iter().sum::<f64>() / 4.).log10());
+            if tagged || self.filled == 4 {
+                emit(LoudnessHop {
+                    momentary_lufs: (self.filled == 4)
+                        .then(|| -0.691 + 10. * (self.hops.iter().sum::<f64>() / 4.).log10()),
+                    audible,
+                });
             }
         }
-        self.recent_lufs = (tail > 0 && raw > tail as f64 * 1e-7)
-            .then(|| -0.691 + 10. * (weighted / tail as f64).log10());
-        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnessHop {
+    pub momentary_lufs: Option<f64>,
+    pub audible: bool,
+}
+
+// Use fixed, 0.5 LU bins over -70..=+30 LUFS. Quantiles use the upper
+// bin boundary so rounding never requests extra volume within that range.
+const MINUTE_BINS: usize = 201;
+
+#[derive(Debug)]
+pub struct MinuteEstimator {
+    required: usize,
+    audible: usize,
+    levels: usize,
+    bins: [u16; MINUTE_BINS],
+    peak: f64,
+}
+
+impl Default for MinuteEstimator {
+    fn default() -> Self {
+        Self::new(DEFAULT_INITIAL_SAMPLE_COUNT)
+    }
+}
+
+impl MinuteEstimator {
+    pub fn new(required: usize) -> Self {
+        Self {
+            required: required.clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT),
+            audible: 0,
+            levels: 0,
+            bins: [0; MINUTE_BINS],
+            peak: f64::NEG_INFINITY,
+        }
+    }
+
+    pub fn push(&mut self, hop: LoudnessHop) {
+        if self.complete() {
+            return;
+        }
+        // Count non-overlapping audible time. Overlapping momentary windows
+        // can retain a real transient even after the newest hop goes quiet.
+        self.audible += usize::from(hop.audible);
+        if let Some(level) = hop
+            .momentary_lufs
+            .filter(|l| l.is_finite() && *l > ABSOLUTE_GATE)
+        {
+            self.peak = self.peak.max(level);
+            // Don't bias the percentile toward silence / overlap tails.
+            if hop.audible {
+                let bin = (((level - ABSOLUTE_GATE) * 2.).ceil() as usize).min(MINUTE_BINS - 1);
+                self.bins[bin] += 1;
+                self.levels += 1;
+            }
+        }
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.audible
+    }
+
+    pub fn complete(&self) -> bool {
+        self.audible >= self.required
+    }
+
+    pub fn reference_lufs(&self) -> Option<f64> {
+        if self.levels == 0 {
+            return self.peak.is_finite().then_some(self.peak);
+        }
+        let mut rank = (self.levels * 9).div_ceil(10);
+        for (index, &count) in self.bins.iter().enumerate() {
+            if rank <= usize::from(count) {
+                let upper = ABSOLUTE_GATE + index as f64 * 0.5;
+                return Some(self.peak.min(upper + 6.));
+            }
+            rank -= usize::from(count);
+        }
+        None
     }
 }
 
@@ -438,5 +533,76 @@ mod tests {
         for _ in 0..60 {
             assert_eq!(cal.feed(-40., lower.volume, true), (None, None));
         }
+    }
+}
+
+#[cfg(test)]
+mod minute_tests {
+    use super::*;
+
+    fn hop(level: Option<f64>, audible: bool) -> LoudnessHop {
+        LoudnessHop {
+            momentary_lufs: level,
+            audible,
+        }
+    }
+
+    #[test]
+    fn tagged_meter_counts_initial_hops_and_ignores_silent_overlap_tail() {
+        let mut pcm = vec![0.; 8_000];
+        for (i, v) in pcm[..4_000].iter_mut().enumerate() {
+            *v = (i as f32 * std::f32::consts::FRAC_PI_4).sin() * 0.2;
+        }
+        let meter = || LoudnessMeter::new(8_000, 1, 0).unwrap();
+        let hops = meter().feed_hops(&pcm);
+        let mut split = meter();
+        let split_hops: Vec<_> = pcm.chunks(311).flat_map(|p| split.feed_hops(p)).collect();
+        assert_eq!(hops, split_hops);
+        assert_eq!(hops.len(), 10);
+        assert!(hops[..5].iter().all(|h| h.audible));
+        assert!(hops[5..].iter().all(|h| !h.audible));
+        assert!(hops[..3].iter().all(|h| h.momentary_lufs.is_none()));
+        assert!(hops[5].momentary_lufs.unwrap() > ABSOLUTE_GATE);
+        assert_eq!(
+            meter().feed(&pcm),
+            hops.iter()
+                .filter_map(|h| h.momentary_lufs)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn minute_freezes_only_after_600_audible_hops_and_limits_single_peak() {
+        let mut e = MinuteEstimator::default();
+        for _ in 0..3 {
+            e.push(hop(None, true));
+        }
+        for _ in 3..599 {
+            e.push(hop(Some(-30.), true));
+        }
+        for _ in 0..600 {
+            e.push(hop(None, false));
+        }
+        assert!(!e.complete());
+        assert_eq!(e.sample_count(), 599);
+        e.push(hop(Some(-1.), true));
+        assert!(e.complete());
+        assert_eq!(e.reference_lufs(), Some(-24.));
+        e.push(hop(Some(0.), true));
+        assert_eq!(e.sample_count(), DEFAULT_INITIAL_SAMPLE_COUNT);
+        assert_eq!(e.reference_lufs(), Some(-24.));
+    }
+
+    #[test]
+    fn sustained_loud_passage_determines_reference() {
+        let mut e = MinuteEstimator::new(150);
+        for _ in 0..125 {
+            e.push(hop(Some(-30.), true));
+        }
+        for _ in 0..25 {
+            e.push(hop(Some(-10.), true));
+        }
+        assert!(e.complete());
+        assert_eq!(e.reference_lufs(), Some(-10.));
     }
 }

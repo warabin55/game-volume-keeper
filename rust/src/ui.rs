@@ -92,6 +92,7 @@ enum Action {
     OpenMixer,
     Tips,
     PreferMixerVolume,
+    InitialDuration(bool),
     All,
     Startup,
     HideIgnored,
@@ -409,6 +410,25 @@ fn overlay_log(event: &str, trace: &PopupTrace, reason: &str) {
         );
     }
 }
+fn initial_duration_step(current: usize, increase: bool) -> usize {
+    use crate::config::{MAX_INITIAL_SAMPLE_COUNT, MIN_INITIAL_SAMPLE_COUNT};
+    const STEP: usize = 150;
+    let next = if increase {
+        (current / STEP + 1) * STEP
+    } else {
+        (current.saturating_sub(1) / STEP) * STEP
+    };
+    next.clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT)
+}
+
+fn initial_duration_text(count: usize) -> String {
+    if count.is_multiple_of(10) {
+        format!("{} 秒", count / 10)
+    } else {
+        format!("{}.{:01} 秒", count / 10, count % 10)
+    }
+}
+
 fn measurement_progress(m: &crate::engine::OverlayView) -> String {
     match m.waiting {
         Some("capture_retry") => "音声待ち（再試行中）".into(),
@@ -910,6 +930,9 @@ fn tip(a: Action, live: bool) -> &'static str {
         Slider(0) => "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。",
         Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
         OpenMixer => "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
+        InitialDuration(_) => {
+            "初回の自動計測に必要な有音時間を変更します。次の初回計測から適用します。"
+        }
         Guide => "使い方ガイドをもう一度表示します。",
         Bypass => {
             "自動調整を一時停止します。一時的に下がっていた音量がすぐ戻ることがあります。もう一度押すと再開します。"
@@ -1093,6 +1116,7 @@ enum PressIdentity {
 #[derive(Debug, PartialEq, Eq)]
 enum SettingPress {
     Toggle(bool),
+    InitialDuration(usize),
     Startup(startup::Status),
     Hotkey { spec: String, registered: bool },
     Request,
@@ -1663,7 +1687,11 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
                 } else {
                     "計測中"
                 };
-                format!("{phase} {n}/{}", cfg.sample_count)
+                if let Some(total) = v.calibration_total.get(&p) {
+                    format!("{phase} {n}/{total}")
+                } else {
+                    phase.into()
+                }
             }
         } else if session.is_some_and(|s| s.muted) {
             "ミュート".into()
@@ -2116,6 +2144,26 @@ impl Ui {
             PreferMixerVolume,
             cfg.prefer_existing_mixer_volume,
             true,
+        );
+        let duration_y = SETTINGS_OPTIONS_Y;
+        let count = cfg.initial_sample_count;
+        d.text(230, duration_y, 118, "初回計測（有音）", FG);
+        d.btn(
+            354,
+            duration_y,
+            30,
+            "−",
+            InitialDuration(false),
+            initial_duration_step(count, false) != count,
+        );
+        d.text(390, duration_y, 66, &initial_duration_text(count), LIGHT);
+        d.btn(
+            462,
+            duration_y,
+            30,
+            "＋",
+            InitialDuration(true),
+            initial_duration_step(count, true) != count,
         );
         c.label(
             c.area(35, SETTINGS_OPTIONS_Y + 34, w - 70, 22),
@@ -2693,6 +2741,7 @@ impl Ui {
                 | Action::OpenMixer
                 | Action::Tips
                 | Action::PreferMixerVolume
+                | Action::InitialDuration(_)
                 | Action::Bypass
                 | Action::Reset(_)
                 | Action::AutoDirs
@@ -2727,6 +2776,11 @@ impl Ui {
             Action::Tips => Some(SettingPress::Toggle(cfg.show_tooltips)),
             Action::PreferMixerVolume => {
                 Some(SettingPress::Toggle(cfg.prefer_existing_mixer_volume))
+            }
+            Action::InitialDuration(increase) => {
+                let count = cfg.initial_sample_count;
+                (initial_duration_step(count, increase) != count)
+                    .then_some(SettingPress::InitialDuration(count))
             }
             Action::Bypass if view.armed => Some(SettingPress::Toggle(view.bypass)),
             Action::Bypass => return None,
@@ -3283,6 +3337,15 @@ impl Ui {
                         "ミキサー設定を優先：{}",
                         on(cfg.prefer_existing_mixer_volume)
                     ),
+                    InitialDuration(increase) => format!(
+                        "初回計測の有音時間：{}。{}",
+                        initial_duration_text(cfg.initial_sample_count),
+                        if increase {
+                            "延ばす"
+                        } else {
+                            "短くする"
+                        }
+                    ),
                     HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
                     AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
                     Bypass => format!("バイパス：{}", on(v.bypass)),
@@ -3547,6 +3610,13 @@ impl Ui {
             OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
             Tips => self.send(Command::ToggleTooltips),
             PreferMixerVolume => self.send(Command::TogglePreferMixerVolume),
+            InitialDuration(increase) => {
+                let count = cfg.initial_sample_count;
+                let next = initial_duration_step(count, increase);
+                if next != count {
+                    self.send(Command::SetInitialSampleCount(next));
+                }
+            }
             Check => update::check_async(),
             Install => {
                 if !self.ready || UPDATE_MODAL.with(Cell::get) || REMOVAL_MODAL.with(Cell::get) {
@@ -5219,6 +5289,18 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_duration_buttons_step_by_fifteen_seconds_and_stop_at_bounds() {
+        assert_eq!(initial_duration_step(600, false), 450);
+        assert_eq!(initial_duration_step(600, true), 750);
+        assert_eq!(initial_duration_step(601, false), 600);
+        assert_eq!(initial_duration_step(601, true), 750);
+        assert_eq!(initial_duration_step(150, false), 150);
+        assert_eq!(initial_duration_step(3000, true), 3000);
+        assert_eq!(initial_duration_text(600), "60 秒");
+        assert_eq!(initial_duration_text(601), "60.1 秒");
+    }
+
     #[test]
     fn row_menu_waits_for_state_release_and_does_not_dispatch_cancel() {
         ROW_MENU.with(|p| {
@@ -7045,6 +7127,7 @@ mod tests {
         v.measurement_session_keys
             .insert(path.clone(), "sibling".into());
         v.progress.insert(path.clone(), 12);
+        v.calibration_total.insert(path.clone(), 750);
         v.overlay = Some(crate::engine::OverlayView {
             exe_path: path,
             samples: 12,
@@ -7059,8 +7142,8 @@ mod tests {
         v.overlay = None;
         let rows = entries(&v, 0);
         assert_eq!(rows[0].cells[1], "個別固定");
-        assert!(rows[1].cells[1].contains("12/"));
-        assert!(entries(&v, 1)[0].cells[4].contains("12/"));
+        assert!(rows[1].cells[1].contains("12/750"));
+        assert!(entries(&v, 1)[0].cells[4].contains("12/750"));
     }
 
     #[test]

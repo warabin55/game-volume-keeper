@@ -13,6 +13,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) const DEFAULT_INITIAL_SAMPLE_COUNT: usize = 600;
+pub(crate) const MIN_INITIAL_SAMPLE_COUNT: usize = 150;
+pub(crate) const MAX_INITIAL_SAMPLE_COUNT: usize = 3000;
+
 const DEFAULT_MIN_VOLUME: f32 = 0.005;
 const MAX_MIN_VOLUME: f32 = 0.5;
 
@@ -25,6 +29,7 @@ fn is_default_min_volume(value: &f32) -> bool {
 pub struct Settings {
     pub target_lufs: f64,
     pub sample_count: usize,
+    pub initial_sample_count: usize,
     #[serde(skip_serializing_if = "is_default_min_volume")]
     pub min_volume: f32,
     // Legacy rollback compatibility only; not used for mixer control.
@@ -54,6 +59,7 @@ impl Default for Settings {
         Self {
             target_lufs: -34.5,
             sample_count: 60,
+            initial_sample_count: DEFAULT_INITIAL_SAMPLE_COUNT,
             min_volume: DEFAULT_MIN_VOLUME,
             chat_factor: 10f32.powf(-12. / 20.),
             bypass: false,
@@ -233,6 +239,9 @@ fn validate(mut s: Settings) -> Result<Settings, String> {
     s.target_lufs = s.target_lufs.clamp(-60., -1.);
     s.chat_factor = s.chat_factor.clamp(0., 1.);
     s.sample_count = s.sample_count.clamp(10, 36000);
+    s.initial_sample_count = s
+        .initial_sample_count
+        .clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT);
     s.min_volume = s.min_volume.clamp(DEFAULT_MIN_VOLUME, MAX_MIN_VOLUME);
     s.game_dirs.retain(|v| !normalize_path(v).is_empty());
     s.exclude_exes
@@ -806,6 +815,27 @@ pub(crate) fn fixture_dir(prefix: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_duration_defaults_round_trips_and_clamps_independently() {
+        let old: Settings = serde_json::from_str(r#"{"sample_count":225}"#).unwrap();
+        assert_eq!(old.initial_sample_count, DEFAULT_INITIAL_SAMPLE_COUNT);
+        assert_eq!(old.sample_count, 225);
+        let mut modified = old;
+        modified.initial_sample_count = 900;
+        let reloaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&modified).unwrap()).unwrap();
+        assert_eq!(validate(reloaded).unwrap(), modified);
+        modified.initial_sample_count = usize::MAX;
+        assert_eq!(
+            validate(modified.clone()).unwrap().initial_sample_count,
+            MAX_INITIAL_SAMPLE_COUNT
+        );
+        modified.initial_sample_count = 0;
+        let normalized = validate(modified).unwrap();
+        assert_eq!(normalized.initial_sample_count, MIN_INITIAL_SAMPLE_COUNT);
+        assert_eq!(normalized.sample_count, 225);
+    }
+
     use super::*;
 
     #[test]
