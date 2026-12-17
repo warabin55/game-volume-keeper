@@ -540,16 +540,14 @@ mod tests {
         // Spectral check on a settled 0.25-s bed section with three 100-320 Hz voices.
         let n = RATE / 4;
         let frames = &scene.pcm[RATE * 2..2 * (RATE + n)];
+        let (pairs, _) = frames.as_chunks::<2>();
         let power = |hz: usize| {
-            let (re, im) = frames
-                .chunks_exact(2)
-                .enumerate()
-                .fold((0., 0.), |(re, im), (i, x)| {
-                    let a = TAU * i as f64 / n as f64;
-                    let y = 0.25 * (1. - a.cos()) * f64::from(x[0] + x[1]);
-                    let (sin, cos) = (TAU * i as f64 * hz as f64 / RATE as f64).sin_cos();
-                    (re + y * cos, im + y * sin)
-                });
+            let (re, im) = pairs.iter().enumerate().fold((0., 0.), |(re, im), (i, x)| {
+                let a = TAU * i as f64 / n as f64;
+                let y = 0.25 * (1. - a.cos()) * f64::from(x[0] + x[1]);
+                let (sin, cos) = (TAU * i as f64 * hz as f64 / RATE as f64).sin_cos();
+                (re + y * cos, im + y * sin)
+            });
             re * re + im * im
         };
         let body = (100..=320).step_by(4).map(power).sum::<f64>();
