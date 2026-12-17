@@ -81,6 +81,7 @@ pub struct LoudnessMeter {
     ticks: u32,
     pending_energy: f64,
     pending_raw_energy: f64,
+    recent_audible: bool,
     pending_frames: u32,
     hops: [f64; 4],
     filled: usize,
@@ -128,10 +129,16 @@ impl LoudnessMeter {
             ticks: 0,
             pending_energy: 0.,
             pending_raw_energy: 0.,
+            recent_audible: false,
             pending_frames: 0,
             hops: [0.; 4],
             filled: 0,
         })
+    }
+
+    /// Raw audibility of up to 20 ms at the end of the latest tagged read.
+    pub fn recent_audible(&self) -> bool {
+        self.recent_audible
     }
 
     pub fn unsettled_lufs(&self) -> f64 {
@@ -163,7 +170,10 @@ impl LoudnessMeter {
     }
 
     fn feed_with(&mut self, samples: &[f32], tagged: bool, mut emit: impl FnMut(LoudnessHop)) {
-        for frame in samples.chunks_exact(self.channels.len()) {
+        let frame_count = samples.len() / self.channels.len();
+        let tail_frames = frame_count.min((self.rate / 50) as usize);
+        let mut tail_raw = 0.;
+        for (index, frame) in samples.chunks_exact(self.channels.len()).enumerate() {
             for (ch, &x) in self.channels.iter_mut().zip(frame) {
                 if ch.weight == 0. {
                     continue;
@@ -174,7 +184,11 @@ impl LoudnessMeter {
                 let energy = ch.weight * y * y;
                 self.pending_energy += energy;
                 if tagged {
-                    self.pending_raw_energy += ch.weight * x * x;
+                    let raw = ch.weight * x * x;
+                    self.pending_raw_energy += raw;
+                    if index >= frame_count - tail_frames {
+                        tail_raw += raw;
+                    }
                 }
             }
             self.pending_frames += 1;
@@ -208,6 +222,7 @@ impl LoudnessMeter {
                 });
             }
         }
+        self.recent_audible = tagged && tail_raw > tail_frames as f64 * 1e-7;
     }
 }
 
@@ -569,6 +584,24 @@ mod minute_tests {
                 .filter_map(|h| h.momentary_lufs)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn recent_silence_is_not_hidden_by_last_audible_hop() {
+        let mut meter = LoudnessMeter::new(8_000, 1, 0).unwrap();
+        let mut tone: Vec<f32> = (0..800)
+            .map(|i| (i as f32 * std::f32::consts::FRAC_PI_4).sin() * 0.2)
+            .collect();
+        assert!(meter.feed_hops(&tone)[0].audible);
+        assert!(meter.recent_audible());
+
+        tone.extend([0.; 720]);
+        let hops = meter.feed_hops(&tone);
+        assert_eq!(hops.len(), 1);
+        assert!(hops[0].audible);
+        assert!(!meter.recent_audible());
+        assert!(meter.feed_hops(&[]).is_empty());
+        assert!(!meter.recent_audible());
     }
 
     #[test]

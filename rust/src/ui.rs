@@ -421,12 +421,24 @@ fn initial_duration_step(current: usize, increase: bool) -> usize {
     next.clamp(MIN_INITIAL_SAMPLE_COUNT, MAX_INITIAL_SAMPLE_COUNT)
 }
 
-fn initial_duration_text(count: usize) -> String {
+fn sample_seconds(count: usize) -> String {
     if count.is_multiple_of(10) {
-        format!("{} 秒", count / 10)
+        (count / 10).to_string()
     } else {
-        format!("{}.{:01} 秒", count / 10, count % 10)
+        format!("{}.{}", count / 10, count % 10)
     }
+}
+
+fn initial_duration_text(count: usize) -> String {
+    format!("{} 秒", sample_seconds(count))
+}
+
+fn audible_progress(samples: usize, total: usize) -> String {
+    format!(
+        "有音 {} / {}",
+        sample_seconds(samples),
+        initial_duration_text(total)
+    )
 }
 
 fn measurement_progress(m: &crate::engine::OverlayView) -> String {
@@ -434,7 +446,7 @@ fn measurement_progress(m: &crate::engine::OverlayView) -> String {
         Some("capture_retry") => "音声待ち（再試行中）".into(),
         Some(_) if m.remeasuring => "再計測待ち".into(),
         Some(_) => "音声待ち".into(),
-        None => format!("{}/{}", m.samples, m.total),
+        None => audible_progress(m.samples, m.total),
     }
 }
 
@@ -1688,7 +1700,7 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
                     "計測中"
                 };
                 if let Some(total) = v.calibration_total.get(&p) {
-                    format!("{phase} {n}/{total}")
+                    format!("{phase} {}", audible_progress(*n, *total))
                 } else {
                     phase.into()
                 }
@@ -4358,8 +4370,9 @@ impl Ui {
                 };
                 let progress = measurement_progress(m);
                 format!(
-                    "GameVolumeKeeper  |  {title}\n{}    {progress}    目標 {:.1} LUFS",
-                    m.name, m.target_lufs
+                    "GameVolumeKeeper  |  {title}  |  {}\n{progress}    目標 {:.1} LUFS",
+                    m.name.replace(['\r', '\n'], " "),
+                    m.target_lufs
                 )
             });
             let message = feedback
@@ -5299,6 +5312,7 @@ mod tests {
         assert_eq!(initial_duration_step(3000, true), 3000);
         assert_eq!(initial_duration_text(600), "60 秒");
         assert_eq!(initial_duration_text(601), "60.1 秒");
+        assert_eq!(audible_progress(600, 3000), "有音 60 / 300 秒");
     }
 
     #[test]
@@ -7142,8 +7156,8 @@ mod tests {
         v.overlay = None;
         let rows = entries(&v, 0);
         assert_eq!(rows[0].cells[1], "個別固定");
-        assert!(rows[1].cells[1].contains("12/750"));
-        assert!(entries(&v, 1)[0].cells[4].contains("12/750"));
+        assert!(rows[1].cells[1].contains("有音 1.2 / 75 秒"));
+        assert!(entries(&v, 1)[0].cells[4].contains("有音 1.2 / 75 秒"));
     }
 
     #[test]

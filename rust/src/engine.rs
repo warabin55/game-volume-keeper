@@ -321,6 +321,27 @@ impl Mutes {
         Ok(())
     }
 }
+struct InitialJob {
+    key: String,
+    deadline: Instant,
+    total: usize,
+    minute: MinuteEstimator,
+    last_rise: Option<(Instant, usize)>,
+    pending_finish: Option<StartStep>,
+}
+impl InitialJob {
+    fn new(key: String, now: Instant, total: usize) -> Self {
+        Self {
+            key,
+            deadline: now + Duration::from_millis((total as u64 * 300).max(45_000)),
+            total,
+            minute: MinuteEstimator::new(total),
+            last_rise: None,
+            pending_finish: None,
+        }
+    }
+}
+
 struct Stream {
     key: String,
     pid: u32,
@@ -328,10 +349,8 @@ struct Stream {
     pcm: Vec<f32>,
     meter: LoudnessMeter,
     cal: SessionCalibrator,
-    minute: MinuteEstimator,
     total: usize,
     initial_hops: Vec<LoudnessHop>,
-    last_start_rise: Option<(Instant, usize)>,
     captured_at: Option<Instant>,
 }
 impl Stream {
@@ -352,10 +371,8 @@ impl Stream {
             pcm: Vec::new(),
             meter,
             cal: SessionCalibrator::new(target, total, floor),
-            minute: MinuteEstimator::new(total),
             total,
             initial_hops: Vec::new(),
-            last_start_rise: None,
             captured_at: None,
         }))
     }
@@ -368,7 +385,6 @@ impl Stream {
                 self.cap.channel_mask(),
             )?;
             self.cal = SessionCalibrator::new(target, self.total, floor);
-            self.minute = MinuteEstimator::new(self.total);
         }
         if explicit {
             Ok(self.meter.feed(&self.pcm))
@@ -446,7 +462,7 @@ struct Controller {
     guard: HashMap<String, (String, f32)>,
     // Exact key whose guard is a startup trim, not an ordinary overload guard.
     starting: HashMap<String, String>,
-    initial_deadline: HashMap<String, (String, Instant, usize)>,
+    initial_jobs: HashMap<String, InitialJob>,
     initial_timed_out: HashSet<String>,
     remeasure: HashSet<String>,
     undo: HashMap<String, HashMap<String, (f32, f32)>>,
@@ -552,14 +568,32 @@ fn initial_step(
     for &hop in hops {
         estimator.push(hop);
     }
-    // Latest completed hop must actually contain sound. Backlogged audio and
-    // the decaying 400 ms meter cannot trigger a release in silence.
-    if !hops.last().is_some_and(|hop| hop.audible) {
-        return None;
-    }
     let reference = estimator.reference_lufs()?;
     let final_goal = original.min(crate::dsp::gain_for_target(reference, target, floor));
-    let goal = final_goal.min(crate::dsp::gain_for_target(unsettled, target, floor));
+    let safe = crate::dsp::gain_for_target(unsettled, target, floor);
+    let last_audible = hops.last().is_some_and(|hop| hop.audible);
+    if estimator.complete() {
+        // Use only the frozen evidence for final attenuation. If the latest
+        // audio doesn't make a release safe, confirm and keep today's value.
+        let volume = if final_goal <= current {
+            final_goal
+        } else {
+            let release = final_goal.min(current * 1.059_253_7);
+            if last_audible && release_allowed && release <= safe {
+                release
+            } else {
+                current
+            }
+        };
+        return Some(StartStep {
+            volume,
+            completed: Some(reference),
+        });
+    }
+    if !last_audible {
+        return None;
+    }
+    let goal = final_goal.min(safe);
     if goal > current && !release_allowed && !same_mixer_volume(goal, current) {
         return None;
     }
@@ -573,10 +607,9 @@ fn initial_step(
     } else {
         goal.min(current * ratio)
     };
-    let complete = estimator.complete() && same_mixer_volume(next, final_goal);
-    (complete || !same_mixer_volume(next, current)).then_some(StartStep {
+    (!same_mixer_volume(next, current)).then_some(StartStep {
         volume: next,
-        completed: complete.then_some(reference),
+        completed: None,
     })
 }
 
@@ -619,7 +652,7 @@ impl Controller {
 
     fn clear_measurement(&mut self, path: &str) {
         self.guard.remove(path);
-        self.initial_deadline.remove(path);
+        self.initial_jobs.remove(path);
         self.clear_measurement_job(path);
     }
 
@@ -688,6 +721,13 @@ impl Controller {
         } else {
             !self.guard.contains_key(path) || owns_guard
         };
+        if self
+            .initial_jobs
+            .get(path)
+            .is_some_and(|job| job.key == key)
+        {
+            self.initial_jobs.remove(path);
+        }
         if owns_guard {
             self.guard.remove(path);
         }
@@ -1748,8 +1788,8 @@ impl Controller {
             .retain(|k, _| tracked.contains_key(k));
         self.temporary.retain(|k, _| tracked.contains_key(k));
         self.initial_timed_out.retain(|k| tracked.contains_key(k));
-        self.initial_deadline
-            .retain(|_, (key, _, _)| tracked.contains_key(key));
+        self.initial_jobs
+            .retain(|_, job| tracked.contains_key(&job.key));
         self.allowed_raise.retain(|k, _| tracked.contains_key(k));
         self.session_override.retain(|k, _| tracked.contains_key(k));
         self.pending_undo.retain(|k, _| tracked.contains_key(k));
@@ -2142,6 +2182,13 @@ impl Controller {
                 self.pending_volume_feedback.insert(key, c);
                 continue;
             }
+            if self
+                .initial_jobs
+                .get(&c.path)
+                .is_some_and(|job| job.key == key)
+            {
+                self.initial_jobs.remove(&c.path);
+            }
             self.session_loudness.insert(key.clone(), c.lufs);
             self.mixer_priority.insert(key.clone(), false);
             if c.session_only {
@@ -2353,6 +2400,9 @@ impl Controller {
         self.guard.insert(path.clone(), (s.key.clone(), value));
         self.starting.insert(path.clone(), s.key.clone());
         if let Some(level) = step.completed {
+            if let Some(job) = self.initial_jobs.get_mut(&path) {
+                job.pending_finish = Some(step);
+            }
             match m.confirmed_volume(&s.key, value) {
                 Ok(confirmed) => {
                     s.volume = confirmed;
@@ -2396,13 +2446,20 @@ impl Controller {
         let mut steps = Vec::new();
         let now = Instant::now();
         let expired: Vec<_> = self
-            .initial_deadline
+            .initial_jobs
             .iter()
-            .filter(|(path, (_, deadline, _))| now >= *deadline && !self.remeasure.contains(*path))
-            .map(|(path, (key, _, _))| (path.clone(), key.clone()))
+            .filter(|(path, job)| {
+                now >= job.deadline
+                    && !self.remeasure.contains(*path)
+                    && !self
+                        .pending_volume_feedback
+                        .values()
+                        .any(|candidate| &candidate.path == *path)
+            })
+            .map(|(path, job)| (path.clone(), job.key.clone()))
             .collect();
         for (path, key) in expired {
-            self.initial_deadline.remove(&path);
+            self.initial_jobs.remove(&path);
             self.initial_timed_out.insert(key);
             self.starting.remove(&path);
             self.clear_measurement(&path);
@@ -2454,10 +2511,10 @@ impl Controller {
             let total = if explicit {
                 measurement_samples(self.cfg.sample_count, true)
             } else {
-                self.initial_deadline
+                self.initial_jobs
                     .get(&p)
-                    .filter(|(key, _, _)| *key == s.key)
-                    .map_or(self.cfg.initial_sample_count, |(_, _, total)| *total)
+                    .filter(|job| job.key == s.key)
+                    .map_or(self.cfg.initial_sample_count, |job| job.total)
             };
             let scoped = self.scoped_remeasure.get(&p);
             if scoped.is_some_and(|(pid, key, _)| *pid != s.pid || *key != s.key)
@@ -2480,7 +2537,14 @@ impl Controller {
             }
             let starting = self.starting.get(&p).is_some_and(|key| *key == s.key);
             let single = !explicit && self.initial_capture_safe(&p, &s.key, ss);
-            if !explicit && (self.initial_timed_out.contains(&s.key) || !single) {
+            if !explicit
+                && (self.initial_timed_out.contains(&s.key)
+                    || !single
+                    || self
+                        .initial_jobs
+                        .get(&p)
+                        .is_some_and(|job| job.key != s.key))
+            {
                 continue;
             }
             if self.first_write_conflicts.contains_key(&s.key)
@@ -2549,41 +2613,55 @@ impl Controller {
             let original = *self.baseline.entry(p.clone()).or_insert(base);
             if !explicit {
                 let now = Instant::now();
-                self.initial_deadline.entry(p.clone()).or_insert_with(|| {
-                    (
-                        s.key.clone(),
-                        now + Duration::from_millis((st.total as u64 * 300).max(45_000)),
-                        st.total,
-                    )
-                });
-                if !st.captured_at.is_some_and(|at| {
+                let fresh = st.captured_at.is_some_and(|at| {
                     now.saturating_duration_since(at) <= Duration::from_millis(225)
-                }) {
+                });
+                let hops = if fresh {
+                    st.initial_hops.as_slice()
+                } else {
+                    &[]
+                };
+                let heard = hops.iter().any(|hop| hop.audible);
+                if heard && let Some(choice) = self.game_capture_choice.get_mut(&p) {
+                    choice.last_progress = now;
+                }
+                let can_start = !self.guard.contains_key(&p)
+                    && self.temporary.len() < 4096
+                    && heard
+                    && st.meter.recent_audible();
+                if !starting && !can_start {
                     continue;
                 }
-                let step = if starting {
-                    let audible = st.minute.sample_count()
-                        + st.initial_hops.iter().filter(|h| h.audible).count();
+                let job = self
+                    .initial_jobs
+                    .entry(p.clone())
+                    .or_insert_with(|| InitialJob::new(s.key.clone(), now, st.total));
+                let step = if let Some(candidate) = job
+                    .pending_finish
+                    .filter(|candidate| same_mixer_volume(candidate.volume, s.volume))
+                {
+                    Some(candidate)
+                } else if starting {
+                    let audible =
+                        job.minute.sample_count() + hops.iter().filter(|h| h.audible).count();
                     let release_allowed = audible >= 20
-                        && st.last_start_rise.is_none_or(|(at, count)| {
+                        && st.meter.recent_audible()
+                        && job.last_rise.is_none_or(|(at, count)| {
                             now.saturating_duration_since(at) >= Duration::from_secs(1)
-                                && (audible.saturating_sub(count) >= 10 || st.minute.complete())
+                                && audible.saturating_sub(count) >= 10
                         });
                     initial_step(
-                        &mut st.minute,
-                        &st.initial_hops,
+                        &mut job.minute,
+                        hops,
                         s.volume,
                         original,
                         target,
                         self.cfg.min_volume,
                         (st.meter.unsettled_lufs(), release_allowed),
                     )
-                } else if !self.guard.contains_key(&p)
-                    && self.temporary.len() < 4096
-                    && st.initial_hops.last().is_some_and(|hop| hop.audible)
-                {
-                    for &hop in &st.initial_hops {
-                        st.minute.push(hop);
+                } else {
+                    for &hop in hops {
+                        job.minute.push(hop);
                     }
                     Some(StartStep {
                         volume: s
@@ -2591,17 +2669,10 @@ impl Controller {
                             .min((s.volume * INITIAL_FACTOR).max(self.cfg.min_volume)),
                         completed: None,
                     })
-                } else {
-                    None
                 };
-                if st.initial_hops.iter().any(|hop| hop.audible)
-                    && let Some(choice) = self.game_capture_choice.get_mut(&p)
-                {
-                    choice.last_progress = now;
-                }
                 if let Some(step) = step {
                     if step.volume > s.volume {
-                        st.last_start_rise = Some((now, st.minute.sample_count()));
+                        job.last_rise = Some((now, job.minute.sample_count()));
                     }
                     steps.push((index, p, step, st.captured_at));
                 }
@@ -2741,32 +2812,36 @@ impl Controller {
             progress: self
                 .streams
                 .iter()
-                .filter(|(p, _)| {
-                    self.cfg
-                        .games
-                        .get(*p)
-                        .is_some_and(|g| g.fixed_volume.is_none() || self.remeasure.contains(*p))
-                })
-                .map(|(p, s)| {
-                    (
-                        p.clone(),
-                        if self.remeasure.contains(p) {
-                            s.cal.sample_count()
-                        } else {
-                            s.minute.sample_count()
-                        },
-                    )
-                })
+                .filter(|(p, _)| self.remeasure.contains(*p))
+                .map(|(p, st)| (p.clone(), st.cal.sample_count()))
+                .chain(
+                    self.initial_jobs
+                        .iter()
+                        .filter(|(p, _)| !self.remeasure.contains(*p))
+                        .map(|(p, job)| (p.clone(), job.minute.sample_count())),
+                )
                 .collect(),
             calibration_total: self
                 .streams
                 .iter()
-                .map(|(p, s)| (p.clone(), s.total))
+                .filter(|(p, _)| self.remeasure.contains(*p))
+                .map(|(p, st)| (p.clone(), st.total))
+                .chain(
+                    self.initial_jobs
+                        .iter()
+                        .filter(|(p, _)| !self.remeasure.contains(*p))
+                        .map(|(p, job)| (p.clone(), job.total)),
+                )
                 .collect(),
             measurement_session_keys: self
                 .streams
                 .iter()
                 .map(|(path, stream)| (path.clone(), stream.key.clone()))
+                .chain(
+                    self.initial_jobs
+                        .iter()
+                        .map(|(path, job)| (path.clone(), job.key.clone())),
+                )
                 .chain(
                     self.game_capture_choice
                         .iter()
@@ -2798,14 +2873,14 @@ impl Controller {
                 && s.active
                 && !s.muted
                 && g.is_some_and(|g| g.fixed_volume.is_none() && g.manual_volume.is_none())
-                && let Some(st) = self.streams.get(&p).filter(|st| st.pid == s.pid)
+                && let Some(job) = self.initial_jobs.get(&p).filter(|job| job.key == s.key)
             {
                 v.overlay = Some(OverlayView {
                     pid: s.pid,
                     exe_path: s.exe_path.clone(),
                     name: label.clone(),
-                    samples: st.minute.sample_count(),
-                    total: st.total,
+                    samples: job.minute.sample_count(),
+                    total: job.total,
                     target_lufs,
                     remeasuring: false,
                     waiting: None,
@@ -3673,7 +3748,8 @@ mod tests {
         let step =
             initial_step(&mut estimator, &[hop], 0.8, 0.8, -30., 0.01, (-12., true)).unwrap();
         assert!(estimator.complete());
-        assert!(step.volume < 0.8 && step.completed.is_none());
+        assert_eq!(step.volume, 0.8);
+        assert_eq!(step.completed, Some(-30.));
         let step = initial_step(
             &mut estimator,
             &[hop],
@@ -3709,14 +3785,84 @@ mod tests {
     #[test]
     fn initial_timeout_restores_owned_gain_without_saving() {
         let (mut c, m, mut ss, path) = trimmed();
-        c.initial_deadline
-            .insert(path.clone(), (ss[0].key.clone(), Instant::now(), 600));
+        c.initial_jobs.insert(
+            path.clone(),
+            InitialJob::new(
+                ss[0].key.clone(),
+                Instant::now() - Duration::from_secs(180),
+                600,
+            ),
+        );
         let rules = ExclusionRules::new(&c.cfg);
         c.measure(&m, &mut ss, &rules);
         c.apply(&m, &mut ss, &fg(), false);
         assert_eq!(ss[0].volume, 0.8);
         assert!(c.cfg.games[&path].fixed_volume.is_none());
         assert!(c.initial_timed_out.contains(&ss[0].key));
+    }
+
+    #[test]
+    fn suspended_initial_job_retains_audible_time_for_its_exact_session() {
+        let (mut c, m, mut ss, path) = trimmed();
+        let hop = LoudnessHop {
+            momentary_lufs: Some(-30.),
+            audible: true,
+        };
+        let mut job = InitialJob::new(ss[0].key.clone(), Instant::now(), 600);
+        for _ in 0..300 {
+            job.minute.push(hop);
+        }
+        c.initial_jobs.insert(path.clone(), job);
+        let rules = ExclusionRules::new(&c.cfg);
+        ss[0].muted = true;
+        c.measure(&m, &mut ss, &rules);
+        let job = c.initial_jobs.get_mut(&path).unwrap();
+        assert_eq!(job.minute.sample_count(), 300);
+        for _ in 0..300 {
+            job.minute.push(hop);
+        }
+        assert!(job.minute.complete());
+        c.invalidate_session_measurement(&path, "a");
+        assert!(!c.initial_jobs.contains_key(&path));
+    }
+
+    #[test]
+    fn expired_initial_job_preserves_pending_manual_apply_retry() {
+        let (mut c, m, mut ss, path) = trimmed();
+        c.initial_jobs.insert(
+            path.clone(),
+            InitialJob::new(
+                ss[0].key.clone(),
+                Instant::now() - Duration::from_secs(180),
+                600,
+            ),
+        );
+        c.pending_volume_feedback.insert(
+            ss[0].key.clone(),
+            ScopedCandidate {
+                path: path.clone(),
+                pid: ss[0].pid,
+                volume: 0.5,
+                expected: 0.25,
+                lufs: -24.,
+                deadline: Instant::now() + Duration::from_secs(5),
+                reported: false,
+                hotkey: false,
+                session_only: false,
+            },
+        );
+        m.fail_volume_once.set(true);
+        c.confirm_scoped_results(&m, &mut ss);
+        assert!(c.pending_volume_feedback.contains_key(&ss[0].key));
+        let rules = ExclusionRules::new(&c.cfg);
+        c.measure(&m, &mut ss, &rules);
+        assert!(c.pending_volume_feedback.contains_key(&ss[0].key));
+        c.confirm_scoped_results(&m, &mut ss);
+        assert_eq!(c.cfg.games[&path].fixed_volume, Some(0.5));
+        let result = c.reasons[&path].clone();
+        c.measure(&m, &mut ss, &rules);
+        assert_eq!(c.reasons[&path], result);
+        assert!(!c.initial_jobs.contains_key(&path));
     }
 
     fn trimmed() -> (Controller, Mock, [AudioSession; 1], String) {
