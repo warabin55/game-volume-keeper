@@ -950,7 +950,7 @@ fn tip(a: Action, live: bool) -> &'static str {
             "現在はミュート解除中です。選択した再生セッションだけをミュートします。非アクティブ消音の設定は変えません。"
         }
         SessionMute(false) => {
-            "現在はミュート中です。選択した再生セッションだけのミュートを解除します。非アクティブ消音の設定は変えません。"
+            "選択した出力だけミュートを解除します。非アクティブ消音は、ゲームに戻って再び離れたときに再開します。"
         }
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
         Undo => "直前の自動調整前の音量に戻します。",
@@ -1457,12 +1457,7 @@ fn mute_session<'a>(
 }
 
 fn can_mute_session(v: &View, s: &crate::engine::SessionView, target: bool) -> bool {
-    v.armed
-        && v.healthy
-        && !v.bypass
-        && v.settings.level_setup_completed
-        && !s.auto_muted
-        && s.muted != target
+    v.armed && v.healthy && !v.bypass && v.settings.level_setup_completed && s.muted != target
 }
 
 fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
@@ -2470,7 +2465,7 @@ impl Ui {
                 let session = mute_session(v, self.tab, &self.selected);
                 let target = !session.is_some_and(|s| s.muted);
                 let label = match session {
-                    Some(s) if s.auto_muted => "自動消音中",
+                    Some(s) if s.auto_muted => "一時ミュート解除",
                     Some(s) if s.muted => "ミュート解除",
                     Some(_) => "ミュートする",
                     None => "ミュート",
@@ -5487,6 +5482,7 @@ mod tests {
                     matches!(command_rx.try_recv(),Ok(Command::SetSessionMute(k,true)) if k=="session")
                 );
                 ui.view.as_mut().unwrap().sessions[0].muted = true;
+                ui.view.as_mut().unwrap().sessions[0].auto_muted = true;
                 ui.hits[0].1 = Action::SessionMute(false);
                 ui.key(u32::from(VK_TAB), &mut None);
                 ui.key(u32::from(VK_RETURN), &mut None);
@@ -5988,8 +5984,11 @@ mod tests {
         assert!(!available(&v));
         v.healthy = true;
         v.sessions[0].auto_muted = true;
+        v.sessions[0].muted = true;
         assert!(!available(&v));
+        assert!(mute_session(&v, 0, &key).is_some_and(|s| can_mute_session(&v, s, false)));
         v.sessions[0].auto_muted = false;
+        v.sessions[0].muted = false;
         v.sessions[0].identity_verified = false;
         assert!(!available(&v));
         v.sessions[0].identity_verified = true;
