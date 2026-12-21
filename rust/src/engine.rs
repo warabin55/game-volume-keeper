@@ -267,6 +267,8 @@ struct Mutes {
     // Core Audio only exposes the current mute bit. Never adopt ownership
     // of a different instance, even if Windows may have carried the bit over.
     owners: HashMap<Stable, HashSet<String>>,
+    // A manual unmute suspends only this exact audio session until foreground.
+    released: HashSet<(Stable, String)>,
 }
 impl Mutes {
     fn owns(&self, s: &AudioSession) -> bool {
@@ -281,6 +283,12 @@ impl Mutes {
                 seen.entry(id).or_default().push(s)
             }
         }
+        self.released.retain(|(id, instance)| {
+            !complete.contains(&id.0)
+                || seen
+                    .get(id)
+                    .is_some_and(|rows| rows.iter().any(|s| s.instance_id == *instance))
+        });
         self.owners.retain(|id, instances| {
             let current = seen.get(id);
             instances.retain(|instance| {
@@ -298,6 +306,13 @@ impl Mutes {
     }
     fn apply(&mut self, m: &impl Mixer, s: &mut AudioSession, want: bool) -> Result<(), String> {
         let Some(id) = stable(s) else { return Ok(()) };
+        let exact = (id.clone(), s.instance_id.clone());
+        if !want {
+            self.released.remove(&exact);
+        }
+        if want && self.released.contains(&exact) {
+            return Ok(());
+        }
         if want && !s.muted {
             if m.mute(&s.key, true)? {
                 self.owners
@@ -1505,7 +1520,7 @@ impl Controller {
         true
     }
 
-    // One explicit mixer operation, never an auto-mute lease or a game preference.
+    // An explicit mixer operation can release an auto-mute lease, but never changes settings.
     fn manual_session_mute(
         &mut self,
         mixer: &impl Mixer,
@@ -1527,19 +1542,14 @@ impl Controller {
             return;
         };
         let path = normalize_path(&s.exe_path);
-        if self.mutes.owns(s)
-            || (!target
-                && !excluded(&self.cfg, &path)
-                && self
-                    .cfg
-                    .games
-                    .get(&path)
-                    .is_some_and(|g| g.enabled && g.mute_when_inactive)
-                && (fg.0 == 0 || !foreground(s, fg)))
-        {
-            self.status = "先に非アクティブ消音をオフにしてください".into();
-            return;
-        }
+        let temporarily_release = !target
+            && !excluded(&self.cfg, &path)
+            && self
+                .cfg
+                .games
+                .get(&path)
+                .is_some_and(|g| g.enabled && g.mute_when_inactive)
+            && (fg.0 == 0 || !foreground(s, fg));
         // The UI requested the opposite of its snapshot. GetMute inside mute()
         // checks again at write time; a no-op must never turn into a toggle.
         if s.muted == target {
@@ -1549,10 +1559,26 @@ impl Controller {
         self.status = match mixer.mute(key, target) {
             Ok(changed) => {
                 s.muted = target;
+                if let Some(id) = stable(s) {
+                    if !target && let Some(instances) = self.mutes.owners.get_mut(&id) {
+                        instances.remove(&s.instance_id);
+                        if instances.is_empty() {
+                            self.mutes.owners.remove(&id);
+                        }
+                    }
+                    let exact = (id, s.instance_id.clone());
+                    if temporarily_release {
+                        self.mutes.released.insert(exact);
+                    } else {
+                        self.mutes.released.remove(&exact);
+                    }
+                }
                 if !changed {
                     "ミュート状態が変わったため操作しませんでした"
                 } else if target {
                     "ミュートしました"
+                } else if temporarily_release {
+                    "選んだ出力のミュートを一時解除しました"
                 } else {
                     "ミュートを解除しました"
                 }
@@ -5023,18 +5049,48 @@ mod tests {
         assert_eq!(c.pending_undo["a"], normalize_path(EXE));
     }
     #[test]
-    fn manual_session_mute_never_overrides_automatic_mute() {
+    fn manual_unmute_suspends_only_selected_output_until_foreground() {
         let mut c = state();
         let m = Mock::default();
-        let mut rows = [session("a", false)];
-        let fg = (rows[0].pid, String::new(), false);
-        c.mutes.apply(&m, &mut rows[0], true).unwrap();
-        assert!(c.view(&rows, &fg).sessions[0].auto_muted);
-        c.manual_session_mute(&m, &mut rows, &fg, "a", false);
-        assert!(c.mutes.owns(&rows[0]));
-        c.mutes.owners.clear();
-        c.manual_session_mute(&m, &mut rows, &(1, String::new(), false), "a", false);
-        assert_eq!(*m.mutes.borrow(), [true]);
+        let mut rows = [session("a", false), session("b", false)];
+        rows[1].device_id = "second-output".into();
+        let front = (rows[0].pid, String::new(), false);
+        let back = background();
+        c.cfg
+            .games
+            .get_mut(&normalize_path(EXE))
+            .unwrap()
+            .mute_when_inactive = true;
+        c.apply(&m, &mut rows, &back, false);
+        assert!(rows.iter().all(|s| s.muted && c.mutes.owns(s)));
+        m.mute_result.set(Some(Err("lost".into())));
+        c.manual_session_mute(&m, &mut rows, &back, "a", false);
+        assert!(rows[0].muted && c.mutes.owns(&rows[0]) && c.mutes.released.is_empty());
+        c.manual_session_mute(&m, &mut rows, &back, "a", false);
+        assert!(!rows[0].muted && !c.mutes.owns(&rows[0]));
+        c.apply(&m, &mut rows, &Foreground::default(), false);
+        c.apply(&m, &mut rows, &back, false);
+        assert!(!rows[0].muted && rows[1].muted && c.mutes.owns(&rows[1]));
+        c.apply(&m, &mut rows, &front, false);
+        assert!(rows.iter().all(|s| !s.muted));
+        assert!(c.mutes.released.is_empty());
+        c.apply(&m, &mut rows, &back, false);
+        assert!(rows.iter().all(|s| s.muted));
+    }
+    #[test]
+    fn manual_unmute_does_not_survive_a_recreated_session() {
+        let mut c = state();
+        let m = Mock::default();
+        let back = background();
+        let mut rows = [session("old", false)];
+        c.apply(&m, &mut rows, &back, false);
+        c.manual_session_mute(&m, &mut rows, &back, "old", false);
+        assert!(!rows[0].muted);
+        rows[0] = session("new", false);
+        c.mutes
+            .reconcile(&rows, &HashSet::from([rows[0].device_id.clone()]));
+        assert!(c.mutes.released.is_empty());
+        c.apply(&m, &mut rows, &back, false);
         assert!(rows[0].muted);
     }
     #[test]
