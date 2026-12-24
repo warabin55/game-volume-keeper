@@ -4870,6 +4870,76 @@ mod tests {
     }
 
     #[test]
+    fn initial_capture_with_shared_sessions_requires_complete_inventory_and_no_shared_sibling() {
+        let path = normalize_path(EXE);
+        for (active, same_game, covered, allowed) in [
+            (false, false, true, true),
+            (true, false, true, true),
+            (false, true, true, false),
+            (true, true, true, false),
+            (false, false, false, false),
+        ] {
+            let mut c = state();
+            let game = session("game", false);
+            let mut shared = session("shared", false);
+            shared.instance_id.clear();
+            shared.device_id = "other".into();
+            shared.active = active;
+            shared.pid += 1;
+            if !same_game {
+                shared.exe_path = r"C:\Other\Service.exe".into();
+            }
+            let devices = HashSet::from([game.device_id.clone(), shared.device_id.clone()]);
+            let scan = ObservedScan {
+                complete: if covered {
+                    devices.clone()
+                } else {
+                    HashSet::from([game.device_id.clone()])
+                },
+                catalog: Some(devices),
+                uncertainty: active.then_some(Some(shared.pid)).into_iter().collect(),
+                sessions: vec![game, shared],
+                fresh_catalog: true,
+            };
+            let (rows, _, complete) = scan.observe(&mut c);
+            assert_eq!(complete, covered);
+            assert_eq!(c.initial_capture_safe(&path, "game", &rows), allowed);
+            let rules = ExclusionRules::new(&c.cfg);
+            c.choose_game_capture(&rows, &HashMap::new(), Instant::now(), &rules);
+            assert_eq!(c.game_capture_choice.contains_key(&path), allowed);
+            assert_eq!(
+                c.session_only_scope(&path, "game", &rows, complete),
+                !allowed
+            );
+            assert!(c.session_remeasure_block(&rows[0], &rows).is_none());
+            assert!(c.session_remeasure_block(&rows[1], &rows).is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "実機の WASAPI 列挙とテスト用ゲームによる読み取り専用の確認"]
+    fn live_inventory_allows_initial_game_capture() {
+        let mut audio = AudioBackend::new().unwrap();
+        let mut scan = ObservedScan::collect(&mut audio, true).unwrap();
+        let mut game = session("game", false);
+        game.device_id = scan
+            .complete
+            .iter()
+            .next()
+            .expect("再生デバイスが必要です")
+            .clone();
+        scan.sessions.push(game);
+        let mut c = state();
+        let (rows, _, complete) = scan.observe(&mut c);
+        assert!(complete);
+        let path = normalize_path(EXE);
+        assert!(c.initial_capture_safe(&path, "game", &rows));
+        let rules = ExclusionRules::new(&c.cfg);
+        c.choose_game_capture(&rows, &HashMap::new(), Instant::now(), &rules);
+        assert_eq!(c.game_capture_choice[&path].key, "game");
+    }
+
+    #[test]
     fn initial_measurement_ignores_only_verified_inactive_live_siblings() {
         let (mut c, m, [active], path) = trimmed();
         let mut inactive = session("inactive", false);
