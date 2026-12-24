@@ -317,7 +317,7 @@ pub fn integrated_lufs(levels: &[f64]) -> Option<f64> {
         .map(|x| 10f64.powf(x / 10.));
     let mean = |iter: &mut dyn Iterator<Item = f64>| {
         let (sum, n) = iter.fold((0., 0usize), |(sum, n), value| (sum + value, n + 1));
-        (n != 0).then(|| sum / n as f64)
+        if n == 0 { None } else { Some(sum / n as f64) }
     };
     let gate = mean(&mut powers.clone())? / 10.;
     Some(10. * mean(&mut powers.filter(|p| *p > gate))?.log10())
