@@ -65,10 +65,25 @@ impl AudioSession {
     }
 }
 
-fn has_single_process_owner(status: HRESULT) -> WinResult<bool> {
-    status.ok()?;
-    // AUDCLNT_S_NO_SINGLE_PROCESS supplies the creator PID, not exclusive ownership.
-    Ok(status == S_OK)
+// windows 0.62.2 には未定義。Windows SDK の AUDCLNT_SUCCESS(0x00d)。
+const AUDCLNT_S_NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000d);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessOwner {
+    Single,
+    Shared,
+    Unknown,
+}
+
+impl ProcessOwner {
+    fn from_status(status: HRESULT) -> WinResult<Self> {
+        status.ok()?;
+        Ok(match status {
+            S_OK => Self::Single,
+            AUDCLNT_S_NO_SINGLE_PROCESS => Self::Shared,
+            _ => Self::Unknown,
+        })
+    }
 }
 
 struct SessionRows<T> {
@@ -76,6 +91,7 @@ struct SessionRows<T> {
     exact: HashMap<String, usize>,
     ambiguous: HashSet<String>,
     handles: HashMap<String, T>,
+    capture_uncertainty: HashSet<Option<u32>>,
 }
 
 impl<T> SessionRows<T> {
@@ -85,7 +101,32 @@ impl<T> SessionRows<T> {
             exact: HashMap::new(),
             ambiguous: HashSet::new(),
             handles: HashMap::new(),
+            capture_uncertainty: HashSet::new(),
         }
+    }
+
+    /// 列挙の成否とミキサーの操作可否を分けて判定する。
+    fn observe(
+        &mut self,
+        mut session: AudioSession,
+        owner: ProcessOwner,
+        mixer: T,
+        same_mixer: impl FnOnce(&T, &T) -> bool,
+    ) -> bool {
+        if owner == ProcessOwner::Single {
+            return self.push(session, mixer, same_mixer);
+        }
+        // 共有セッションで分かるのは作成元 PID のみ。別のゲームの計測は止めない。
+        let complete = owner == ProcessOwner::Shared
+            && !session.device_id.is_empty()
+            && !session.session_id.is_empty();
+        if session.active {
+            self.capture_uncertainty
+                .insert(complete.then_some(session.pid));
+        }
+        session.make_read_only(self.sessions.len());
+        self.sessions.push(session);
+        complete
     }
 
     /// False means the endpoint has observations whose identity we cannot prove.
@@ -230,16 +271,16 @@ impl Device {
         ctl: IAudioSessionControl2,
         processes: &mut HashMap<u32, Option<String>>,
         capture_uncertainty: &mut Option<Option<u32>>,
-    ) -> WinResult<Option<(AudioSession, ISimpleAudioVolume)>> {
+    ) -> WinResult<Option<(AudioSession, ProcessOwner, ISimpleAudioVolume)>> {
         unsafe {
             let mut pid = 0;
             let pid_status =
                 (Interface::vtable(&ctl).GetProcessId)(Interface::as_raw(&ctl), &mut pid);
-            let single_process = has_single_process_owner(pid_status)?;
+            let owner = ProcessOwner::from_status(pid_status)?;
             if pid == 0 || pid == std::process::id() {
                 return Ok(None);
             }
-            if single_process {
+            if owner == ProcessOwner::Single {
                 *capture_uncertainty = Some(Some(pid));
             }
             let state = ctl.GetState()?;
@@ -268,7 +309,7 @@ impl Device {
                 .GetSessionIdentifier()
                 .map(|s| take_string(s))
                 .unwrap_or_default();
-            let instance_id = if single_process {
+            let instance_id = if owner == ProcessOwner::Single {
                 ctl.GetSessionInstanceIdentifier()
                     .map(|s| take_string(s))
                     .unwrap_or_default()
@@ -294,6 +335,7 @@ impl Device {
                     muted,
                     active: state == AudioSessionStateActive,
                 },
+                owner,
                 mixer,
             )))
         }
@@ -516,7 +558,7 @@ impl AudioBackend {
                 Err(err) => {
                     // A disconnected endpoint must not break other devices.
                     self.refresh.retry_soon(Instant::now());
-                    self.capture_uncertainty.insert(None);
+                    rows.capture_uncertainty.insert(None);
                     failures += 1;
                     if failures == self.devices.len() {
                         return Err(win_error(err));
@@ -529,23 +571,20 @@ impl AudioBackend {
                 // Sessions can disappear between GetCount and any property read.
                 let control = unsafe { enumerator.GetSession(index).and_then(|s| s.cast()) };
                 let mut uncertainty = Some(None);
-                let (snapshot, mixer) = match control
+                let (snapshot, owner, mixer) = match control
                     .and_then(|ctl| device.snapshot(ctl, &mut processes, &mut uncertainty))
                 {
-                    Ok(Some(pair)) => pair,
+                    Ok(Some(observation)) => observation,
                     Ok(None) => continue,
                     Err(_) => {
                         if let Some(pid) = uncertainty {
-                            self.capture_uncertainty.insert(pid);
+                            rows.capture_uncertainty.insert(pid);
                         }
                         complete = false;
                         continue;
                     }
                 };
-                if snapshot.active && uncertainty == Some(None) {
-                    self.capture_uncertainty.insert(None);
-                }
-                complete &= rows.push(snapshot, mixer, |a, b| {
+                complete &= rows.observe(snapshot, owner, mixer, |a, b| {
                     matches!((a.cast::<IUnknown>(), b.cast::<IUnknown>()), (Ok(a), Ok(b)) if a == b)
                 });
             }
@@ -554,6 +593,7 @@ impl AudioBackend {
             }
         }
         self.handles = rows.handles;
+        self.capture_uncertainty = rows.capture_uncertainty;
         Ok((rows.sessions, complete_devices))
     }
 
@@ -858,22 +898,45 @@ mod tests {
     fn only_s_ok_process_identity_can_register_mixer_handles() {
         use windows::Win32::Foundation::{E_FAIL, S_FALSE};
 
-        // Not exported by windows 0.62.2; AUDCLNT_SUCCESS(0x00d).
-        const AUDCLNT_S_NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000d);
-        let mut rows = SessionRows::<u32>::new();
-        for (key, status, expected) in [
-            ("single", S_OK, true),
-            ("shared", AUDCLNT_S_NO_SINGLE_PROCESS, false),
-            ("unknown", S_FALSE, false),
+        for (key, status, complete, controllable) in [
+            ("single", S_OK, true, true),
+            ("shared", AUDCLNT_S_NO_SINGLE_PROCESS, true, false),
+            ("unknown", S_FALSE, false, false),
         ] {
-            let session = row(key, has_single_process_owner(status).unwrap());
-            assert_eq!(rows.push(session, 1, PartialEq::eq), expected);
+            let mut rows = SessionRows::<u32>::new();
+            let owner = ProcessOwner::from_status(status).unwrap();
+            assert_eq!(
+                rows.observe(row(key, true), owner, 1, PartialEq::eq),
+                complete
+            );
             let observation = rows.sessions.last().unwrap();
             assert_eq!(observation.pid, 123);
-            assert_eq!(observation.can_control(), expected);
-            assert_eq!(rows.handles.contains_key(key), expected);
+            assert_eq!(observation.can_control(), controllable);
+            assert_eq!(rows.handles.contains_key(key), controllable);
+            assert_eq!(rows.capture_uncertainty.contains(&None), !complete);
         }
-        assert!(has_single_process_owner(E_FAIL).is_err());
+        assert!(ProcessOwner::from_status(E_FAIL).is_err());
+    }
+
+    #[test]
+    fn shared_rows_are_read_only_and_limit_capture_only_for_the_active_creator() {
+        let mut rows = SessionRows::new();
+        let owner = ProcessOwner::from_status(AUDCLNT_S_NO_SINGLE_PROCESS).unwrap();
+        for (pid, active) in [(123, false), (456, false), (789, true)] {
+            let mut shared = row("shared", false);
+            shared.pid = pid;
+            shared.active = active;
+            assert!(rows.observe(shared, owner, 1, PartialEq::eq));
+        }
+        assert_eq!(rows.sessions.len(), 3);
+        assert!(rows.sessions.iter().all(|s| !s.can_control()));
+        assert!(rows.handles.is_empty());
+        assert_eq!(rows.capture_uncertainty, HashSet::from([Some(789)]));
+
+        let mut missing_id = row("shared", false);
+        missing_id.session_id.clear();
+        assert!(!rows.observe(missing_id, owner, 1, PartialEq::eq));
+        assert!(rows.capture_uncertainty.contains(&None));
     }
 
     #[test]
