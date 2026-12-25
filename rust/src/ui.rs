@@ -8,7 +8,8 @@ use std::{
     ptr::{null, null_mut},
 };
 
-const TITLE: &str = "GameVolumeKeeper Rust";
+pub(crate) const TITLE: &str = "GameVolumeKeeper";
+const MAIN_CLASS: &str = "GameVolumeKeeper Rust";
 const POP_CLASS: &str = "GameVolumeKeeper Rust Meter";
 const TRAY_MSG: u32 = 0x8000 + 42;
 const SHOW_MSG: u32 = TRAY_MSG + 1;
@@ -4111,7 +4112,7 @@ impl Ui {
                     .szInfoTitle
                     .iter_mut()
                     .take(63)
-                    .zip("GameVolumeKeeper Rust".encode_utf16())
+                    .zip(TITLE.encode_utf16())
                 {
                     *dst = src;
                 }
@@ -4988,7 +4989,7 @@ fn open_volume_mixer(owner: HWND) {
 
 pub fn signal_existing_window() -> bool {
     unsafe {
-        let w = FindWindowW(wide(TITLE).as_ptr(), null());
+        let w = FindWindowW(wide(MAIN_CLASS).as_ptr(), null());
         !w.is_null()
             && GetPropW(w, wide(PENDING_MODE_PROP).as_ptr()).is_null()
             && PostMessageW(w, SHOW_MSG, 0, 0) != 0
@@ -4997,7 +4998,7 @@ pub fn signal_existing_window() -> bool {
 
 pub fn existing_window_armed() -> Option<bool> {
     unsafe {
-        let hwnd = FindWindowW(wide(TITLE).as_ptr(), null());
+        let hwnd = FindWindowW(wide(MAIN_CLASS).as_ptr(), null());
         if hwnd.is_null() || !GetPropW(hwnd, wide(PENDING_MODE_PROP).as_ptr()).is_null() {
             return None;
         }
@@ -5039,7 +5040,7 @@ pub fn run(
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
-        for name in [TITLE, POP_CLASS] {
+        for name in [MAIN_CLASS, POP_CLASS] {
             let name = wide(name);
             let class = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
@@ -5069,11 +5070,10 @@ pub fn run(
             },
         );
         let provisional = crate::update_install::is_provisional();
-        let title = wide(TITLE);
         let hwnd = CreateWindowExW(
             0,
-            title.as_ptr(),
-            wide("GameVolumeKeeper").as_ptr(),
+            wide(MAIN_CLASS).as_ptr(),
+            wide(TITLE).as_ptr(),
             WS_OVERLAPPEDWINDOW,
             bounds.left,
             bounds.top,

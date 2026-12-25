@@ -125,7 +125,7 @@ mod app {
 
     pub(super) fn warning(message: &str) {
         let body: Vec<u16> = message.encode_utf16().chain([0]).collect();
-        let title: Vec<u16> = "GameVolumeKeeper Rust".encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = ui::TITLE.encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(
                 null_mut(),
@@ -150,13 +150,13 @@ mod app {
         }
         let reason = match mode {
             Some(false) if armed => {
-                "GameVolumeKeeper Rust はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。"
+                "GameVolumeKeeper はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。"
             }
             Some(true) if !armed => {
-                "GameVolumeKeeper Rust はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。"
+                "GameVolumeKeeper はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。"
             }
             _ => {
-                "起動中の GameVolumeKeeper Rust を確認できませんでした。少し待ってから、もう一度起動してください。"
+                "起動中の GameVolumeKeeper を確認できませんでした。少し待ってから、もう一度起動してください。"
             }
         };
         Err(reason.into())
@@ -230,7 +230,7 @@ mod app {
                 update_install::is_validated_restart(),
             )
         {
-            warning(&format!("GameVolumeKeeper Rust: {reason}"));
+            warning(reason);
         }
         result
     }
@@ -260,7 +260,9 @@ mod app {
         let background = flags.background;
         let _lock = match Instance::acquire(RUST_SINGLETON)? {
             Some(lock) => lock,
-            None if flags.provisional => return Err("Another Rust instance already exists".into()),
+            None if flags.provisional => {
+                return Err("Another GameVolumeKeeper instance already exists".into());
+            }
             None => return existing_instance(armed, flags),
         };
         if update_install::competing_launch().map_err(|e| e.to_string())? {
@@ -531,7 +533,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        eprintln!("GameVolumeKeeper Rust requires Windows.");
+        eprintln!("GameVolumeKeeper requires Windows.");
         std::process::exit(1);
     }
 }
