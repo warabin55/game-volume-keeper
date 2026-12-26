@@ -10,6 +10,8 @@ mod branding;
 mod capture;
 mod config;
 #[cfg(windows)]
+mod design_tokens;
+#[cfg(windows)]
 mod dialogs;
 mod dsp;
 #[cfg(windows)]

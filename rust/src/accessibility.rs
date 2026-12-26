@@ -1,4 +1,4 @@
-//! UI Automation for the tab strip only. All window mutations remain on the owner thread.
+//! タブの UI Automation とシステムの高コントラスト設定。
 #![allow(non_snake_case, non_upper_case_globals)]
 use std::{ffi::c_void, ptr::null_mut, sync::Mutex};
 use windows::Win32::{
@@ -9,6 +9,40 @@ use windows::Win32::{
 use windows_core::{
     self, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Result, implement, interface,
 };
+
+pub(crate) fn high_contrast() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some(std::ptr::addr_of_mut!(contrast).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+        .is_ok()
+            && contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
+    }
+}
+
+pub(crate) fn theme() -> crate::design_tokens::ThemeTokens {
+    use crate::design_tokens::ThemeTokens;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    if high_contrast() {
+        unsafe {
+            ThemeTokens::high_contrast(
+                GetSysColor(COLOR_WINDOW),
+                GetSysColor(COLOR_WINDOWTEXT),
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        }
+    } else {
+        ThemeTokens::dark()
+    }
+}
 
 const LABELS: [&str; 3] = [
     "起動中の音声アプリ",

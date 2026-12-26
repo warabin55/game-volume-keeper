@@ -15,31 +15,52 @@ const TRAY_MSG: u32 = 0x8000 + 42;
 const SHOW_MSG: u32 = TRAY_MSG + 1;
 const MODE_PROP: &str = "GVK.Rust.LaunchMode";
 const PENDING_MODE_PROP: &str = "GVK.Rust.PendingLaunchMode";
-const BG: u32 = 0x201a18;
-const CARD: u32 = 0x2e2522;
-const PANEL: u32 = 0x463732;
-const FG: u32 = 0xf5f3f1;
-const DIM: u32 = 0xb4a39b;
-const BLUE: u32 = 0xff8d4c;
-const LIGHT: u32 = 0xffb388;
-const GREEN: u32 = 0x7cb93f;
-const YELLOW: u32 = 0x0b9ef5;
-const ROW: i32 = 32;
+use crate::design_tokens::{
+    Surface, ThemeTokens,
+    component::{self as comp, Button, CONTROL, ROW, TAB_HEIGHT},
+    global::{radius, space as sp, stroke, typography as ty},
+};
+
 const COMPACT_WIDTH: i32 = 944;
-const COMPACT_HEIGHT: i32 = 530;
-const SETTINGS_TOP: i32 = 58;
-const SETTINGS_BOTTOM: i32 = 222;
-const SETTINGS_OPTIONS_Y: i32 = 162;
-const TAB_TOP: i32 = SETTINGS_BOTTOM + 4;
-const TAB_HEIGHT: i32 = 36;
+const COMPACT_HEIGHT: i32 = 532;
+const EDGE: i32 = sp::L;
+const CONTENT: i32 = EDGE + sp::L;
+const SETTINGS_TOP: i32 = CONTROL + 2 * sp::M;
+const SETTINGS_HEADER: i32 = SETTINGS_TOP + sp::S;
+const TARGET_Y: i32 = SETTINGS_HEADER + CONTROL;
+const SLIDER_Y: i32 = TARGET_Y + CONTROL;
+const SETTINGS_OPTIONS_Y: i32 = SLIDER_Y + CONTROL;
+const SETTINGS_BOTTOM: i32 = SETTINGS_OPTIONS_Y + CONTROL + sp::XXL + sp::S;
+const TAB_TOP: i32 = SETTINGS_BOTTOM + sp::XS;
 const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT;
-const RULE_HEADER: i32 = LIST_TOP + 7;
-const RULE_FIRST: i32 = LIST_TOP + 38;
-const RULE_BOTTOM_MARGIN: i32 = 80;
-const RULE_LEFT: i32 = 30;
-const RULE_BUTTON_BOTTOM: i32 = 68;
+const RULE_HEADER: i32 = LIST_TOP + sp::S;
+const FIRST: i32 = RULE_HEADER + ROW;
+const RULE_FIRST: i32 = FIRST;
+const RULE_BUTTON_BOTTOM: i32 = EDGE + sp::XL + CONTROL;
+const RULE_BOTTOM_MARGIN: i32 = RULE_BUTTON_BOTTOM + sp::M;
 const ADD_RULE_WIDTH: i32 = 112;
-const FIRST: i32 = LIST_TOP + 45;
+const VOLUME_BOTTOM: i32 = EDGE + sp::S + CONTROL;
+const ACTION_BOTTOM: i32 = VOLUME_BOTTOM + sp::S + CONTROL;
+const LIST_BOTTOM: i32 = ACTION_BOTTOM + sp::S;
+const SCROLL_WIDTH: i32 = sp::L;
+const HOTKEY_LABEL: i32 = 120;
+const HOTKEY_INPUT: i32 = 164;
+const HOTKEY_RESET: i32 = HOTKEY_LABEL + sp::XS + HOTKEY_INPUT + sp::S;
+const HOTKEY_STATE: i32 = HOTKEY_RESET + CONTROL + sp::S;
+const HOTKEY_WIDTH: i32 = HOTKEY_STATE + 72;
+const MEASURE_WIDTH: i32 = 88;
+const MUTE_WIDTH: i32 = 156;
+const ACTION_GAP: i32 = sp::S;
+const ADD_WIDTH: i32 = 92;
+const IGNORE_WIDTH: i32 = 56;
+const LIVE_MUTE_X: i32 = CONTENT + MEASURE_WIDTH + ADD_WIDTH + IGNORE_WIDTH + 3 * ACTION_GAP;
+const APP_TITLE_WIDTH: i32 = 208;
+const STATUS_X: i32 = EDGE + APP_TITLE_WIDTH + sp::S;
+const SAMPLE_WIDTH: i32 = 104;
+const TIPS_WIDTH: i32 = 100;
+const GUIDE_WIDTH: i32 = 116;
+const BYPASS_WIDTH: i32 = 116;
+
 use crate::{
     config::{normalize_path, step_initial_sample_count},
     dialogs, startup, update,
@@ -49,7 +70,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn visible_rows(height: i32) -> usize {
-    ((height - FIRST - 109) / ROW).max(1) as usize
+    ((height - FIRST - LIST_BOTTOM) / ROW).max(1) as usize
 }
 fn rule_visible_rows(height: i32) -> usize {
     ((height - RULE_FIRST - RULE_BOTTOM_MARGIN) / ROW).max(1) as usize
@@ -60,7 +81,7 @@ fn compact_settings_leave_room_for_game_and_rule_rows() {
     assert_eq!(visible_rows(COMPACT_HEIGHT), 3);
     assert_eq!(rule_visible_rows(COMPACT_HEIGHT), 4);
     for h in [COMPACT_HEIGHT, 675] {
-        assert!(FIRST + visible_rows(h) as i32 * ROW <= h - 106);
+        assert!(FIRST + visible_rows(h) as i32 * ROW <= h - LIST_BOTTOM);
         assert!(RULE_FIRST + rule_visible_rows(h) as i32 * ROW <= h - RULE_BOTTOM_MARGIN);
     }
 }
@@ -142,7 +163,13 @@ fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<A
 }
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Graphics::{
+        Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        },
+        Gdi::*,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -538,7 +565,7 @@ fn accept_row_context(
     Some((index, capture.take().is_some()))
 }
 
-fn scaled(n: i32, dpi: i32) -> i32 {
+pub(crate) fn scaled(n: i32, dpi: i32) -> i32 {
     (n * dpi + 48) / 96
 }
 fn foreground_pid() -> u32 {
@@ -580,6 +607,94 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+fn hud_opacity() -> u8 {
+    if crate::accessibility::high_contrast() {
+        u8::MAX
+    } else {
+        comp::HUD_OPACITY
+    }
+}
+
+pub(crate) fn apply_window_theme(hwnd: HWND) {
+    let dark = i32::from(!crate::accessibility::high_contrast());
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&DWMWCP_ROUND as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn font_for(face: &str, style: ty::Style, dpi: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -scaled(style.size, dpi).max(1),
+            0,
+            0,
+            0,
+            style.weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            OUT_DEFAULT_PRECIS.into(),
+            CLIP_DEFAULT_PRECIS.into(),
+            CLEARTYPE_QUALITY.into(),
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+
+fn resolved_face(dc: HDC, font: HFONT) -> String {
+    if font.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let old = SelectObject(dc, font);
+        if old.is_null() {
+            return String::new();
+        }
+        let mut name = [0u16; LF_FACESIZE as usize];
+        GetTextFaceW(dc, name.len() as i32, name.as_mut_ptr());
+        SelectObject(dc, old);
+        String::from_utf16_lossy(&name[..name.iter().position(|&v| v == 0).unwrap_or(name.len())])
+    }
+}
+
+// CreateFontW は未インストールの書体にもハンドルを返すため、実際の選択結果で判定する。
+fn font_family(dc: HDC) -> &'static str {
+    static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        for face in [ty::VARIABLE, ty::VARIABLE_TEXT] {
+            let font = font_for(face, ty::BODY_1, 96);
+            let resolved = resolved_face(dc, font);
+            unsafe {
+                DeleteObject(font);
+            }
+            if resolved.starts_with(ty::VARIABLE) {
+                return face;
+            }
+        }
+        ty::FALLBACK
+    })
+}
+
+fn inset(mut r: RECT, amount: i32) -> RECT {
+    unsafe {
+        InflateRect(&mut r, -amount, -amount);
+    }
+    r
+}
+
 pub(crate) struct Canvas {
     pub(crate) dc: HDC,
     pub(crate) dpi: i32,
@@ -587,6 +702,11 @@ pub(crate) struct Canvas {
     pub(crate) height: i32,
     pub(crate) body: HFONT,
     pub(crate) bold: HFONT,
+    pub(crate) title: HFONT,
+    pub(crate) caption: HFONT,
+    header: HFONT,
+    arrow: HFONT,
+    pub(crate) theme: ThemeTokens,
 }
 impl Canvas {
     pub(crate) fn area(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -614,13 +734,109 @@ impl Canvas {
             DeleteObject(b);
         }
     }
+    pub(crate) fn surface(&self, r: RECT, colors: Surface, corner: i32) {
+        self.fill(r, colors.border, corner);
+        self.fill(
+            inset(r, stroke::THIN),
+            colors.background,
+            (corner - stroke::THIN).max(0),
+        );
+    }
+    pub(crate) fn focus(&self, r: RECT, corner: i32) {
+        // 二重の枠をヒット領域の内側に描き、隣の項目を覆わない。
+        let mut frame = r;
+        let mut rad = scaled(corner, self.dpi);
+        unsafe {
+            let old_pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+            let old_brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+            let old_color = GetDCPenColor(self.dc);
+            for color in [self.theme.focus_stroke_outer, self.theme.focus_stroke_inner] {
+                SetDCPenColor(self.dc, color);
+                for _ in 0..scaled(stroke::THIN, self.dpi).max(1) {
+                    if rad > 0 {
+                        RoundRect(
+                            self.dc,
+                            frame.left,
+                            frame.top,
+                            frame.right,
+                            frame.bottom,
+                            2 * rad,
+                            2 * rad,
+                        );
+                    } else {
+                        Rectangle(self.dc, frame.left, frame.top, frame.right, frame.bottom);
+                    }
+                    frame = inset(frame, stroke::THIN);
+                    rad -= stroke::THIN;
+                }
+            }
+            SetDCPenColor(self.dc, old_color);
+            SelectObject(self.dc, old_brush);
+            SelectObject(self.dc, old_pen);
+        }
+    }
+    pub(crate) fn button(&self, r: RECT, label: &str, colors: Surface) {
+        self.surface(r, colors, comp::CONTROL_RADIUS);
+        self.label(
+            inset(r, scaled(comp::BUTTON_PADDING, self.dpi)),
+            label,
+            colors.foreground,
+            false,
+            true,
+        );
+    }
+    pub(crate) fn check_mark(&self, x: i32, y: i32, on: bool, enabled: bool) {
+        let side = comp::CHECK_SIZE;
+        let r = self.area(x, y + (CONTROL - side) / 2, side, side);
+        let style = self.theme.checkbox(on, enabled);
+        self.surface(r, style, radius::SMALL);
+        if on {
+            self.text_with(
+                self.area(x, y, side, CONTROL),
+                "✓",
+                style.foreground,
+                self.header,
+                true,
+            );
+        }
+    }
+    pub(crate) fn slider(&self, x: i32, y: i32, w: i32, fraction: f64, enabled: bool) {
+        let thumb = comp::THUMB;
+        let track = comp::TRACK;
+        let offset = (fraction.clamp(0., 1.) * f64::from(w - thumb)).round() as i32;
+        let top = y + (CONTROL - track) / 2;
+        let accent = self.theme.slider(enabled);
+        self.fill(
+            self.area(x + thumb / 2, top, w - thumb, track),
+            self.theme.neutral_stroke_accessible,
+            radius::SMALL,
+        );
+        if offset > 0 {
+            self.fill(
+                self.area(x + thumb / 2, top, offset, track),
+                accent,
+                radius::SMALL,
+            );
+        }
+        let r = self.area(x + offset, y + (CONTROL - thumb) / 2, thumb, thumb);
+        self.surface(
+            r,
+            Surface {
+                background: accent,
+                foreground: self.theme.on_brand,
+                border: self.theme.neutral_background_1,
+            },
+            radius::pill(thumb),
+        );
+    }
     fn tooltip(&self, hit: RECT, client: RECT, text: &str) {
         unsafe {
             let old = SelectObject(self.dc, self.body);
+            let multiline = text.contains('\n');
             let text = wide(text);
-            let pad = scaled(9, self.dpi).max(1);
-            let edge = scaled(12, self.dpi).max(1);
-            let gap = scaled(4, self.dpi).max(1);
+            let pad = scaled(comp::TOOLTIP_PAD, self.dpi).max(1);
+            let edge = scaled(comp::TOOLTIP_EDGE, self.dpi).max(1);
+            let gap = scaled(comp::TOOLTIP_GAP, self.dpi).max(1);
             let available = (client.right - client.left - 2 * (edge + pad)).max(1);
             let mut measured = RECT::default();
             DrawTextW(
@@ -631,14 +847,14 @@ impl Canvas {
                 DT_NOPREFIX | DT_SINGLELINE | DT_CALCRECT,
             );
             let flags = DT_NOPREFIX
-                | if measured.right <= available {
+                | if !multiline && measured.right <= available {
                     DT_SINGLELINE
                 } else {
                     measured = RECT {
                         right: available,
                         ..RECT::default()
                     };
-                    DT_WORDBREAK
+                    DT_WORDBREAK | DT_EDITCONTROL
                 };
             if flags & DT_WORDBREAK != 0 {
                 DrawTextW(
@@ -658,19 +874,55 @@ impl Canvas {
                 pad,
                 gap,
             );
-            self.fill(outer, PANEL, 5);
-            SetTextColor(self.dc, FG);
+            let colors = self.theme.tooltip();
+            self.surface(outer, colors, comp::CONTROL_RADIUS);
+            SetTextColor(self.dc, colors.foreground);
+
             DrawTextW(self.dc, text.as_ptr(), -1, &mut inner, flags);
             SelectObject(self.dc, old);
         }
     }
-    pub(crate) fn label(&self, mut r: RECT, s: &str, color: u32, bold: bool, center: bool) {
+    pub(crate) fn label(&self, r: RECT, s: &str, color: u32, bold: bool, center: bool) {
+        self.text_with(
+            r,
+            s,
+            color,
+            if bold { self.bold } else { self.body },
+            center,
+        )
+    }
+    pub(crate) fn text_with(&self, r: RECT, s: &str, color: u32, font: HFONT, center: bool) {
+        let _fits = self.draw_text(r, s, color, font, center);
+        #[cfg(test)]
+        assert!(_fits, "{} dpi で {s} が収まりません", self.dpi);
+    }
+
+    // 表の可変長データは省略した場合だけヒントにも載せる。
+    fn draw_text(&self, mut r: RECT, s: &str, color: u32, font: HFONT, center: bool) -> bool {
         unsafe {
-            let old = SelectObject(self.dc, if bold { self.bold } else { self.body });
+            let old = SelectObject(self.dc, font);
+            let text = wide(s);
+            let measure = || {
+                let mut size = RECT::default();
+                DrawTextW(
+                    self.dc,
+                    text.as_ptr(),
+                    -1,
+                    &mut size,
+                    DT_NOPREFIX | DT_SINGLELINE | DT_CALCRECT,
+                );
+                size.right <= r.right - r.left && size.bottom <= r.bottom - r.top
+            };
+            let mut fits = measure();
+            if !fits && font != self.arrow && font != self.caption {
+                SelectObject(self.dc, self.caption);
+                fits = measure();
+            }
+
             SetTextColor(self.dc, color);
             DrawTextW(
                 self.dc,
-                wide(s).as_ptr(),
+                text.as_ptr(),
                 -1,
                 &mut r,
                 DT_NOPREFIX
@@ -680,6 +932,7 @@ impl Canvas {
                     | if center { DT_CENTER } else { DT_LEFT },
             );
             SelectObject(self.dc, old);
+            fits
         }
     }
 }
@@ -826,45 +1079,63 @@ fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
             let dc = CreateCompatibleDC(target);
             let bm = CreateCompatibleBitmap(target, w, h);
             let prev = SelectObject(dc, bm);
-            let font = |size, weight| {
-                CreateFontW(
-                    -scaled(size, dpi),
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    5,
-                    0,
-                    wide("Yu Gothic UI").as_ptr(),
-                )
-            };
-            let body = font(13, 400);
-            let bold = font(16, 600);
-            SetBkMode(dc, TRANSPARENT as i32);
-            let c = Canvas {
-                dc,
-                dpi,
-                width: w * 96 / dpi,
-                height: h * 96 / dpi,
-                body,
-                bold,
-            };
-            c.fill(r, BG, 0);
-            draw(&c);
+            with_canvas(dc, w, h, dpi, |c| {
+                c.fill(r, c.theme.neutral_background_1, radius::NONE);
+                draw(c);
+            });
             BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
             SelectObject(dc, prev);
             DeleteObject(bm);
-            DeleteObject(body);
-            DeleteObject(bold);
             DeleteDC(dc);
         }
         EndPaint(hwnd, &ps);
+    }
+}
+fn with_canvas(dc: HDC, w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
+    unsafe {
+        let face = font_family(dc);
+        let font = |style| font_for(face, style, dpi);
+        let body = font(ty::BODY_1);
+        let bold = font(comp::HEADING);
+        let title = font(comp::TITLE);
+        let caption = font(ty::CAPTION_1);
+        let header = font(comp::HEADER);
+        let arrow = font(comp::SCROLL_ARROW);
+
+        SetBkMode(dc, TRANSPARENT as i32);
+        let c = Canvas {
+            dc,
+            dpi,
+            width: w * 96 / dpi,
+            height: h * 96 / dpi,
+            body,
+            bold,
+            title,
+            caption,
+            header,
+            arrow,
+            theme: crate::accessibility::theme(),
+        };
+        draw(&c);
+        for f in [body, bold, title, caption, header, arrow] {
+            DeleteObject(f);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_canvas(w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let (w, h) = (scaled(w, dpi), scaled(h, dpi));
+        let bitmap = CreateBitmap(w, h, 1, 32, null());
+        assert!(!dc.is_null() && !bitmap.is_null());
+        let prior = SelectObject(dc, bitmap);
+        assert!(!prior.is_null());
+        with_canvas(dc, w, h, dpi, draw);
+        SelectObject(dc, prior);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
     }
 }
 
@@ -872,54 +1143,67 @@ struct Screen<'a> {
     c: &'a Canvas,
     hits: &'a mut Vec<(RECT, Action)>,
     hover: Option<Action>,
+    pressed: Option<Action>,
+    bypass: bool,
 }
 impl Screen<'_> {
     fn fill(&self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        self.c.fill(self.c.area(x, y, w, h), color, 0)
+        self.c.fill(self.c.area(x, y, w, h), color, radius::NONE)
     }
     fn text(&self, x: i32, y: i32, w: i32, s: &str, col: u32) {
-        self.c.label(self.c.area(x, y, w, 30), s, col, false, false)
+        self.c
+            .label(self.c.area(x, y, w, CONTROL), s, col, false, false)
     }
     fn btn(&mut self, x: i32, y: i32, w: i32, s: &str, a: Action, ok: bool) {
-        let r = self.c.area(x, y, w, 30);
-        let (bg, fg) = match a {
-            _ if !ok => (0x39302c, DIM),
-            Action::Remove | Action::DelDir | Action::DelIgnore => (0x332b50, 0xb2b2ff),
-            _ if self.hover == Some(a) => (0x604b43, FG),
-            _ => (PANEL, FG),
+        let r = self.c.area(x, y, w, CONTROL);
+        let kind = match a {
+            Action::Remove | Action::DelDir | Action::DelIgnore => Button::Danger,
+            Action::Set | Action::Sample | Action::JumpToLive => Button::Primary,
+            Action::Bypass => Button::Toggle(self.bypass),
+            Action::Reset(_) | Action::Guide | Action::OpenMixer => Button::Subtle,
+            _ => Button::Secondary,
         };
-        self.c.fill(r, bg, 6);
-        self.c.label(r, s, fg, false, true);
+        let hover = self.hover == Some(a);
+        self.c.button(
+            r,
+            s,
+            self.c
+                .theme
+                .button(kind, ok, hover, hover && self.pressed == Some(a)),
+        );
         if ok {
             self.hits.push((r, a));
         }
     }
-    #[allow(clippy::too_many_arguments)] // Same DIP geometry as btn, plus a separate checked state.
+    #[allow(clippy::too_many_arguments)]
     fn check(&mut self, x: i32, y: i32, w: i32, s: &str, a: Action, on: bool, ok: bool) {
-        self.fill(x, y + 8, 14, 14, if on { BLUE } else { DIM });
-        if !on {
-            self.fill(x + 1, y + 9, 12, 12, BG);
-        }
-        if on {
-            self.c
-                .label(self.c.area(x - 1, y + 6, 16, 17), "✓", FG, false, true);
-        }
-        self.text(x + 19, y, w - 19, s, if ok { FG } else { DIM });
+        let gap = comp::CHECK_LABEL;
+        self.c.check_mark(x + comp::CHECK_INSET, y, on, ok);
+        self.text(
+            x + gap,
+            y,
+            w - gap,
+            s,
+            if ok {
+                self.c.theme.neutral_foreground_1
+            } else {
+                self.c.theme.disabled
+            },
+        );
         if ok {
-            self.hits.push((self.c.area(x, y, w, 30), a));
+            self.hits.push((self.c.area(x, y, w, CONTROL), a));
         }
     }
     fn slider(&mut self, x: i32, y: i32, w: i32, id: usize, value: f64, ok: bool) {
         let (lo, hi) = range(id);
-        let pos = (((value - lo) / (hi - lo)).clamp(0., 1.) * f64::from(w - 18)).round() as i32;
-        self.fill(x, y + 7, w, 5, PANEL);
-        self.fill(x + pos, y + 1, 18, 17, if ok { BLUE } else { DIM });
+        self.c.slider(x, y, w, (value - lo) / (hi - lo), ok);
         if ok {
             self.hits
-                .push((self.c.area(x, y, w, 20), Action::Slider(id)));
+                .push((self.c.area(x, y, w, CONTROL), Action::Slider(id)));
         }
     }
 }
+
 fn range(id: usize) -> (f64, f64) {
     match id {
         0 => (-60., -6.),
@@ -1210,13 +1494,13 @@ fn arrow_range(
     (anchor, anchor.min(to)..=anchor.max(to))
 }
 
-fn hotkey_registration(spec: &str, armed: bool, registered: bool) -> (&'static str, u32) {
+fn hotkey_registration(spec: &str, armed: bool, registered: bool) -> &'static str {
     if spec.is_empty() || !armed {
-        ("無効", DIM)
+        "無効"
     } else if registered {
-        ("登録済み", GREEN)
+        "登録済み"
     } else {
-        ("登録失敗", 0x4444ef)
+        "登録失敗"
     }
 }
 
@@ -1224,7 +1508,7 @@ fn hotkey_help(spec: &str, armed: bool, registered: bool) -> String {
     format!(
         "再計測ホットキー：{}（{}）",
         if spec.is_empty() { "なし" } else { spec },
-        hotkey_registration(spec, armed, registered).0
+        hotkey_registration(spec, armed, registered)
     )
 }
 
@@ -1949,12 +2233,18 @@ impl Ui {
         self.displayed_rows.clear();
         self.scrollbar = None;
         let (w, h) = (c.width, c.height);
+        let t = c.theme;
+        let fg = t.neutral_foreground_1;
+        let dim = t.neutral_foreground_3;
+        let k = w - HOTKEY_WIDTH - CONTENT;
+        let slider_width = k - sp::XXL - CONTENT;
         let anchors = [
-            rect(35, 129, w - 480, 24),
-            rect(30, h - 95, 73, 30),
-            rect(279, h - 95, 152, 30),
-            rect(RULE_LEFT, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, 30),
+            rect(CONTENT, SLIDER_Y, slider_width, CONTROL),
+            rect(CONTENT, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
+            rect(LIVE_MUTE_X, h - ACTION_BOTTOM, MUTE_WIDTH, CONTROL),
+            rect(CONTENT, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
         ];
+
         let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         dialogs::anchors(&anchors.map(|r| RECT {
             left: r.left * c.dpi / monitor_dpi,
@@ -1966,38 +2256,30 @@ impl Ui {
             c,
             hits: &mut self.hits,
             hover: self.hover.map(|v| v.0),
+            bypass: self.view.as_ref().is_some_and(|v| v.bypass),
+            pressed: self
+                .row_pressed
+                .as_ref()
+                .map(|p| p.action)
+                .or(self.apply_all_pressed.then_some(All))
+                .or(self.volume_pressed.as_ref().map(|_| Set)),
         };
-        unsafe {
-            let font = CreateFontW(
-                -scaled(20, c.dpi),
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                wide("Segoe UI").as_ptr(),
-            );
-            let old = SelectObject(c.dc, font);
-            SetTextColor(c.dc, FG);
-            DrawTextW(
-                c.dc,
-                wide("GameVolumeKeeper").as_ptr(),
-                -1,
-                &mut c.area(18, 11, 199, 36),
-                DT_SINGLELINE | DT_VCENTER,
-            );
-            SelectObject(c.dc, old);
-            DeleteObject(font);
-        }
+        c.text_with(
+            c.area(EDGE, sp::M, APP_TITLE_WIDTH, CONTROL),
+            TITLE,
+            fg,
+            c.title,
+            false,
+        );
+
         let Some(v) = self.view.as_ref() else {
-            d.text(224, 14, w - 240, "オーディオセッションを確認中…", DIM);
+            d.text(
+                STATUS_X,
+                sp::M,
+                w - STATUS_X - EDGE,
+                "オーディオセッションを確認中…",
+                dim,
+            );
             return;
         };
         let cfg = &v.settings;
@@ -2016,40 +2298,51 @@ impl Ui {
         };
         let target = slider_value(0, cfg.target_lufs);
         let (status, color) = if !armed {
-            ("プレビュー".into(), YELLOW)
+            ("プレビュー".into(), t.warning)
         } else if !v.healthy {
-            ("音声接続を確認中".into(), YELLOW)
+            ("音声接続を確認中".into(), t.warning)
         } else if !cfg.level_setup_completed {
-            ("初期音量設定待ち".into(), YELLOW)
+            ("初期音量設定待ち".into(), t.warning)
         } else if v.bypass {
-            ("バイパス中".into(), DIM)
+            ("バイパス中".into(), t.card())
         } else if !v.progress.is_empty() {
-            (format!("計測中  {} 件", v.progress.len()), BLUE)
+            (format!("計測中  {} 件", v.progress.len()), t.info)
         } else {
             (
                 format!(
                     "稼働中  ·  対象 {} 件",
                     v.sessions.iter().filter(|s| s.enabled).count()
                 ),
-                GREEN,
+                t.success,
             )
         };
-        let x = w - 459;
-        d.fill(220, 14, x - 228, 30, CARD);
-        c.label(
-            c.area(221, 14, x - 230, 30),
-            &format!("●  {status}"),
-            color,
-            false,
+        let bypass_x = w - EDGE - BYPASS_WIDTH;
+        let guide_x = bypass_x - sp::S - GUIDE_WIDTH;
+        let tips_x = guide_x - sp::S - TIPS_WIDTH;
+        let x = tips_x - sp::S - SAMPLE_WIDTH;
+        let pill = c.area(
+            STATUS_X,
+            sp::M,
+            (x - STATUS_X - sp::M).min(comp::STATUS_WIDTH),
+            CONTROL,
+        );
+        c.surface(pill, color, comp::STATUS_RADIUS);
+        c.label(pill, &format!("●  {status}"), color.foreground, false, true);
+        d.btn(x, sp::M, SAMPLE_WIDTH, "初期音量設定", Sample, true);
+        d.check(
+            tips_x,
+            sp::M,
+            TIPS_WIDTH,
+            "ヒント表示",
+            Tips,
+            cfg.show_tooltips,
             true,
         );
-        d.btn(x, 14, 104, "初期音量設定", Sample, true);
-        d.check(x + 112, 14, 92, "ヒント表示", Tips, cfg.show_tooltips, true);
-        d.btn(x + 207, 14, 112, "チュートリアル", Guide, true);
+        d.btn(guide_x, sp::M, GUIDE_WIDTH, "チュートリアル", Guide, true);
         d.btn(
-            w - 132,
-            14,
-            114,
+            bypass_x,
+            sp::M,
+            BYPASS_WIDTH,
             if v.bypass {
                 "バイパス  ON"
             } else {
@@ -2058,21 +2351,24 @@ impl Ui {
             Bypass,
             armed,
         );
-        d.fill(
-            18,
-            SETTINGS_TOP,
-            w - 36,
-            SETTINGS_BOTTOM - SETTINGS_TOP,
-            PANEL,
+        c.surface(
+            c.area(
+                EDGE,
+                SETTINGS_TOP,
+                w - 2 * EDGE,
+                SETTINGS_BOTTOM - SETTINGS_TOP,
+            ),
+            t.card(),
+            comp::CARD_RADIUS,
         );
-        d.fill(
-            19,
-            SETTINGS_TOP + 1,
-            w - 38,
-            SETTINGS_BOTTOM - SETTINGS_TOP - 2,
-            CARD,
+        c.label(
+            c.area(CONTENT, SETTINGS_HEADER, 96, CONTROL),
+            "基本設定",
+            fg,
+            true,
+            false,
         );
-        c.label(c.area(35, 69, 108, 30), "基本設定", FG, true, false);
+
         let (upd, lbl, can, action) = update_state();
         let selection: std::collections::HashSet<_> =
             self.selected.iter().map(String::as_str).collect();
@@ -2100,27 +2396,46 @@ impl Ui {
             measure_notice.unwrap_or(&upd),
             save_notice.as_deref(),
         );
-        d.text(
-            145,
-            69,
-            w - 330,
+        let banner = c.area(128, SETTINGS_HEADER, w - 320, CONTROL);
+        let banner_style = t.banner(save_error.is_some());
+        if highlighted {
+            c.surface(banner, banner_style, comp::CONTROL_RADIUS);
+        }
+        c.label(
+            inset(banner, scaled(sp::XS, c.dpi)),
             notice,
-            if highlighted { YELLOW } else { DIM },
+            if highlighted {
+                banner_style.foreground
+            } else {
+                dim
+            },
+            false,
+            false,
         );
-        d.btn(w - 178, 69, 143, &lbl, action, can);
-        let k = w - 415;
-        d.text(35, 102, 160, "目標音量 (LUFS)", FG);
-        d.text(k - 111, 102, 98, &format!("{target:.1} LUFS"), LIGHT);
-        d.slider(35, 129, k - 65, 0, target, true);
-        let y = 112;
-        d.text(k, y + 11, 118, "再計測ホットキー", FG);
-        let active = self.capture.is_some();
-        d.fill(k + 125, y + 10, 151, 31, if active { BLUE } else { PANEL });
-        d.fill(k + 126, y + 11, 149, 29, BG);
+        d.btn(w - 184, SETTINGS_HEADER, 152, &lbl, action, can);
+        d.text(CONTENT, TARGET_Y, 160, "目標音量 (LUFS)", fg);
         d.text(
-            k + 132,
-            y + 11,
-            140,
+            k - 120,
+            TARGET_Y,
+            96,
+            &format!("{target:.1} LUFS"),
+            t.brand.rest,
+        );
+        d.slider(CONTENT, SLIDER_Y, slider_width, 0, target, true);
+        let y = TARGET_Y + sp::L;
+        d.text(k, y, HOTKEY_LABEL, "再計測ホットキー", fg);
+        let active = self.capture.is_some();
+        let input_x = k + HOTKEY_LABEL + sp::XS;
+        let input = c.area(input_x, y, HOTKEY_INPUT, CONTROL);
+        c.surface(
+            input,
+            t.input(active || d.hover == Some(Bind(0))),
+            comp::CONTROL_RADIUS,
+        );
+        d.text(
+            input_x + comp::INPUT_PADDING,
+            y,
+            HOTKEY_INPUT - 2 * comp::INPUT_PADDING,
             if active {
                 "キーを押してください"
             } else if self.spec.is_empty() {
@@ -2128,20 +2443,30 @@ impl Ui {
             } else {
                 &self.spec
             },
-            FG,
+            fg,
         );
-        d.hits.push((c.area(k + 125, y + 10, 151, 31), Bind(0)));
-        d.btn(k + 281, y + 10, 30, "↺", Reset(0), true);
+        d.hits.push((input, Bind(0)));
+        d.btn(k + HOTKEY_RESET, y, CONTROL, "↺", Reset(0), true);
         let (state, col) = if active {
-            ("入力中", BLUE)
+            ("入力中", t.info.foreground)
         } else {
-            hotkey_registration(&self.spec, armed, self.key_registered)
+            let col = if self.spec.is_empty() || !armed {
+                dim
+            } else if self.key_registered {
+                t.success.foreground
+            } else {
+                t.danger.foreground
+            };
+            (
+                hotkey_registration(&self.spec, armed, self.key_registered),
+                col,
+            )
         };
-        d.text(k + 320, y + 10, 65, state, col);
+        d.text(k + HOTKEY_STATE, y, HOTKEY_WIDTH - HOTKEY_STATE, state, col);
         d.check(
-            35,
+            CONTENT,
             SETTINGS_OPTIONS_Y,
-            190,
+            164,
             "ミキサー設定を優先",
             PreferMixerVolume,
             cfg.prefer_existing_mixer_volume,
@@ -2149,35 +2474,46 @@ impl Ui {
         );
         let duration_y = SETTINGS_OPTIONS_Y;
         let count = cfg.initial_sample_count;
-        d.text(230, duration_y, 118, "計測時間（有音）", FG);
+        d.text(204, duration_y, 120, "計測時間（有音）", fg);
         d.btn(
-            354,
+            328,
             duration_y,
-            30,
+            CONTROL,
             "−",
             InitialDuration(false),
             step_initial_sample_count(count, false) != count,
         );
-        d.text(390, duration_y, 66, &initial_duration_text(count), LIGHT);
-        d.btn(
-            462,
+        d.text(
+            368,
             duration_y,
-            30,
+            60,
+            &initial_duration_text(count),
+            t.brand.rest,
+        );
+        d.btn(
+            432,
+            duration_y,
+            CONTROL,
             "＋",
             InitialDuration(true),
             step_initial_sample_count(count, true) != count,
         );
-        c.label(
-            c.area(35, SETTINGS_OPTIONS_Y + 34, w - 70, 22),
+        c.text_with(
+            c.area(
+                CONTENT,
+                SETTINGS_OPTIONS_Y + CONTROL,
+                w - 2 * CONTENT,
+                sp::XXL,
+            ),
             "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
-            DIM,
-            false,
+            t.neutral_foreground_4,
+            c.caption,
             false,
         );
         d.check(
-            w - 438,
+            w - 472,
             SETTINGS_OPTIONS_Y,
-            202,
+            232,
             self.autostart
                 .unavailable_label()
                 .unwrap_or("Windows 起動時に自動起動"),
@@ -2186,70 +2522,99 @@ impl Ui {
             armed && self.autostart.editable(),
         );
         d.btn(
-            w - 231,
+            w - 232,
             SETTINGS_OPTIONS_Y,
-            196,
+            200,
             "全ゲームへ適用（固定解除）",
             All,
             armed,
         );
-        for (i, x, b, t) in [
-            (0, 18, 158, crate::accessibility::label(0)),
-            (1, 176, 158, crate::accessibility::label(1)),
-            (2, 334, 188, crate::accessibility::label(2)),
-        ] {
-            let r = c.area(x, TAB_TOP, b, TAB_HEIGHT);
-            c.fill(
+        let mut tab_x = EDGE + comp::TAB_INSET;
+        for (i, width) in comp::TAB_WIDTHS.into_iter().enumerate() {
+            let r = c.area(tab_x, TAB_TOP, width, TAB_HEIGHT);
+            let selected = self.tab == i;
+            let style = t.tab(selected, d.hover == Some(Tab(i)));
+            c.fill(r, style.background, radius::NONE);
+            c.label(
                 r,
-                if self.tab == i {
-                    CARD
-                } else if d.hover == Some(Tab(i)) {
-                    PANEL
-                } else {
-                    BG
-                },
-                0,
+                crate::accessibility::label(i),
+                style.foreground,
+                selected,
+                true,
             );
-            c.label(r, t, if self.tab == i { LIGHT } else { DIM }, false, true);
+            if selected {
+                d.fill(
+                    tab_x + sp::M,
+                    LIST_TOP - stroke::THICK,
+                    width - 2 * sp::M,
+                    stroke::THICK,
+                    style.border,
+                );
+            }
+            tab_x += width;
             d.hits.push((r, Tab(i)));
             self.accessibility_tab_rects[i] = Some(r);
         }
         d.btn(
-            (w - 230).max(530),
-            TAB_TOP + 3,
-            212,
+            w - EDGE - 224,
+            TAB_TOP,
+            224,
             "Windowsの音量ミキサーを開く",
             OpenMixer,
             true,
         );
-        d.fill(18, LIST_TOP, w - 36, h - LIST_TOP - 16, CARD);
+        c.surface(
+            c.area(EDGE, LIST_TOP, w - 2 * EDGE, h - LIST_TOP - EDGE),
+            t.card(),
+            comp::CARD_RADIUS,
+        );
+        let mut details = Vec::new();
         self.rows = visible_rows(h);
         if self.tab == 2 {
             for (i, items) in [&cfg.game_dirs, &cfg.exclude_exes].into_iter().enumerate() {
-                let b = (w - 74) / 2;
-                let x = RULE_LEFT + i as i32 * (b + 14);
+                let b = (w - 2 * CONTENT - sp::L) / 2;
+                let x = CONTENT + i as i32 * (b + sp::L);
                 d.text(
-                    x + 6,
+                    x + sp::S,
                     RULE_HEADER,
-                    b - 12,
+                    if i == 0 { 184 } else { b - 2 * sp::S },
                     if i == 0 {
                         "自動検出するゲームフォルダ"
                     } else {
                         "除外ルール（実行ファイル名またはフルパス）"
                     },
-                    FG,
+                    fg,
                 );
-                d.fill(x, RULE_FIRST, b, h - RULE_FIRST - RULE_BOTTOM_MARGIN, BG);
+                d.fill(
+                    x,
+                    RULE_FIRST,
+                    b,
+                    h - RULE_FIRST - RULE_BOTTOM_MARGIN,
+                    t.neutral_background_1,
+                );
+
                 let n = rule_visible_rows(h);
                 self.rule_top[i] = self.rule_top[i].min(items.len().saturating_sub(n));
                 self.displayed_rules[i].clear();
                 for (j, s) in items.iter().enumerate().skip(self.rule_top[i]).take(n) {
                     let y = RULE_FIRST + (j - self.rule_top[i]) as i32 * ROW;
                     let r = c.area(x, y, b, ROW);
-                    if self.rule[i].as_ref() == Some(s) {
-                        c.fill(r, 0x834d28, 0)
+                    let style = t.row(
+                        self.rule[i].as_ref() == Some(s),
+                        d.hover == Some(Rule(i, j)),
+                    );
+                    c.fill(r, style.background, radius::NONE);
+                    if !c.draw_text(
+                        c.area(x + sp::S, y, b - 2 * sp::S, ROW),
+                        s,
+                        style.foreground,
+                        c.body,
+                        false,
+                    ) && d.hover == Some(Rule(i, j))
+                    {
+                        details.push(s.as_str());
                     }
-                    d.text(x + 6, y, b - 12, s, FG);
+
                     d.hits.push((r, Rule(i, j)));
                     self.displayed_rules[i].push(s.clone());
                 }
@@ -2266,8 +2631,8 @@ impl Ui {
                     true,
                 );
                 d.btn(
-                    x + 118,
-                    h - 68,
+                    x + ADD_RULE_WIDTH + ACTION_GAP,
+                    h - RULE_BUTTON_BOTTOM,
                     60,
                     "削除",
                     if i == 0 { DelDir } else { DelIgnore },
@@ -2280,9 +2645,9 @@ impl Ui {
                 );
                 if i == 0 {
                     d.check(
-                        x + 170,
+                        x + 200,
                         RULE_HEADER,
-                        b - 173,
+                        b - 200,
                         "自動検出を有効",
                         AutoDirs,
                         cfg.auto_detect_dirs,
@@ -2318,34 +2683,58 @@ impl Ui {
             let data =
                 self.painted_rows_cache[self.tab].get_or_insert_with(|| entries(v, self.tab));
             self.top = self.top.min(data.len().saturating_sub(self.rows));
-            let b = w - 76;
-            d.fill(30, FIRST - 32, b, 32, PANEL);
-            d.fill(30, FIRST, b, h - FIRST - 106, BG);
+            let b = w - 2 * CONTENT - SCROLL_WIDTH;
+            let header = t.header();
+            d.fill(CONTENT, FIRST - ROW, b, ROW, header.background);
+            d.fill(
+                CONTENT,
+                FIRST,
+                b,
+                h - FIRST - LIST_BOTTOM,
+                t.neutral_background_1,
+            );
+
             for (idx, row) in data.iter().enumerate().skip(self.top).take(self.rows) {
                 self.displayed_rows.push((idx, row.key.clone()));
                 let y = FIRST + ROW * (idx - self.top) as i32;
-                let r = c.area(30, y, b, ROW);
-                if selection.contains(row.key.as_str()) {
-                    c.fill(r, 0x834d28, 0);
-                }
+                let r = c.area(CONTENT, y, b, ROW);
+                let style = t.row(
+                    selection.contains(row.key.as_str()),
+                    d.hover == Some(Row(idx)),
+                );
+                c.fill(r, style.background, radius::NONE);
+
                 d.hits.push((r, Row(idx)));
             }
-            let mut x = 30;
+            let mut x = CONTENT;
             for (i, (label, width)) in cols.iter().enumerate() {
                 let width = b * width / total;
-                c.label(c.area(x, FIRST - 32, width, 32), label, FG, false, true);
+                c.text_with(
+                    c.area(x, FIRST - ROW, width, ROW),
+                    label,
+                    header.foreground,
+                    c.header,
+                    true,
+                );
                 for (j, row) in data.iter().skip(self.top).take(self.rows).enumerate() {
-                    c.label(
-                        c.area(x + 4, FIRST + j as i32 * ROW, width - 8, ROW),
+                    let fits = c.draw_text(
+                        c.area(x + sp::XS, FIRST + j as i32 * ROW, width - 2 * sp::XS, ROW),
                         &row.cells[i],
-                        FG,
-                        false,
+                        if selection.contains(row.key.as_str()) {
+                            t.on_brand
+                        } else {
+                            fg
+                        },
+                        c.body,
                         if live {
                             ![0, 5, 6].contains(&i)
                         } else {
                             ![0, 5].contains(&i)
                         },
                     );
+                    if !fits && d.hover == Some(Row(self.top + j)) {
+                        details.push(row.cells[i].as_str());
+                    }
                 }
                 x += width;
             }
@@ -2367,30 +2756,46 @@ impl Ui {
                         Some((200, "起動中の音声アプリへ", JumpToLive)),
                     )
                 };
-                let area = c.area(36, FIRST + 2, b - 12, 27);
-                c.label(area, message, DIM, false, true);
+                let area = c.area(CONTENT, FIRST, b, ROW);
+                c.label(area, message, dim, false, true);
+
                 if let Some((width, label, action)) = next {
-                    d.btn(30 + (b - width) / 2, FIRST + 32, width, label, action, true);
+                    d.btn(
+                        CONTENT + (b - width) / 2,
+                        FIRST + ROW,
+                        width,
+                        label,
+                        action,
+                        true,
+                    );
                 }
             }
-            let sy = FIRST - 32;
-            let sh = h - 106 - sy;
-            d.fill(w - 45, sy, 15, sh, BG);
-            let track = sh - 32;
+            let sx = CONTENT + b;
+            let sy = FIRST - ROW;
+            let sh = h - LIST_BOTTOM - sy;
+            d.fill(sx, sy, SCROLL_WIDTH, sh, t.neutral_background_1);
+            let track = sh - 2 * SCROLL_WIDTH;
             let span = data.len().max(self.rows) as i32;
-            let thumb = (track * self.rows as i32 / span).max(15);
+            let thumb = (track * self.rows as i32 / span).max(SCROLL_WIDTH);
             let delta = (track - thumb) * self.top as i32 / (span - self.rows as i32).max(1);
-            d.fill(w - 45, sy + 16 + delta, 15, thumb, PANEL);
+            let thumb_y = sy + SCROLL_WIDTH + delta;
+            c.fill(
+                c.area(sx + sp::XS, thumb_y, SCROLL_WIDTH - 2 * sp::XS, thumb),
+                t.neutral_stroke_accessible,
+                comp::CONTROL_RADIUS,
+            );
             self.scrollbar = Some(ScrollBar {
-                track: c.area(w - 45, sy + 16, 15, track),
-                thumb: c.area(w - 45, sy + 16 + delta, 15, thumb),
+                track: c.area(sx, sy + SCROLL_WIDTH, SCROLL_WIDTH, track),
+                thumb: c.area(sx, thumb_y, SCROLL_WIDTH, thumb),
                 max_top: data.len().saturating_sub(self.rows),
             });
-            for (y, l, a) in [(sy, "▲", Prev), (sy + sh - 16, "▼", Next)] {
-                c.label(c.area(w - 45, y, 15, 16), l, DIM, false, true);
-                d.hits.push((c.area(w - 45, y, 15, 16), a));
+            for (y, l, a) in [(sy, "▲", Prev), (sy + sh - SCROLL_WIDTH, "▼", Next)] {
+                let r = c.area(sx, y, SCROLL_WIDTH, SCROLL_WIDTH);
+                c.text_with(r, l, dim, c.arrow, true);
+                d.hits.push((r, a));
             }
-            let mut x = 30;
+            let mut x = CONTENT;
+
             let ok = armed && !self.selected.is_empty();
             let selected = data.iter().filter(|row| {
                 selection.contains(row.key.as_str()) && row.actionable && !row.path.is_empty()
@@ -2414,19 +2819,19 @@ impl Ui {
             };
             let actions: &[(&str, Action, i32)] = if live {
                 &[
-                    ("再計測", Measure, 73),
-                    ("対象に追加", Enable, 98),
-                    ("除外", Ignore, 60),
-                    (mute_label, Mute, 152),
-                    ("この音量を目標基準にする", Reference, 178),
+                    ("再計測", Measure, MEASURE_WIDTH),
+                    ("対象に追加", Enable, ADD_WIDTH),
+                    ("除外", Ignore, IGNORE_WIDTH),
+                    (mute_label, Mute, MUTE_WIDTH),
+                    ("この音量を目標基準にする", Reference, 176),
                 ]
             } else {
                 &[
-                    (enable_label, Enable, 94),
-                    ("再計測", Measure, 73),
-                    ("固定解除", Unlock, 88),
-                    (mute_label, Mute, 132),
-                    ("目標基準にする", Reference, 121),
+                    (enable_label, Enable, 96),
+                    ("再計測", Measure, MEASURE_WIDTH),
+                    ("固定解除", Unlock, 104),
+                    (mute_label, Mute, MUTE_WIDTH),
+                    ("目標基準にする", Reference, 120),
                 ]
             };
             for &(s, a, b) in actions {
@@ -2437,29 +2842,29 @@ impl Ui {
                 } else {
                     s.to_owned()
                 };
-                d.btn(x, h - 95, b, &label, a, available);
-                x += b + 6;
+                d.btn(x, h - ACTION_BOTTOM, b, &label, a, available);
+                x += b + ACTION_GAP;
             }
             if live {
                 d.check(
-                    w - 254,
-                    h - 95,
-                    133,
+                    w - 256,
+                    h - ACTION_BOTTOM,
+                    116,
                     "除外を非表示",
                     HideIgnored,
                     cfg.hide_ignored,
                     true,
                 )
             } else {
-                d.btn(w - 94, h - 95, 64, "削除", Remove, ok);
+                d.btn(w - CONTENT - 64, h - ACTION_BOTTOM, 64, "削除", Remove, ok);
             }
             if let Some(label) = selection_label(&self.selected, &self.displayed_rows) {
                 d.text(
-                    if live { w - 118 } else { w - 190 },
-                    h - 95,
-                    88,
+                    if live { w - 132 } else { w - 208 },
+                    h - ACTION_BOTTOM,
+                    100,
                     &label,
-                    DIM,
+                    dim,
                 );
             }
             let offset = if live {
@@ -2472,36 +2877,36 @@ impl Ui {
                     None => "ミュート",
                 };
                 d.btn(
-                    30,
-                    h - 57,
-                    110,
+                    CONTENT,
+                    h - VOLUME_BOTTOM,
+                    128,
                     label,
                     SessionMute(target),
                     session.is_some_and(|s| can_mute_session(v, s, target)),
                 );
-                122
+                136
             } else {
                 0
             };
-            d.text(30 + offset, h - 57, 70, "手動音量", FG);
+            d.text(CONTENT + offset, h - VOLUME_BOTTOM, 72, "手動音量", fg);
             let current = slider_value(1, f64::from(self.current)) as i32;
             let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
             let can_set = ok && set_count > 0;
             let set_label = if live { "固定" } else { "保存" };
             let set_label = partial_label(set_label, set_count, set_total);
             d.slider(
-                103 + offset,
-                h - 52,
-                w - 376 - offset,
+                104 + offset,
+                h - VOLUME_BOTTOM,
+                w - 400 - offset,
                 1,
                 f64::from(current),
                 can_set,
             );
-            d.text(w - 267, h - 57, 52, &format!("{current}%"), FG);
-            d.btn(w - 209, h - 57, 65, &set_label, Set, can_set);
+            d.text(w - 288, h - VOLUME_BOTTOM, 52, &format!("{current}%"), fg);
+            d.btn(w - 228, h - VOLUME_BOTTOM, 80, &set_label, Set, can_set);
             d.btn(
-                w - 138,
-                h - 57,
+                w - 140,
+                h - VOLUME_BOTTOM,
                 108,
                 "音量を戻す",
                 Undo,
@@ -2510,15 +2915,22 @@ impl Ui {
                     .any(|r| selection.contains(r.key.as_str()) && row_eligible(v, live, r, Undo)),
             );
         }
-        if self.tip_visible
+        let tooltip = if self.tip_visible
             && cfg.show_tooltips
             && let Some(a) = d.hover
             && let Some((r, _)) = d.hits.iter().find(|(_, b)| *b == a)
         {
             let msg = tip(a, self.tab == 0);
             if !msg.is_empty() {
-                c.tooltip(*r, c.area(0, 0, w, h), msg);
+                details.push(msg);
             }
+            (!details.is_empty()).then(|| (*r, details.join("\n")))
+        } else {
+            None
+        };
+        self.paint_focus(c);
+        if let Some((r, text)) = tooltip {
+            c.tooltip(r, c.area(0, 0, w, h), &text);
         }
     }
     fn set_focus(&mut self, a: Option<Action>) {
@@ -2642,14 +3054,16 @@ impl Ui {
     fn paint_focus(&self, c: &Canvas) {
         unsafe {
             if GetFocus() == self.hwnd
-                && let Some((r, _)) = self
+                && let Some((r, action)) = self
                     .hits
                     .iter()
                     .find(|(_, a)| Some(*a) == self.visible_focus())
             {
-                let mut r = *r;
-                InflateRect(&mut r, -1, -1);
-                DrawFocusRect(c.dc, &r);
+                let corner = match action {
+                    Action::Tab(_) | Action::Row(_) | Action::Rule(..) => radius::NONE,
+                    _ => comp::CONTROL_RADIUS,
+                };
+                c.focus(*r, corner);
             }
         }
     }
@@ -2674,7 +3088,7 @@ impl Ui {
     fn drag_at(&mut self, x: i32) {
         if let Some((i, r, n)) = &mut self.drag {
             let (lo, hi) = range(*i);
-            let knob = (r.bottom - r.top) * 9 / 20;
+            let knob = (r.bottom - r.top) * comp::THUMB / (2 * CONTROL);
             let pct =
                 f64::from(x - r.left - knob) / f64::from((r.right - r.left - 2 * knob).max(1));
             let raw = lo + (hi - lo) * pct.clamp(0., 1.);
@@ -2923,11 +3337,13 @@ impl Ui {
     }
 
     fn cancel_drag(&mut self) {
+        let was_pressed =
+            self.apply_all_pressed || self.volume_pressed.is_some() || self.row_pressed.is_some();
         self.apply_all_pressed = false;
         self.volume_pressed = None;
         self.row_pressed = None;
         let scroll = self.scroll_drag_offset.take().is_some();
-        if self.drag.take().is_some() || scroll {
+        if self.drag.take().is_some() || scroll || was_pressed {
             self.invalidate();
         }
     }
@@ -4342,8 +4758,8 @@ impl Ui {
             let mut dy = 96;
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let (mw, mh) = dims(&info.rcMonitor);
-            let w = scaled(520, dx as i32).min(mw);
-            let h = scaled(64, dy as i32);
+            let w = scaled(comp::HUD_WIDTH, dx as i32).min(mw);
+            let h = scaled(comp::HUD_HEIGHT, dy as i32);
             let x = info.rcMonitor.left + (mw - w) / 2;
             let y = info.rcMonitor.top + mh / 4 - h / 2;
             let measurement_message = measurement.map(|m| {
@@ -4366,7 +4782,7 @@ impl Ui {
             let state = (x, y, w, h, message);
             let popup = self.popup;
             let updated = update_popup_state(&mut self.last_popup, state, || {
-                let d = scaled(24, dx as i32);
+                let d = scaled(2 * comp::HUD_RADIUS, dx as i32);
                 let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
                 if !region.is_null() && SetWindowRgn(popup, region, 0) == 0 {
                     DeleteObject(region);
@@ -4463,6 +4879,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if msg == WM_ERASEBKGND {
             return 1;
         }
+        if matches!(msg, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0 {
+                SetLayeredWindowAttributes(hwnd, 0, hud_opacity(), LWA_ALPHA);
+            } else {
+                apply_window_theme(hwnd);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
         if msg == WM_GETMINMAXINFO && lp != 0 {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let area = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
@@ -4533,17 +4957,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 if let Some((_, _, _, _, message)) = &ui.last_popup {
                                     let (first, second) =
                                         message.split_once('\n').unwrap_or((message, ""));
-                                    c.label(
-                                        c.area(10, 3, c.width - 20, 30),
-                                        first,
-                                        0xffffff,
-                                        true,
-                                        true,
+                                    let style = c.theme.hud();
+                                    c.surface(
+                                        c.area(0, 0, c.width, c.height),
+                                        style,
+                                        comp::HUD_RADIUS,
                                     );
+                                    let line = |i| {
+                                        c.area(
+                                            comp::HUD_PAD,
+                                            sp::S + i * comp::HUD_LINE,
+                                            c.width - 2 * comp::HUD_PAD,
+                                            comp::HUD_LINE,
+                                        )
+                                    };
+                                    c.label(line(0), first, style.foreground, true, true);
                                     c.label(
-                                        c.area(10, 31, c.width - 20, 28),
+                                        line(1),
                                         second,
-                                        0xffffff,
+                                        c.theme.neutral_foreground_2,
                                         false,
                                         true,
                                     );
@@ -4558,10 +4990,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 match msg {
-                    WM_PAINT => paint_layout(hwnd, true, |c| {
-                        ui.draw(c);
-                        ui.paint_focus(c);
-                    }),
+                    WM_PAINT => paint_layout(hwnd, true, |c| ui.draw(c)),
                     crate::accessibility::SELECT_MSG | crate::accessibility::FOCUS_MSG => {
                         ui.publish_tab_accessibility();
                         if let Ok(tab) = usize::try_from(lp)
@@ -4596,8 +5025,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.tip_visible = false;
                         ui.invalidate();
                     }
-                    WM_LBUTTONDOWN => ui.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
-                    WM_LBUTTONUP => ui.finish_drag(lp as i16 as i32, (lp >> 16) as i16 as i32),
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                        let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+                        if msg == WM_LBUTTONDOWN {
+                            ui.click(x, y)
+                        } else {
+                            ui.finish_drag(x, y)
+                        }
+                        ui.invalidate();
+                    }
+
                     WM_CAPTURECHANGED | WM_CANCELMODE => {
                         ui.cancel_drag();
                         if msg == WM_CANCELMODE && GetCapture() == hwnd {
@@ -5061,7 +5498,7 @@ pub fn run(
         let mut dx = dpi as u32;
         let mut dy = dpi as u32;
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let (w, h) = (scaled(1016, dx as i32), scaled(714, dy as i32));
+        let (w, h) = (scaled(1016, dx as i32), scaled(716, dy as i32));
         let bounds = work_area(monitor).map_or_else(
             || rect(CW_USEDEFAULT, CW_USEDEFAULT, 0, 0),
             |a| {
@@ -5095,8 +5532,8 @@ pub fn run(
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let dark = 1i32;
-        DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4);
+        apply_window_theme(hwnd);
+
         let popup = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             wide(POP_CLASS).as_ptr(),
@@ -5112,7 +5549,7 @@ pub fn run(
             null(),
         );
         if popup.is_null()
-            || SetLayeredWindowAttributes(popup, 0, 205, LWA_ALPHA) == 0
+            || SetLayeredWindowAttributes(popup, 0, hud_opacity(), LWA_ALPHA) == 0
             || SetTimer(hwnd, 1, 120, None) == 0
         {
             let err = std::io::Error::last_os_error().to_string();
@@ -5328,6 +5765,146 @@ mod tests {
 
     use super::*;
 
+    fn test_ui(
+        hwnd: HWND,
+        action: Action,
+        rx: ViewReceiver,
+        tx: Sender<Command>,
+        view: View,
+    ) -> Ui {
+        let rule = matches!(action, Action::DelDir | Action::DelIgnore);
+        Ui {
+            hwnd,
+            popup: null_mut(),
+            rx,
+            tx,
+            view: Some(view),
+            initial_view: None,
+            apply_all_pressed: false,
+            volume_pressed: None,
+            row_pressed: None,
+            selected: vec!["session".into()],
+            anchor: None,
+            tab: if rule { 2 } else { 0 },
+            rule: [None, None],
+            rule_top: [0, 0],
+            displayed_rules: [Vec::new(), Vec::new()],
+            wheel_remainder: [0; 4],
+            current: 100,
+            drag: None,
+            scrollbar: None,
+            scroll_drag_offset: None,
+            slider_display: SliderDisplay::default(),
+            displayed_rows: Vec::new(),
+            painted_rows_cache: [None, None],
+            capture: None,
+            hover: None,
+            tip_visible: false,
+            autostart: startup::Status::Off,
+            offer_startup_default: false,
+            notice: String::new(),
+            recovery_notice: None,
+            update_text: String::new(),
+            background: false,
+            interactive_exit: false,
+            suppress_exit_warning: false,
+            ready: false,
+            first: true,
+            top: 0,
+            rows: 1,
+            hits: vec![(rect(0, 0, 50, 50), action)],
+            accessibility_tab_rects: [None; 3],
+            focus: None,
+            focus_row: None,
+            key_registered: false,
+            key_id: 2,
+            spec: String::new(),
+            tray: false,
+            taskbar_created: 0,
+            last_popup: None,
+            foreground_feedback: None,
+            popup_trace: None,
+        }
+    }
+    #[test]
+    fn fluent_layout_keeps_tabs_and_hit_targets_aligned_at_each_dpi() {
+        let (_, rx) = crate::view_mailbox::mailbox();
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut view = View {
+            armed: true,
+            healthy: true,
+            ..Default::default()
+        };
+        view.settings.game_dirs.push("ゲームフォルダ".repeat(10));
+        view.settings.show_tooltips = true;
+        view.sessions.push(crate::engine::SessionView {
+            identity_verified: true,
+            enabled: true,
+            active: true,
+            key: "session".into(),
+            exe_path: normalize_path(r"C:\Games\テスト.exe"),
+            device: "長いデバイス名".repeat(4),
+            ..Default::default()
+        });
+        view.settings.exclude_exes.push("除外ルール".into());
+        let mut ui = test_ui(null_mut(), Action::Measure, rx, tx, view);
+        ui.tip_visible = true;
+        ui.autostart = startup::Status::Unavailable;
+        for dpi in [96, 120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                let face = resolved_face(c.dc, c.body);
+                eprintln!("{dpi} dpi {face}");
+                assert!(face == ty::FALLBACK || face.starts_with(ty::VARIABLE));
+                for tab in 0..3 {
+                    ui.tab = tab;
+                    ui.hover = Some((
+                        if tab == 2 {
+                            Action::Rule(0, 0)
+                        } else {
+                            Action::Row(0)
+                        },
+                        Instant::now(),
+                    ));
+                    c.fill(
+                        c.area(0, 0, c.width, c.height),
+                        c.theme.neutral_background_1,
+                        radius::NONE,
+                    );
+                    ui.draw(c);
+                    for (i, (r, a)) in ui.hits.iter().enumerate() {
+                        assert!(
+                            r.left >= 0
+                                && r.top >= 0
+                                && r.right <= scaled(c.width, dpi)
+                                && r.bottom <= scaled(c.height, dpi),
+                            "{a:?}"
+                        );
+                        if !matches!(a, Action::Prev | Action::Next) {
+                            assert!(r.bottom - r.top >= scaled(CONTROL, dpi), "{a:?}");
+                        }
+                        for (other, b) in &ui.hits[..i] {
+                            assert!(
+                                r.right <= other.left
+                                    || r.left >= other.right
+                                    || r.bottom <= other.top
+                                    || r.top >= other.bottom,
+                                "{a:?} / {b:?}"
+                            );
+                        }
+                        if let Action::Tab(idx) = *a {
+                            let bounds = ui.accessibility_tab_rects[idx].unwrap();
+                            assert_eq!(
+                                (r.left, r.top, dims(r)),
+                                (bounds.left, bounds.top, dims(&bounds))
+                            );
+                            assert_eq!(ui.hit(r.left, r.top).unwrap().1, *a);
+                        }
+                    }
+                    assert!(ui.accessibility_tab_rects.iter().all(Option::is_some));
+                }
+            });
+        }
+    }
     #[test]
     fn targeted_buttons_dispatch_only_after_owned_release() {
         for action in [
@@ -5391,58 +5968,7 @@ mod tests {
             view.settings.game_dirs = vec![original.into(), other.into()];
             view.settings.exclude_exes = vec![original.into(), other.into()];
             let group = usize::from(action == Action::DelIgnore);
-            let mut ui = Ui {
-                hwnd,
-                popup: null_mut(),
-                rx,
-                tx,
-                view: Some(view),
-                initial_view: None,
-                apply_all_pressed: false,
-                volume_pressed: None,
-                row_pressed: None,
-                selected: vec!["session".into()],
-                anchor: None,
-                tab: if rule { 2 } else { 0 },
-                rule: [None, None],
-                rule_top: [0, 0],
-                displayed_rules: [Vec::new(), Vec::new()],
-                wheel_remainder: [0; 4],
-                current: 100,
-                drag: None,
-                scrollbar: None,
-                scroll_drag_offset: None,
-                slider_display: SliderDisplay::default(),
-                displayed_rows: Vec::new(),
-                painted_rows_cache: [None, None],
-                capture: None,
-                hover: None,
-                tip_visible: false,
-                autostart: startup::Status::Off,
-                offer_startup_default: false,
-                notice: String::new(),
-                recovery_notice: None,
-                update_text: String::new(),
-                background: false,
-                interactive_exit: false,
-                suppress_exit_warning: false,
-                ready: false,
-                first: true,
-                top: 0,
-                rows: 1,
-                hits: vec![(rect(0, 0, 50, 50), action)],
-                accessibility_tab_rects: [None; 3],
-                focus: None,
-                focus_row: None,
-                key_registered: false,
-                key_id: 2,
-                spec: String::new(),
-                tray: false,
-                taskbar_created: 0,
-                last_popup: None,
-                foreground_feedback: None,
-                popup_trace: None,
-            };
+            let mut ui = test_ui(hwnd, action, rx, tx, view);
             if action == Action::OpenMixer {
                 ui.view.as_mut().unwrap().armed = false;
                 assert!(!tip(action, true).is_empty());
