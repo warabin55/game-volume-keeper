@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(FRAMES, 622_702);
         assert_eq!(scene.pcm.len(), 2 * FRAMES);
         assert!(scene.pcm.iter().all(|s| s.is_finite() && s.abs() < 1.));
-        assert!(scene.pcm.chunks_exact(2).any(|x| x[0] != x[1]));
+        assert!(scene.pcm.as_chunks::<2>().0.iter().any(|x| x[0] != x[1]));
         assert_eq!(&scene.pcm[..2], &[0.; 2]);
         assert_eq!(&scene.pcm[2 * FRAMES - 2..], &[0.; 2]);
         assert!(
