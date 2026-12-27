@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.png" alt="GameVolumeKeeper Icon" width="96" />
+  <img src="assets/icon.png" alt="SoundKeeper Icon" width="96" />
 </p>
 
-<h1 align="center">GameVolumeKeeper</h1>
+<h1 align="center">SoundKeeper</h1>
 
 <p align="center">
   <a href="https://github.com/warabin55/game-volume-keeper/actions/workflows/ci.yml"><img src="https://github.com/warabin55/game-volume-keeper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -14,7 +14,7 @@
   <a href="README.md">日本語</a> | <strong>English</strong>
 </p>
 
-GameVolumeKeeper is a Windows tray app that adjusts each game's volume in the Windows volume mixer and restores the saved level the next time you play. This is the Rust version for Windows 10 / 11 (x64). Automatic measurement requires Windows process loopback support.
+SoundKeeper is a Windows tray app that adjusts each game's volume in the Windows volume mixer and restores the saved level the next time you play. This is the Rust version for Windows 10 / 11 (x64). Automatic measurement requires Windows process loopback support.
 
 ## Download
 
@@ -36,6 +36,8 @@ Open PowerShell in that folder. Check that the following command returns `True`.
 
 - Double-clicking an executable not registered for Windows startup opens a preview. It saves settings but doesn't change the mixer. Exit from the tray before switching modes.
 - With fresh settings, the first time you close the control window with ×, “Start with Windows” is selected by default. Clear it before confirming if you don't want it. Once registered, double-clicking that same executable also enables mixer control.
+- The first time you open Settings in control mode after installing or updating, choose games only (the default) or all audio apps. You can change this under 「対象フォルダ・除外設定」. Exclusions always take priority.
+- Drag the manual volume slider to hear changes immediately. Releasing it pins only the selected playback sessions in the running apps tab or saves the per-game level in the remembered games tab. Keyboard changes commit on each step. Use 「目標基準に設定」 to set the reference from a measured level.
 - Play audio in a game and check the list in Settings. The app detects games from Steam and other launchers. If a game isn't listed, add the running app or specify its folder. Exclusions take precedence over detection.
 - For a game with no saved level, the app starts at up to about 71% volume once it can capture a single playback session (or the configured minimum if higher). An already lower volume is not changed at the start. It gradually adjusts the actual session volume during the audible measurement period (60 seconds by default, configurable in Settings). It does not turn up the volume during silence or above the original level. If calibration cannot finish within about three times the configured duration (three minutes by default) from the first audible input, no level is saved. It retries on a new session, not while the timed-out session is still running. A large reduction identified at the end may take a few extra seconds to apply gradually. Once a level is saved, it is reused on future launches and does not track changes between scenes.
 - The setup preview and game measurement both match the target using louder 0.4-second segments. Differences in audio content, Windows output routing, and volume adjustment limits mean not every scene will sound equally loud. Existing saved levels are not recalculated automatically. Use manual remeasurement to apply the new reference.

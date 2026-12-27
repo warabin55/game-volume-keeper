@@ -52,6 +52,10 @@ pub struct Settings {
     pub exclude_exes: Vec<String>,
     pub game_dirs: Vec<String>,
     pub auto_detect_dirs: bool,
+    #[serde(default)]
+    pub apply_to_all_audio_apps: bool,
+    #[serde(default)]
+    pub all_audio_apps_prompted: bool,
     pub show_tooltips: bool,
     #[serde(rename = "hide_ignored_sessions", alias = "hide_ignored")]
     pub hide_ignored: bool,
@@ -137,6 +141,8 @@ impl Default for Settings {
             .collect(),
             game_dirs: Vec::new(),
             auto_detect_dirs: true,
+            apply_to_all_audio_apps: false,
+            all_audio_apps_prompted: false,
             show_tooltips: true,
             hide_ignored: false,
             chat_mode_hotkey: "Ctrl+Alt+F10".into(),
@@ -161,6 +167,24 @@ pub struct GameSettings {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+// 全アプリ設定だけで追加した項目を、明示登録したゲームと区別する。
+impl GameSettings {
+    pub(crate) fn scope_only(&self) -> bool {
+        self.extra
+            .get("all_audio_apps_only")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+    #[cfg(windows)]
+    pub(crate) fn set_scope_only(&mut self, only: bool) {
+        if only {
+            self.extra.insert("all_audio_apps_only".into(), true.into());
+        } else if self.scope_only() {
+            self.extra.remove("all_audio_apps_only");
+        }
+    }
+}
+
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
@@ -272,6 +296,9 @@ fn validate(mut s: Settings) -> Result<Settings, String> {
                 return Err("Invalid game target".into());
             }
             *target = target.clamp(-60., -1.);
+        }
+        if g.scope_only() {
+            g.enabled = s.apply_to_all_audio_apps;
         }
         if g.display_name.trim().is_empty() {
             g.display_name = key.rsplit('\\').next().unwrap_or_default().into();
@@ -917,6 +944,25 @@ mod tests {
             ["C:/Games"]
         );
     }
+    #[test]
+    fn audio_scope_is_opt_in_and_preserves_unknown_fields() {
+        let mut s = parse(r#"{"game_dirs":[],"future":{"option":7}}"#).unwrap();
+        assert!(!s.apply_to_all_audio_apps && !s.all_audio_apps_prompted);
+        let old = parse(
+            r#"{"game_dirs":[],"games":{"app.exe":{"all_audio_apps_only":true,"unknown":42}}}"#,
+        )
+        .unwrap();
+        assert!(!old.games["app.exe"].enabled);
+        assert_eq!(old.games["app.exe"].extra["unknown"], 42);
+        s.all_audio_apps_prompted = true;
+        for all in [false, true] {
+            s.apply_to_all_audio_apps = all;
+            let loaded = parse(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(loaded.extra["future"]["option"], 7);
+            assert_eq!(loaded, s);
+        }
+    }
+
     #[test]
     fn rust_display_options_round_trip() {
         let s = parse(

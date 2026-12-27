@@ -152,13 +152,13 @@ mod app {
         }
         let reason = match mode {
             Some(false) if armed => {
-                "GameVolumeKeeper はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。"
+                "SoundKeeper はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。"
             }
             Some(true) if !armed => {
-                "GameVolumeKeeper はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。"
+                "SoundKeeper はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。"
             }
             _ => {
-                "起動中の GameVolumeKeeper を確認できませんでした。少し待ってから、もう一度起動してください。"
+                "起動中の SoundKeeper を確認できませんでした。少し待ってから、もう一度起動してください。"
             }
         };
         Err(reason.into())
@@ -199,7 +199,7 @@ mod app {
             return result;
         }
         if args.len() == 1 && args[0] == "--version" {
-            println!("GameVolumeKeeper Rust {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", ui::TITLE, env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         if super::is_probe(args) {
@@ -263,7 +263,7 @@ mod app {
         let _lock = match Instance::acquire(RUST_SINGLETON)? {
             Some(lock) => lock,
             None if flags.provisional => {
-                return Err("Another GameVolumeKeeper instance already exists".into());
+                return Err("Another SoundKeeper instance already exists".into());
             }
             None => return existing_instance(armed, flags),
         };
@@ -274,7 +274,7 @@ mod app {
         let _mix_lock = if armed {
             Some(
                 Instance::acquire(MIXER_SINGLETON)?
-                    .ok_or("Another GameVolumeKeeper instance already controls the mixer")?,
+                    .ok_or("Another SoundKeeper instance already controls the mixer")?,
             )
         } else {
             None
@@ -535,7 +535,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        eprintln!("GameVolumeKeeper requires Windows.");
+        eprintln!("SoundKeeper requires Windows.");
         std::process::exit(1);
     }
 }

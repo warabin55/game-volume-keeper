@@ -91,6 +91,14 @@ pub enum Command {
     AddIgnore(String),
     RemoveIgnore(String),
     ToggleAutoDetect,
+    SetAudioScope(bool),
+    SlideVolume {
+        live: bool,
+        targets: Vec<(String, String)>,
+        volume: f32,
+        commit: Option<u64>,
+    },
+    CancelVolumeSlide(u64),
     RemeasureForeground(u32),
     RemeasureSession(String),
     UndoSession(String),
@@ -614,6 +622,8 @@ struct Controller {
     launchers: config::LauncherInventory,
     last_touch: HashMap<String, Instant>,
     slider_revision: u64,
+    // セッションごとにパス、ドラッグ前の値、最後の要求値を保持する。
+    volume_preview: HashMap<String, (String, f32, f32)>,
     reasons: BTreeMap<String, String>,
     forgotten: HashSet<String>,
     cfg: Settings,
@@ -938,6 +948,7 @@ impl Controller {
 
     fn stop_managing_game(&mut self, path: &str) {
         self.clear_measurement(path);
+        self.volume_preview.retain(|_, (p, ..)| p != path);
         self.remeasure_queue.retain(|request| request.path != path);
         self.relinquish_undo(path);
     }
@@ -1052,7 +1063,10 @@ impl Controller {
         }
         let paths: Vec<_> = self.cfg.games.keys().cloned().collect();
         for path in paths {
-            if rules.matches(&path) || (!unlock && self.cfg.games[&path].target_lufs.is_some()) {
+            if rules.matches(&path)
+                || (!self.cfg.apply_to_all_audio_apps && self.cfg.games[&path].scope_only())
+                || (!unlock && self.cfg.games[&path].target_lufs.is_some())
+            {
                 continue;
             }
             if effective_changed && self.cfg.games[&path].target_lufs.is_none() {
@@ -1133,6 +1147,32 @@ impl Controller {
             Command::CompleteTutorial => self.cfg.tutorial_completed = true,
             Command::CompleteLevelSetup => self.cfg.level_setup_completed = true,
             Command::SaveStartupChoice => {}
+            Command::SetAudioScope(all) => {
+                self.cfg.apply_to_all_audio_apps = *all;
+                self.cfg.all_audio_apps_prompted = true;
+                let scoped: Vec<_> = self
+                    .cfg
+                    .games
+                    .iter()
+                    .filter(|(_, g)| g.scope_only())
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in scoped {
+                    let detected = self.detected_game(&path);
+                    let game = self.cfg.games.get_mut(&path).unwrap();
+                    if detected {
+                        game.set_scope_only(false);
+                    }
+                    game.enabled = detected || *all;
+                    if !game.enabled {
+                        self.stop_managing_game(&path);
+                        self.relinquish_raise_for_game(&path, ss);
+                    }
+                }
+                for session in ss {
+                    self.discover_session(session);
+                }
+            }
             Command::ToggleAutoDetect => {
                 self.cfg.auto_detect_dirs = !self.cfg.auto_detect_dirs;
                 // Do not classify new games from an older launcher inventory while rescanning.
@@ -1588,6 +1628,99 @@ impl Controller {
         };
     }
 
+    fn detected_game(&self, path: &str) -> bool {
+        self.cfg.auto_detect_dirs
+            && discovered_with_launcher(&self.cfg, path, self.launchers.matches(path))
+    }
+
+    fn discover_session(&mut self, s: &AudioSession) {
+        if !controllable(s) {
+            return;
+        }
+        let path = normalize_path(&s.exe_path);
+        if path.is_empty() || self.forgotten.contains(&path) || excluded(&self.cfg, &path) {
+            return;
+        }
+        if let Some(game) = self.cfg.games.get(&path) {
+            if game.scope_only() && self.detected_game(&path) {
+                let game = self.cfg.games.get_mut(&path).unwrap();
+                game.enabled = true;
+                game.set_scope_only(false);
+                self.dirty = true;
+            }
+            return;
+        }
+        let detected = self.detected_game(&path);
+        if detected || self.cfg.apply_to_all_audio_apps {
+            let mut game = GameSettings {
+                display_name: name(s),
+                ..Default::default()
+            };
+            if !detected {
+                game.set_scope_only(true);
+            }
+            self.cfg.games.insert(path, game);
+            self.dirty = true;
+        }
+    }
+
+    fn slide_volume(
+        &mut self,
+        live: bool,
+        targets: Vec<(String, String)>,
+        volume: f32,
+        commit: bool,
+        ss: &[AudioSession],
+    ) {
+        if !volume.is_finite() || self.cfg.bypass || !self.cfg.level_setup_completed {
+            self.volume_preview.clear();
+            return;
+        }
+        let volume = volume.clamp(0., 1.);
+        for (key, path) in targets {
+            if excluded(&self.cfg, &path) || !self.cfg.games.get(&path).is_some_and(|g| g.enabled) {
+                continue;
+            }
+            let sessions = ss.iter().filter(|s| {
+                controllable(s) && (!live || s.key == key) && normalize_path(&s.exe_path) == path
+            });
+            if commit && !live {
+                self.change(Command::SetVolume(path.clone(), volume), ss);
+            }
+            for s in sessions {
+                let before = self
+                    .volume_preview
+                    .get(&s.key)
+                    .filter(|(p, ..)| p == &path)
+                    .map_or(s.volume, |(_, before, _)| *before);
+                if commit {
+                    if live {
+                        self.change(Command::SetSessionVolume(s.key.clone(), volume), ss);
+                    }
+                    self.temporary.remove(&s.key);
+                    self.manual_restore.remove(&s.key);
+                    // 実際に反映できた場合だけ undo_baseline が有効になる。
+                    if !same_mixer_volume(before, volume) {
+                        self.undo
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(s.key.clone(), (before, volume));
+                    }
+                } else {
+                    self.remeasure_queue.retain(|request| request.key != s.key);
+                    self.invalidate_session_measurement(&path, &s.key);
+                    self.pending_undo.remove(&s.key);
+                    self.manual_restore.remove(&s.key);
+                    self.volume_preview
+                        .insert(s.key.clone(), (path.clone(), before, volume));
+                }
+            }
+        }
+        if commit {
+            self.volume_preview.clear();
+        }
+    }
+
     fn change(&mut self, c: Command, ss: &[AudioSession]) {
         if self.preference(&c, ss) {
             return;
@@ -1605,6 +1738,26 @@ impl Controller {
         }
         if !self.armed {
             return;
+        }
+        match c {
+            Command::SlideVolume {
+                live,
+                targets,
+                volume,
+                commit,
+            } => {
+                if let Some(revision) = commit {
+                    self.slider_revision = revision;
+                }
+                self.slide_volume(live, targets, volume, commit.is_some(), ss);
+                return;
+            }
+            Command::CancelVolumeSlide(revision) => {
+                self.slider_revision = revision;
+                self.volume_preview.clear();
+                return;
+            }
+            _ => {}
         }
         match &c {
             Command::RemeasureSession(key)
@@ -1676,6 +1829,7 @@ impl Controller {
         }
         let path = match &c {
             Command::ToggleBypass => {
+                self.volume_preview.clear();
                 self.cfg.bypass = !self.cfg.bypass;
                 let active_manual: Vec<_> = self.manual_jobs.keys().cloned().collect();
                 let mut discarded: Vec<_> = self.pending_volume_feedback.drain().collect();
@@ -1758,6 +1912,13 @@ impl Controller {
             .iter()
             .find(|s| valid(s) && normalize_path(&s.exe_path) == path);
         if let Command::SetEnabled(_, enabled) = c {
+            if let Some(g) = self.cfg.games.get_mut(&path)
+                && g.scope_only()
+                && (g.enabled || enabled)
+            {
+                g.set_scope_only(false);
+                self.dirty = true;
+            }
             // Re-adding an already managed game is not a state transition.
             // Preserve in-flight exact-session work for every sibling.
             if enabled
@@ -2061,6 +2222,7 @@ impl Controller {
         self.initial_jobs
             .retain(|_, job| tracked.contains_key(&job.key));
         self.allowed_raise.retain(|k, _| tracked.contains_key(k));
+        self.volume_preview.retain(|k, _| tracked.contains_key(k));
         self.session_override.retain(|k, _| tracked.contains_key(k));
         self.pending_undo.retain(|k, _| tracked.contains_key(k));
         self.session_loudness.retain(|k, _| tracked.contains_key(k));
@@ -2077,20 +2239,7 @@ impl Controller {
                 self.remember_mixer_baseline(s);
             }
             let path = normalize_path(&s.exe_path);
-            if !self.cfg.games.contains_key(&path)
-                && !self.forgotten.contains(&path)
-                && self.cfg.auto_detect_dirs
-                && discovered_with_launcher(&self.cfg, &path, self.launchers.matches(&path))
-            {
-                self.cfg.games.insert(
-                    path.clone(),
-                    GameSettings {
-                        display_name: name(s),
-                        ..Default::default()
-                    },
-                );
-                self.dirty = true;
-            }
+            self.discover_session(s);
             let external_volume = self.observed_external_volume(s);
             let prior_session_only = self.external_session_only.remove(&s.key).is_some();
             self.first_write_conflicts.remove(&s.key);
@@ -2110,6 +2259,7 @@ impl Controller {
             }
             // A physical mixer adjustment outside GVK pins that user's choice.
             if !self.cfg.bypass && external_volume {
+                self.volume_preview.remove(&s.key);
                 self.temporary.remove(&s.key);
                 self.applied.remove(&s.key);
                 self.allowed_raise.remove(&s.key);
@@ -2323,9 +2473,14 @@ impl Controller {
                 .and_then(|_| self.guard.get(&path))
                 .filter(|(key, _)| *key == s.key)
                 .map(|(_, volume)| *volume);
-            let value = guard.unwrap_or(base).min(base);
+            let preview = self
+                .volume_preview
+                .get(&s.key)
+                .filter(|(p, ..)| managed && *p == path);
+            let value =
+                preview.map_or_else(|| guard.unwrap_or(base).min(base), |(_, _, value)| *value);
             // Do not apply a new reversible effect if its ownership cannot be retained.
-            if guard.is_some()
+            if (preview.is_some() || guard.is_some())
                 && value != base
                 && !self.temporary.contains_key(&s.key)
                 && self.temporary.len() >= 4096
@@ -2334,7 +2489,8 @@ impl Controller {
             }
             let manual_group_write = !exit && self.manual_game_apply.remove(&s.key);
             let changed_volume = !same_mixer_volume(value, s.volume);
-            let initial_remembered_decrease = !self.managed_session_seen.contains(&s.key)
+            let initial_remembered_decrease = preview.is_none()
+                && !self.managed_session_seen.contains(&s.key)
                 && pending_before.is_none()
                 && guard.is_none()
                 && !self.session_override.contains_key(&s.key)
@@ -2382,7 +2538,7 @@ impl Controller {
                         .entry(s.key.clone())
                         .or_insert((original, value));
                 }
-                if changed_volume && managed && !exit && adjustment {
+                if preview.is_none() && changed_volume && managed && !exit && adjustment {
                     let adjusted = guard.unwrap_or(base).min(base);
                     if !same_mixer_volume(adjusted, original) {
                         // Replace only the checkpoint for the session that actually changed.
@@ -2398,7 +2554,10 @@ impl Controller {
             if let Some(keys) = self.undo_retry.get_mut(&path) {
                 keys.remove(&s.key);
             }
-            if guard.is_some() && value != base {
+            if let Some((_, before, _)) = preview {
+                self.temporary
+                    .insert(s.key.clone(), (s.volume, *before, *before));
+            } else if guard.is_some() && value != base {
                 self.temporary.insert(
                     s.key.clone(),
                     (s.volume, base, guard.unwrap_or(base).min(base)),
@@ -2969,7 +3128,8 @@ impl Controller {
             .filter(|(_, s)| controllable(s) && s.active && !s.muted && s.volume > 0.)
         {
             let p = normalize_path(&s.exe_path);
-            if self.uncertain_capture(s.pid)
+            if self.volume_preview.contains_key(&s.key)
+                || self.uncertain_capture(s.pid)
                 || active_counts.get(&s.pid).is_some_and(|count| *count > 1)
             {
                 continue;
@@ -3869,6 +4029,9 @@ pub fn run(
                     scan_at = Instant::now();
                 }
                 _ => {
+                    if matches!(c, Command::SetAudioScope(_)) {
+                        save_at = now;
+                    }
                     if matches!(c, Command::ToggleAutoDetect) && !state.cfg.auto_detect_dirs {
                         launchers.request();
                     }
@@ -4060,6 +4223,166 @@ mod tests {
         );
         c
     }
+    #[test]
+    fn audio_scope_respects_exclusions_control_and_explicit_registration() {
+        let mut c = state();
+        c.cfg.auto_detect_dirs = false;
+        c.cfg.exclude_exes = vec!["CHAT.exe".into(), "C:/Apps/Video.exe".into()];
+        let mut rows: Vec<_> = [
+            "Player",
+            "Chat",
+            "Video",
+            "Self",
+            "System",
+            "Unverified",
+            "Disabled",
+            "Keep",
+        ]
+        .into_iter()
+        .map(|name| {
+            let mut s = session(name, false);
+            s.exe_path = format!(r"C:\Apps\{name}.exe");
+            s
+        })
+        .collect();
+        rows[3].pid = std::process::id();
+        rows[4].pid = 0;
+        rows[5].instance_id.clear();
+        let path = |i: usize| normalize_path(&rows[i].exe_path);
+        c.cfg.games.insert(
+            path(6),
+            GameSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        c.scanned(&rows);
+        assert!(!c.cfg.games.contains_key(&path(0)));
+        c.change(Command::SetAudioScope(true), &rows);
+        assert!(c.cfg.apply_to_all_audio_apps && c.cfg.all_audio_apps_prompted);
+        for i in 1..6 {
+            assert!(!c.cfg.games.contains_key(&path(i)));
+        }
+        assert!(c.cfg.games[&path(0)].enabled && !c.cfg.games[&path(6)].enabled);
+        c.change(Command::SetEnabled(path(7), true), &rows);
+        c.change(Command::SetVolume(path(0), 0.31), &rows);
+        c.cfg = serde_json::from_str(&serde_json::to_string(&c.cfg).unwrap()).unwrap();
+        c.change(Command::SetAudioScope(false), &rows);
+        assert!(!c.cfg.games[&path(0)].enabled);
+        assert!(c.cfg.games[&path(7)].enabled && c.cfg.games[&normalize_path(EXE)].enabled);
+        let mut current = rows.clone();
+        c.apply(&Mock::default(), &mut current, &fg(), false);
+        assert_eq!(current[0].volume, 0.8);
+        c.change(Command::SetAudioScope(true), &rows);
+        c.apply(&Mock::default(), &mut current, &fg(), false);
+        assert_eq!(current[0].volume, 0.31);
+        c.change(Command::AddIgnore(path(0)), &rows);
+        assert!(
+            !c.view(&rows, &fg())
+                .sessions
+                .iter()
+                .any(|s| s.key == "Player" && s.enabled)
+        );
+        c.change(Command::SetAudioScope(false), &rows);
+        c.change(Command::SetAudioScope(true), &rows);
+        current[0].volume = 0.7;
+        c.apply(&Mock::default(), &mut current, &fg(), false);
+        assert_eq!(current[0].volume, 0.7);
+    }
+
+    #[test]
+    fn audio_scope_keeps_detected_games_when_returning_to_games_only() {
+        let mut c = state();
+        c.cfg.games.clear();
+        c.cfg.game_dirs.push(r"C:\GVKTest".into());
+        let ss = [session("a", false)];
+        c.change(Command::SetAudioScope(true), &ss);
+        c.change(Command::SetAudioScope(false), &ss);
+        assert!(c.cfg.games[&normalize_path(EXE)].enabled);
+    }
+
+    #[test]
+    fn volume_drag_is_transient_then_commits_and_undo_restores_the_first_value() {
+        for live in [true, false] {
+            let mut c = state();
+            let path = normalize_path(EXE);
+            let mut ss = [session("a", false), session("b", false)];
+            ss[1].volume = 0.6;
+            let m = Mock::default();
+            c.scanned(&ss);
+            c.dirty = false;
+            let slide = |volume, commit| Command::SlideVolume {
+                live,
+                targets: vec![("a".into(), path.clone())],
+                volume,
+                commit: if commit { Some(1) } else { None },
+            };
+            for v in [0.52, 0.33, 0.33] {
+                c.change(slide(v, false), &ss);
+                c.apply(&m, &mut ss, &fg(), false);
+                assert_eq!(ss[0].volume, v);
+                assert_eq!(ss[1].volume, if live { 0.6 } else { v });
+                assert!(!c.dirty);
+                assert!(c.cfg.games[&path].manual_volume.is_none());
+            }
+            assert_eq!(m.volumes.borrow().len(), if live { 2 } else { 4 });
+            c.change(slide(0.33, true), &ss);
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!(c.dirty, !live);
+            assert_eq!(c.cfg.games[&path].manual_volume, (!live).then_some(0.33));
+            assert_eq!(c.session_override.get("a").copied(), live.then_some(0.33));
+            assert!(c.undo_baseline(&ss[0], &path).is_some());
+            c.change(
+                if live {
+                    Command::UndoSession("a".into())
+                } else {
+                    Command::Undo(path.clone())
+                },
+                &ss,
+            );
+            c.apply(&m, &mut ss, &fg(), false);
+            assert_eq!((ss[0].volume, ss[1].volume), (0.8, 0.6));
+            c.change(Command::Unlock(path.clone()), &ss);
+            assert!(c.session_override.is_empty());
+            assert!(c.cfg.games[&path].manual_volume.is_none());
+        }
+    }
+
+    #[test]
+    fn volume_cancel_stale_identity_and_silent_preview_do_not_save_or_retarget() {
+        let mut c = state();
+        let path = normalize_path(EXE);
+        let m = Mock::default();
+        let mut ss = [session("a", false)];
+        let slide = |key: &str, commit| Command::SlideVolume {
+            live: true,
+            targets: vec![(key.to_string(), path.clone())],
+            volume: 0.1,
+            commit: if commit { Some(1) } else { None },
+        };
+        c.change(slide("a", false), &ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        c.change(Command::CancelVolumeSlide(1), &ss);
+        c.apply(&m, &mut ss, &fg(), false);
+        assert_eq!(ss[0].volume, 0.8);
+        assert_eq!(*m.volumes.borrow(), [0.1, 0.8]);
+        c.change(slide("missing", true), &ss);
+        c.armed = false;
+        c.change(slide("a", true), &ss);
+        assert!(!c.dirty && c.session_override.is_empty());
+        c.armed = true;
+        c.change(
+            Command::SlideVolume {
+                live: false,
+                targets: vec![(path.clone(), path.clone())],
+                volume: 0.12,
+                commit: Some(2),
+            },
+            &[],
+        );
+        assert_eq!(c.cfg.games[&path].manual_volume, Some(0.12));
+    }
+
     #[test]
     fn initial_trim_requires_unknown_level_and_respects_floor_and_priority() {
         let mut game = GameSettings::default();
