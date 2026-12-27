@@ -209,7 +209,7 @@ impl Paths {
     fn new(target: PathBuf, token: &str) -> io::Result<Self> {
         ensure(
             rust_name(&target) && valid_hex(token, 32),
-            "Invalid GameVolumeKeeper installation identity",
+            "Invalid SoundKeeper installation identity",
         )?;
         let sibling = |ext: &str| target.with_file_name(format!(".gvk-rust-{token}.{ext}"));
         Ok(Self {
@@ -794,7 +794,7 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
             let notice = format!("新版を起動できなかったため、旧版に戻しました: {failure}");
             resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
             Err(io::Error::other(format!(
-                "Restored previous GameVolumeKeeper executable: {failure}"
+                "Restored previous SoundKeeper executable: {failure}"
             )))
         }
     }
@@ -933,7 +933,7 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<(), String>> {
             && !relayed
         {
             crate::app::warning(&format!(
-                "GameVolumeKeeper の更新を完了できませんでした。
+                "SoundKeeper の更新を完了できませんでした。
 {e}"
             ));
         }
@@ -1240,7 +1240,7 @@ mod tests {
                 assert!(
                     result
                         .unwrap_err()
-                        .starts_with("Restored previous GameVolumeKeeper executable:")
+                        .starts_with("Restored previous SoundKeeper executable:")
                 );
             } else {
                 result.unwrap();

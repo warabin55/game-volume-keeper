@@ -8,7 +8,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
-pub(crate) const TITLE: &str = "GameVolumeKeeper";
+pub(crate) const TITLE: &str = "SoundKeeper";
 const MAIN_CLASS: &str = "GameVolumeKeeper Rust";
 const POP_CLASS: &str = "GameVolumeKeeper Rust Meter";
 const TRAY_MSG: u32 = 0x8000 + 42;
@@ -54,6 +54,10 @@ const ACTION_GAP: i32 = sp::S;
 const ADD_WIDTH: i32 = 92;
 const IGNORE_WIDTH: i32 = 56;
 const LIVE_MUTE_X: i32 = EDGE + MEASURE_WIDTH + ADD_WIDTH + IGNORE_WIDTH + 3 * ACTION_GAP;
+const REFERENCE_LABEL: &str = "目標基準に設定";
+const SCOPE_LABEL: &str = "すべての音声アプリにも適用";
+const SCOPE_X: i32 = EDGE + ADD_RULE_WIDTH + 60 + 2 * ACTION_GAP;
+const SCOPE_WIDTH: i32 = 248;
 const APP_TITLE_WIDTH: i32 = 208;
 const STATUS_X: i32 = EDGE + APP_TITLE_WIDTH + sp::S;
 const SAMPLE_WIDTH: i32 = 104;
@@ -68,6 +72,30 @@ use crate::{
 use std::time::{Duration, Instant};
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+#[derive(Debug, PartialEq)]
+enum Setup {
+    Scope,
+    Level,
+    Guide,
+}
+fn interactive_setup(background: bool, view: &View, visible: bool) -> Option<Setup> {
+    if background || !visible || !view.activated || !view.armed {
+        return None;
+    }
+    if !view.settings.all_audio_apps_prompted {
+        return Some(Setup::Scope);
+    }
+    after_scope(view)
+}
+fn after_scope(view: &View) -> Option<Setup> {
+    if !view.settings.level_setup_completed {
+        Some(Setup::Level)
+    } else if !view.settings.tutorial_completed {
+        Some(Setup::Guide)
+    } else {
+        None
+    }
 }
 fn visible_rows(height: i32) -> usize {
     ((height - FIRST - LIST_BOTTOM) / ROW).max(1) as usize
@@ -105,7 +133,6 @@ enum Action {
     Ignore,
     Unlock,
     Reference,
-    Set,
     Exit,
     Hide,
     Prev,
@@ -125,6 +152,7 @@ enum Action {
     Reset(usize),
     Slider(usize),
     AutoDirs,
+    AllAudio,
     AddDir,
     DelDir,
     AddIgnore,
@@ -148,11 +176,11 @@ fn tab_focus_after_switch(focus: Option<Action>, destination: usize) -> Option<A
             | Ignore
             | Unlock
             | Reference
-            | Set
             | Prev
             | Next
             | HideIgnored
             | AutoDirs
+            | AllAudio
             | AddDir
             | DelDir
             | AddIgnore
@@ -229,7 +257,6 @@ struct RowMenu {
     point: POINT,
     tab: usize,
     selected: Vec<String>,
-    volume: i32,
     items: Vec<(String, Action, Vec<String>)>,
 }
 
@@ -329,9 +356,11 @@ struct Ui {
     view: Option<View>,
     initial_view: Option<View>,
     apply_all_pressed: bool,
-    volume_pressed: Option<VolumePress>,
+    volume_drag: Option<VolumeTargets>,
+    preview_sent: Option<(Instant, i32)>,
     row_pressed: Option<RowPress>,
     selected: Vec<String>,
+    auto_selected: bool,
     anchor: Option<String>,
     tab: usize,
     rule: [Option<String>; 2],
@@ -513,8 +542,12 @@ struct SliderDisplay {
     revision: u64,
 }
 impl SliderDisplay {
-    fn request(&mut self, value: f64) -> u64 {
+    fn next_revision(&mut self) -> u64 {
         self.revision += 1;
+        self.revision
+    }
+    fn request(&mut self, value: f64) -> u64 {
+        self.next_revision();
         self.pending = Some((self.revision, value));
         self.revision
     }
@@ -1116,10 +1149,18 @@ fn working_rect(r: RECT, area: RECT) -> RECT {
 }
 
 pub(crate) fn paint(hwnd: HWND, draw: impl FnOnce(&Canvas)) {
-    paint_layout(hwnd, false, draw);
+    paint_layout(hwnd, |dpi, _, _| dpi, draw);
 }
 
-fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
+pub(crate) fn paint_at_dpi(hwnd: HWND, dpi: i32, draw: impl FnOnce(&Canvas)) {
+    paint_layout(hwnd, |_, _, _| dpi, draw);
+}
+
+fn paint_layout(
+    hwnd: HWND,
+    layout_dpi: impl FnOnce(i32, i32, i32) -> i32,
+    draw: impl FnOnce(&Canvas),
+) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let target = BeginPaint(hwnd, &mut ps);
@@ -1128,7 +1169,7 @@ fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
         let (w, h) = dims(&r);
         if w > 0 && h > 0 && !target.is_null() {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let dpi = if compact { canvas_dpi(dpi, w, h) } else { dpi };
+            let dpi = layout_dpi(dpi, w, h);
             let dc = CreateCompatibleDC(target);
             let bm = CreateCompatibleBitmap(target, w, h);
             let prev = SelectObject(dc, bm);
@@ -1177,6 +1218,37 @@ fn with_canvas(dc: HDC, w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
 }
 
 #[cfg(test)]
+pub(crate) fn save_preview(c: &Canvas, name: &str) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    if std::env::var_os("SOUNDKEEPER_PREVIEW").is_none() {
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/soundkeeper-preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    let filename = wide(dir.join(format!("{name}.png")).to_str().unwrap());
+    let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+    unsafe {
+        GdiFlush();
+        let mut token = 0;
+        let start = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        assert_eq!(GdiplusStartup(&mut token, &start, null_mut()), 0);
+        let mut image = null_mut();
+        let bitmap = GetCurrentObject(c.dc, OBJ_BITMAP as u32);
+        assert_eq!(
+            GdipCreateBitmapFromHBITMAP(bitmap, null_mut(), &mut image),
+            0
+        );
+        let result = GdipSaveImageToFile(image.cast(), filename.as_ptr(), &png, null());
+        GdipDisposeImage(image.cast());
+        GdiplusShutdown(token);
+        assert_eq!(result, 0);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_canvas(w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
@@ -1211,7 +1283,7 @@ impl Screen<'_> {
         let r = self.c.area(x, y, w, CONTROL);
         let kind = match a {
             Action::Remove | Action::DelDir | Action::DelIgnore => Button::Danger,
-            Action::Set | Action::Sample | Action::JumpToLive => Button::Primary,
+            Action::Sample | Action::JumpToLive => Button::Primary,
             Action::Bypass => Button::Toggle(self.bypass),
             Action::Reset(_) | Action::Guide | Action::OpenMixer => Button::Subtle,
             _ => Button::Secondary,
@@ -1291,15 +1363,15 @@ fn tip(a: Action, live: bool) -> &'static str {
             "選択した出力だけミュートを解除します。非アクティブ消音は、ゲームに戻って再び離れたときに再開します。"
         }
         Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
-        Undo => "直前の自動調整前の音量に戻します。",
+        Undo => "自動調整や手動操作の直前の音量に、再生セッション単位で戻します。",
         Measure => {
             "選択したアプリの音量を少しずつ調整しながら測り直します。完了までは記憶音量を変えません。"
         }
         Reference if live => {
-            "選択した操作可能な再生セッションのうち、一覧で先頭の 1 件の計測値と現在音量を使って、全体の目標音量を設定します。"
+            "「目標基準に設定」は、選んだ再生セッションの計測値と現在音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
         }
         Reference => {
-            "選択した操作可能なゲームのうち、一覧で先頭の 1 件の計測値と記憶音量を使って、全体の目標音量を設定します。"
+            "「目標基準に設定」は、選んだゲームの計測値と記憶音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
         }
         Check => "GitHub の最新版を確認します。",
         Install => "更新内容を確認し、同意した場合のみ更新します。",
@@ -1317,6 +1389,7 @@ fn tip(a: Action, live: bool) -> &'static str {
         AddIgnore => {
             "選んだ実行ファイルと同じ名前を除外します。一時的に下がっていた音量がすぐ戻ることがあります。"
         }
+        AllAudio => "ゲーム以外の音声アプリも対象にします。除外設定が優先されます。",
         AutoDirs => {
             "対象フォルダや Steam などのゲームを自動検出します。オフからオンにすると再検索します。"
         }
@@ -1324,7 +1397,10 @@ fn tip(a: Action, live: bool) -> &'static str {
             "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。一時的に下がっていた音量がすぐ戻ることがあります。"
         }
         Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
-        Set | Slider(_) => "スライダーの音量で、選択したアプリを手動固定します。",
+        Slider(1) if live => "操作中も音量を反映し、選んだ再生セッションだけに固定します。",
+        Slider(1) => {
+            "操作中も音量を反映し、離すとゲームごとに保存します。キー操作はその都度保存します。"
+        }
         _ => "",
     }
 }
@@ -1429,14 +1505,25 @@ fn slider_keyboard_direction_from_imported_or_reference_settings() {
     }
 }
 
+fn drag_value(i: usize, r: RECT, x: i32) -> f64 {
+    let (lo, hi) = range(i);
+    let knob = (r.bottom - r.top) * comp::THUMB / (2 * CONTROL);
+    let pct = f64::from(x - r.left - knob) / f64::from((r.right - r.left - 2 * knob).max(1));
+    let raw = lo + (hi - lo) * pct.clamp(0., 1.);
+    if i == 0 {
+        (raw * 10.).round() / 10.
+    } else {
+        raw.round()
+    }
+}
+
 fn slider_up(vk: u16) -> bool {
     matches!(vk, VK_RIGHT | VK_UP | VK_NEXT)
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct VolumePress {
+struct VolumeTargets {
     tab: usize,
-    value: i32,
     targets: Vec<(String, String)>,
 }
 
@@ -1477,23 +1564,13 @@ fn release_row_press(
         .then_some(original.action)
 }
 
-fn finish_volume_press(
-    pressed: &mut Option<VolumePress>,
-    captured: bool,
-    hit: Option<Action>,
-    current: Option<VolumePress>,
-) -> bool {
-    let original = pressed.take();
-    captured && hit == Some(Action::Set) && original.is_some() && original == current
-}
-
 fn finish_apply_all_press(pressed: &mut bool, captured: bool, hit: Option<Action>) -> bool {
     std::mem::take(pressed) && captured && hit == Some(Action::All)
 }
 
-fn keyboard_activation_allowed(action: Action, all: bool, volume: bool) -> bool {
+fn keyboard_activation_allowed(action: Action, all: bool) -> bool {
     // A captured click already owns activation of the same button until release.
-    !(all && action == Action::All || volume && action == Action::Set)
+    !(all && action == Action::All)
 }
 
 fn observe_provisional_view(ready: &mut bool, view: &View, mark_ready: impl FnOnce()) -> bool {
@@ -1722,13 +1799,7 @@ fn can_measure(v: &View, path: &str, session_key: Option<&str>) -> bool {
     measure_block(v, path, session_key).is_none()
 }
 
-fn selected_row_command(
-    v: &View,
-    live: bool,
-    row: &Entry,
-    action: Action,
-    volume: f32,
-) -> Option<Command> {
+fn selected_row_command(v: &View, live: bool, row: &Entry, action: Action) -> Option<Command> {
     use Action::*;
     if !row_eligible(v, live, row, action) {
         return None;
@@ -1746,13 +1817,6 @@ fn selected_row_command(
                 Command::UndoSession(row.key.clone())
             } else {
                 Command::Undo(row.path.clone())
-            }
-        }
-        Set => {
-            if live {
-                Command::SetSessionVolume(row.key.clone(), volume)
-            } else {
-                Command::SetVolume(row.path.clone(), volume)
             }
         }
         Reference => {
@@ -1807,10 +1871,10 @@ fn row_eligible(v: &View, live: bool, row: &Entry, action: Action) -> bool {
         Action::Undo => can_undo_row(v, live, row),
         Action::Unlock => !live && !crate::engine::excluded(&v.settings, &row.path),
         Action::Mute if live => v.settings.games.contains_key(&row.path),
-        Action::Set if !live => {
+        Action::Slider(1) if !live => {
             row.enabled && !v.bypass && !crate::engine::excluded(&v.settings, &row.path)
         }
-        Action::Set | Action::Reference if live => {
+        Action::Slider(1) | Action::Reference if live => {
             row.enabled && !v.bypass && v.settings.level_setup_completed
         }
         _ => true,
@@ -2278,6 +2342,52 @@ fn shortcut(spec: &str) -> Option<(u32, u32)> {
     .then_some((mods, vk))
 }
 
+fn apps_list_area(w: i32, h: i32) -> RECT {
+    let top = FIRST - ROW;
+    rect(EDGE, top, w - 2 * EDGE, h - LIST_BOTTOM - top)
+}
+
+pub(crate) fn apps_list_anchor(width: i32, height: i32, monitor_dpi: i32) -> (RECT, i32) {
+    let dpi = canvas_dpi(monitor_dpi, width, height);
+    let list = apps_list_area(width * 96 / dpi, height * 96 / dpi);
+    (
+        RECT {
+            left: scaled(list.left, dpi),
+            top: scaled(list.top, dpi),
+            right: scaled(list.right, dpi),
+            bottom: scaled(list.bottom, dpi),
+        },
+        dpi,
+    )
+}
+
+fn guide_targets(w: i32, h: i32) -> [RECT; 6] {
+    [
+        rect(
+            EDGE,
+            SETTINGS_TOP,
+            w - 2 * EDGE,
+            SETTINGS_BOTTOM - SETTINGS_TOP,
+        ),
+        rect(EDGE, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
+        rect(LIVE_MUTE_X, h - ACTION_BOTTOM, MUTE_WIDTH, CONTROL),
+        apps_list_area(w, h),
+        rect(EDGE, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
+        rect(SCOPE_X, h - RULE_BUTTON_BOTTOM, SCOPE_WIDTH, CONTROL),
+    ]
+}
+
+fn guide_extra_target(step: usize, w: i32) -> Option<RECT> {
+    (step == 1).then(|| {
+        rect(
+            w - HOTKEY_WIDTH - CONTENT + HOTKEY_LABEL + sp::XS,
+            TARGET_Y + sp::L,
+            HOTKEY_INPUT,
+            CONTROL,
+        )
+    })
+}
+
 impl Ui {
     fn draw(&mut self, c: &Canvas) {
         self.accessibility_tab_rects = [None; 3];
@@ -2291,13 +2401,7 @@ impl Ui {
         let dim = t.muted;
         let k = w - HOTKEY_WIDTH - CONTENT;
         let slider_width = k - sp::XXL - CONTENT;
-        let anchors = [
-            rect(CONTENT, SLIDER_Y, slider_width, CONTROL),
-            rect(EDGE, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
-            rect(LIVE_MUTE_X, h - ACTION_BOTTOM, MUTE_WIDTH, CONTROL),
-            rect(EDGE, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
-        ];
-
+        let anchors = guide_targets(w, h);
         let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         dialogs::anchors(&anchors.map(|r| RECT {
             left: r.left * c.dpi / monitor_dpi,
@@ -2314,8 +2418,7 @@ impl Ui {
                 .row_pressed
                 .as_ref()
                 .map(|p| p.action)
-                .or(self.apply_all_pressed.then_some(All))
-                .or(self.volume_pressed.as_ref().map(|_| Set)),
+                .or(self.apply_all_pressed.then_some(All)),
         };
         c.dock(0, comp::DOCK_HEIGHT);
         c.text_with(
@@ -2646,6 +2749,15 @@ impl Ui {
         let mut details = Vec::new();
         self.rows = visible_rows(h);
         if self.tab == 2 {
+            d.check(
+                SCOPE_X,
+                h - RULE_BUTTON_BOTTOM,
+                SCOPE_WIDTH,
+                SCOPE_LABEL,
+                AllAudio,
+                cfg.apply_to_all_audio_apps,
+                true,
+            );
             for (i, items) in [&cfg.game_dirs, &cfg.exclude_exes].into_iter().enumerate() {
                 let b = (w - 2 * EDGE - comp::ITEM_GAP) / 2;
                 let x = EDGE + i as i32 * (b + comp::ITEM_GAP);
@@ -2762,11 +2874,12 @@ impl Ui {
             self.top = self.top.min(data.len().saturating_sub(self.rows));
             let b = w - 2 * EDGE - SCROLL_WIDTH;
             let header = t.header();
+            let area = apps_list_area(w, h);
             let list = c.area(
-                EDGE,
-                FIRST - ROW,
-                b + SCROLL_WIDTH,
-                h - LIST_BOTTOM - (FIRST - ROW),
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
             );
             c.surface(inset(list, -stroke::THIN), t.well(), comp::CARD_RADIUS);
             d.fill(EDGE, FIRST - ROW, b, ROW, header.background);
@@ -2899,7 +3012,7 @@ impl Ui {
                     ("対象に追加", Enable, ADD_WIDTH),
                     ("除外", Ignore, IGNORE_WIDTH),
                     (mute_label, Mute, MUTE_WIDTH),
-                    ("この音量を目標基準にする", Reference, 176),
+                    (REFERENCE_LABEL, Reference, 120),
                 ]
             } else {
                 &[
@@ -2907,7 +3020,7 @@ impl Ui {
                     ("再計測", Measure, MEASURE_WIDTH),
                     ("固定解除", Unlock, 104),
                     (mute_label, Mute, MUTE_WIDTH),
-                    ("目標基準にする", Reference, 120),
+                    (REFERENCE_LABEL, Reference, 120),
                 ]
             };
             for &(s, a, b) in actions {
@@ -2966,13 +3079,14 @@ impl Ui {
             };
             d.text(EDGE + offset, h - VOLUME_BOTTOM, 72, "手動音量", fg);
             let current = slider_value(1, f64::from(self.current)) as i32;
-            let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
-            let can_set = ok && set_count > 0;
-            let set_label = if live { "固定" } else { "保存" };
-            let set_label = partial_label(set_label, set_count, set_total);
+            let can_set = ok
+                && (!live || v.healthy)
+                && cfg.level_setup_completed
+                && selected
+                    .clone()
+                    .any(|row| row_eligible(v, live, row, Slider(1)));
             let undo_x = w - EDGE - 108;
-            let set_x = undo_x - ACTION_GAP - 80;
-            let value_x = set_x - ACTION_GAP - 52;
+            let value_x = undo_x - ACTION_GAP - 52;
             let volume_x = EDGE + offset + 72;
             d.slider(
                 volume_x,
@@ -2983,7 +3097,6 @@ impl Ui {
                 can_set,
             );
             d.text(value_x, h - VOLUME_BOTTOM, 52, &format!("{current}%"), fg);
-            d.btn(set_x, h - VOLUME_BOTTOM, 80, &set_label, Set, can_set);
             d.btn(
                 undo_x,
                 h - VOLUME_BOTTOM,
@@ -3009,6 +3122,15 @@ impl Ui {
             None
         };
         self.paint_focus(c);
+        if let Some(step) = dialogs::guide_step() {
+            for target in [Some(anchors[step]), guide_extra_target(step, w)]
+                .into_iter()
+                .flatten()
+            {
+                dialogs::highlight(c, target);
+            }
+            return;
+        }
         if let Some((r, text)) = tooltip {
             c.tooltip(r, c.area(0, 0, w, h), &text);
         }
@@ -3149,17 +3271,60 @@ impl Ui {
     }
 
     fn invalidate(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
+    }
+    fn show_interactive(&mut self) {
+        self.background = false;
+        self.show();
     }
     fn show(&mut self) {
         self.autostart = startup::status();
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
+            self.select_recent_audio(true);
             self.invalidate();
         }
+    }
+
+    fn select_recent_audio(&mut self, opening: bool) {
+        let can_replace_selection = self.selected.is_empty() || (opening && self.auto_selected);
+        if self.tab != 0
+            || !can_replace_selection
+            || self.pointer_drag_active()
+            || dialogs::active()
+            || ROW_MENU_MODAL.get()
+            || self.capture.is_some()
+        {
+            return;
+        }
+        let Some(view) = self.view.as_ref().filter(|v| v.healthy && v.activated) else {
+            return;
+        };
+        if view.audible_sessions.is_empty() {
+            return;
+        }
+        let rows = self.painted_rows_cache[0].get_or_insert_with(|| entries(view, 0));
+        let Some((index, row)) = view.audible_sessions.iter().find_map(|key| {
+            rows.iter()
+                .enumerate()
+                .find(|(_, row)| row.actionable && row.key == *key)
+        }) else {
+            return;
+        };
+        self.current = row.volume;
+        self.selected = vec![row.key.clone()];
+        self.anchor = Some(row.key.clone());
+        self.auto_selected = true;
+        self.top = self
+            .top
+            .clamp(index.saturating_sub(self.rows.saturating_sub(1)), index);
+        self.invalidate();
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<(RECT, Action)> {
@@ -3167,22 +3332,58 @@ impl Ui {
     }
     fn drag_at(&mut self, x: i32) {
         if let Some((i, r, n)) = &mut self.drag {
-            let (lo, hi) = range(*i);
-            let knob = (r.bottom - r.top) * comp::THUMB / (2 * CONTROL);
-            let pct =
-                f64::from(x - r.left - knob) / f64::from((r.right - r.left - 2 * knob).max(1));
-            let raw = lo + (hi - lo) * pct.clamp(0., 1.);
-            let updated = if *i == 0 {
-                (raw * 10.).round() / 10.
-            } else {
-                raw.round()
-            };
+            let updated = drag_value(*i, *r, x);
             if *n != updated {
                 *n = updated;
+                if *i == 1 {
+                    self.send_volume(updated as i32, false);
+                }
                 self.invalidate();
             }
         }
     }
+    fn send_volume(&mut self, value: i32, commit: bool) {
+        if !commit
+            && self.preview_sent.is_some_and(|(at, previous)| {
+                previous == value || at.elapsed() < Duration::from_millis(32)
+            })
+        {
+            return;
+        }
+        let Some(original) = &self.volume_drag else {
+            return;
+        };
+        if commit && self.volume_targets().as_ref() != Some(original) {
+            self.cancel_drag();
+            return;
+        }
+        let targets = original.targets.clone();
+        let count = targets.len();
+        let revision = commit.then(|| self.slider_display.next_revision());
+        self.send(Command::SlideVolume {
+            live: self.tab == 0,
+            targets,
+            volume: value.clamp(0, 100) as f32 / 100.,
+            commit: revision,
+        });
+        if commit {
+            self.current = value;
+            self.preview_sent = None;
+            self.volume_drag = None;
+            let scope = if self.tab == 0 {
+                "セッションに固定"
+            } else {
+                "ゲームに保存"
+            };
+            self.notice = format!(
+                "手動音量 {value}% ・ {scope}（選択 {} 件中 {count} 件）",
+                self.selected.len()
+            );
+        } else {
+            self.preview_sent = Some((Instant::now(), value));
+        }
+    }
+
     fn set_slider(&mut self, value: f64) {
         let revision = self.slider_display.request(value);
         self.send(Command::SetGlobalTarget(value, revision));
@@ -3198,23 +3399,25 @@ impl Ui {
         }
     }
 
-    fn volume_press(&self) -> Option<VolumePress> {
+    fn volume_targets(&self) -> Option<VolumeTargets> {
         if self.tab > 1 || dialogs::active() {
             return None;
         }
         let view = self.view.as_ref()?;
+        if !view.armed || (self.tab == 0 && !view.healthy) || !view.settings.level_setup_completed {
+            return None;
+        }
         let live = self.tab == 0;
         let mut targets: Vec<_> = entries(view, self.tab)
             .into_iter()
             .filter(|row| {
-                self.selected.contains(&row.key) && row_eligible(view, live, row, Action::Set)
+                self.selected.contains(&row.key) && row_eligible(view, live, row, Action::Slider(1))
             })
             .map(|row| (row.key, row.path))
             .collect();
         targets.sort_unstable();
-        (!targets.is_empty()).then_some(VolumePress {
+        (!targets.is_empty()).then_some(VolumeTargets {
             tab: self.tab,
-            value: self.current,
             targets,
         })
     }
@@ -3240,6 +3443,7 @@ impl Ui {
                 | Action::InitialDuration(_)
                 | Action::Bypass
                 | Action::Reset(_)
+                | Action::AllAudio
                 | Action::AutoDirs
                 | Action::HideIgnored
                 | Action::ShowExcluded
@@ -3284,6 +3488,7 @@ impl Ui {
                 spec: self.spec.clone(),
                 registered: self.key_registered,
             }),
+            Action::AllAudio => Some(SettingPress::Toggle(cfg.apply_to_all_audio_apps)),
             Action::AutoDirs => Some(SettingPress::Toggle(cfg.auto_detect_dirs)),
             Action::OpenMixer => Some(SettingPress::Request),
             Action::HideIgnored | Action::ShowExcluded => {
@@ -3359,19 +3564,6 @@ impl Ui {
             }
             return;
         }
-        if self.volume_pressed.is_some() {
-            let captured = unsafe { GetCapture() == self.hwnd };
-            let hit = self.hit(x, y).map(|(_, action)| action);
-            let current = self.volume_press();
-            let fire = finish_volume_press(&mut self.volume_pressed, captured, hit, current);
-            if captured {
-                unsafe { ReleaseCapture() };
-            }
-            if fire {
-                self.action(Action::Set);
-            }
-            return;
-        }
         if self.apply_all_pressed {
             let captured = unsafe { GetCapture() == self.hwnd };
             let hit = self.hit(x, y).map(|(_, a)| a);
@@ -3390,12 +3582,15 @@ impl Ui {
             unsafe { ReleaseCapture() };
             return;
         }
-        self.drag_at(x);
-        if let Some((i, _, v)) = self.drag.take() {
+        if self.volume_drag.is_some() && unsafe { GetCapture() != self.hwnd } {
+            self.cancel_drag();
+            return;
+        }
+        if let Some((i, r, _)) = self.drag.take() {
             if i == 0 {
-                self.set_slider(v);
+                self.set_slider(drag_value(i, r, x));
             } else {
-                self.current = v as i32;
+                self.send_volume(drag_value(i, r, x) as i32, true);
             }
             unsafe {
                 ReleaseCapture();
@@ -3418,9 +3613,13 @@ impl Ui {
 
     fn cancel_drag(&mut self) {
         let was_pressed =
-            self.apply_all_pressed || self.volume_pressed.is_some() || self.row_pressed.is_some();
+            self.apply_all_pressed || self.volume_drag.is_some() || self.row_pressed.is_some();
         self.apply_all_pressed = false;
-        self.volume_pressed = None;
+        if self.preview_sent.take().is_some() {
+            let revision = self.slider_display.next_revision();
+            self.send(Command::CancelVolumeSlide(revision));
+        }
+        self.volume_drag = None;
         self.row_pressed = None;
         let scroll = self.scroll_drag_offset.take().is_some();
         if self.drag.take().is_some() || scroll || was_pressed {
@@ -3428,12 +3627,6 @@ impl Ui {
         }
     }
     fn mouse(&mut self, x: i32, y: i32) {
-        if self.volume_pressed.is_some() && self.hit(x, y).map(|(_, a)| a) != Some(Action::Set) {
-            self.volume_pressed = None;
-            if unsafe { GetCapture() == self.hwnd } {
-                unsafe { ReleaseCapture() };
-            }
-        }
         if self.scroll_drag_offset.is_some() {
             self.scroll_drag_at(y);
             return;
@@ -3484,24 +3677,30 @@ impl Ui {
         self.set_focus(self.hit(x, y).map(|(_, a)| a));
         match self.hit(x, y) {
             Some((r, Action::Slider(i))) => {
-                self.drag = Some((i, r, 0.));
+                if i == 1 {
+                    self.volume_drag = self.volume_targets();
+                    if self.volume_drag.is_none() {
+                        return;
+                    }
+                    self.auto_selected = false;
+                }
+                let value = drag_value(i, r, x);
+                self.drag = Some((i, r, value));
                 unsafe {
                     SetCapture(self.hwnd);
+                    if GetCapture() != self.hwnd {
+                        self.cancel_drag();
+                        return;
+                    }
                 }
-                self.drag_at(x);
+                if i == 1 {
+                    self.send_volume(value as i32, false);
+                }
             }
             Some((_, Action::All)) => unsafe {
                 SetCapture(self.hwnd);
                 self.apply_all_pressed = GetCapture() == self.hwnd;
             },
-            Some((_, Action::Set)) => {
-                if let Some(press) = self.volume_press() {
-                    unsafe { SetCapture(self.hwnd) };
-                    if unsafe { GetCapture() == self.hwnd } {
-                        self.volume_pressed = Some(press);
-                    }
-                }
-            }
             Some((_, a)) if Self::owned_button(a) => {
                 if let Some(press) = self.row_press(a) {
                     unsafe { SetCapture(self.hwnd) };
@@ -3646,7 +3845,11 @@ impl Ui {
                 };
                 let (lo, hi) = range(i);
                 let step = if i == 0 { 0.1 } else { 1.0 };
-                let next = slider_key_value(value, lo, hi, step, vk);
+                let next = match (i, vk) {
+                    (1, VK_PRIOR) => (value + 10.).min(hi),
+                    (1, VK_NEXT) => (value - 10.).max(lo),
+                    _ => slider_key_value(value, lo, hi, step, vk),
+                };
                 if next == value {
                     return;
                 }
@@ -3654,7 +3857,11 @@ impl Ui {
                 if i == 0 {
                     self.set_slider(value);
                 } else {
-                    self.current = value as i32;
+                    self.volume_drag = self.volume_targets();
+                    if self.volume_drag.is_some() {
+                        self.auto_selected = false;
+                    }
+                    self.send_volume(value as i32, true);
                 }
             }
             Some(Action::Tab(i)) => {
@@ -3728,10 +3935,12 @@ impl Ui {
                     );
                     self.anchor = Some(data[j].key.clone());
                     self.selected = data[span].iter().map(|r| r.key.clone()).collect();
+                    self.auto_selected = false;
                     self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 } else if !pressed(VK_CONTROL) {
                     self.anchor = Some(row.key.clone());
                     self.selected = vec![row.key.clone()];
+                    self.auto_selected = false;
                     self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 }
             }
@@ -3821,7 +4030,11 @@ impl Ui {
                         "目標音量：{:.1} LUFS",
                         self.slider_display.value(cfg.target_lufs)
                     ),
-                    Slider(_) => format!("手動音量：{}%", self.current),
+                    Slider(_) => format!(
+                        "手動音量：{}%\n{}\n矢印で1%、PageUp / PageDown で10%ずつ調整します。",
+                        self.current,
+                        tip(a, self.tab == 0)
+                    ),
                     Bind(_) => hotkey_help(&self.spec, v.armed, self.key_registered),
                     Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
                     Startup => self
@@ -3845,6 +4058,7 @@ impl Ui {
                         }
                     ),
                     HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
+                    AllAudio => format!("{SCOPE_LABEL}：{}", on(cfg.apply_to_all_audio_apps)),
                     AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
                     Bypass => format!("バイパス：{}", on(v.bypass)),
                     Tab(i) => [
@@ -3881,7 +4095,7 @@ impl Ui {
         self.drag.is_some()
             || self.scroll_drag_offset.is_some()
             || self.row_pressed.is_some()
-            || self.volume_pressed.is_some()
+            || self.volume_drag.is_some()
             || self.apply_all_pressed
     }
 
@@ -3946,11 +4160,7 @@ impl Ui {
                 if let Some(a) = self
                     .visible_focus()
                     .filter(|a| self.hits.iter().any(|(_, b)| a == b))
-                    && keyboard_activation_allowed(
-                        a,
-                        self.apply_all_pressed,
-                        self.volume_pressed.is_some(),
-                    )
+                    && keyboard_activation_allowed(a, self.apply_all_pressed)
                     && !self
                         .row_pressed
                         .as_ref()
@@ -4000,6 +4210,7 @@ impl Ui {
             return;
         };
         self.selected = selected;
+        self.auto_selected = false;
         if let Some(volume) = volume {
             self.current = volume;
         }
@@ -4142,7 +4353,7 @@ impl Ui {
                 if self.drag.is_some_and(|(id, _, _)| id == 1)
                     || self.scroll_drag_offset.is_some()
                     || self.row_pressed.is_some()
-                    || self.volume_pressed.is_some()
+                    || self.volume_drag.is_some()
                 {
                     self.cancel_drag();
                     unsafe {
@@ -4156,6 +4367,7 @@ impl Ui {
                 self.displayed_rules.iter_mut().for_each(Vec::clear);
                 self.tab = i;
                 self.selected.clear();
+                self.auto_selected = false;
                 self.top = 0;
                 self.anchor = None;
                 let focus = tab_focus_after_switch(self.focus, i);
@@ -4203,6 +4415,7 @@ impl Ui {
                     self.rule[1] = None;
                 }
             }
+            AllAudio => self.send(Command::SetAudioScope(!cfg.apply_to_all_audio_apps)),
             AutoDirs => self.send(Command::ToggleAutoDetect),
             Rule(i, j) => {
                 if let Some(item) = self.current_painted_rule(
@@ -4223,6 +4436,7 @@ impl Ui {
                 let data = entries(v, self.tab);
                 if let Some(i) = rendered_row(&self.displayed_rows, &data, i) {
                     let row = &data[i];
+                    self.auto_selected = false;
                     if pressed(VK_SHIFT)
                         && let Some(j) = data
                             .iter()
@@ -4290,25 +4504,13 @@ impl Ui {
                 let mut seen = std::collections::HashSet::new();
                 let data = entries(v, self.tab);
                 let live = self.tab == 0;
-                if matches!(a, Measure | Undo | Set | Reference) {
+                if matches!(a, Measure | Undo | Reference) {
                     let selected = data
                         .iter()
                         .filter(|r| self.selected.contains(&r.key) && row_eligible(v, live, r, a));
-                    if a == Set && !live {
-                        let count = selected.clone().count();
-                        let total = data
-                            .iter()
-                            .filter(|r| self.selected.contains(&r.key))
-                            .count();
-                        if count > 0 && count < total {
-                            self.notice = format!(
-                                "保存対象は {total} 件中 {count} 件です。無効・除外中のゲームは変更しません。"
-                            );
-                        }
-                    }
                     if a == Reference {
                         if let Some(row) = reference_row(selected, self.focus_row.as_deref())
-                            && let Some(command) = selected_row_command(v, live, row, a, 0.)
+                            && let Some(command) = selected_row_command(v, live, row, a)
                         {
                             if !live
                                 && cfg
@@ -4322,9 +4524,8 @@ impl Ui {
                             }
                         }
                     } else {
-                        let volume = self.current.clamp(0, 100) as f32 / 100.;
                         for row in selected {
-                            if let Some(command) = selected_row_command(v, live, row, a, volume) {
+                            if let Some(command) = selected_row_command(v, live, row, a) {
                                 self.send(command);
                             }
                         }
@@ -4413,6 +4614,7 @@ impl Ui {
                 self.invalidate();
             }
             self.set_focus(Some(a));
+            self.auto_selected = false;
             if !self.selected.contains(&rows[index].key) {
                 self.selected.clear();
                 self.anchor = None;
@@ -4425,8 +4627,7 @@ impl Ui {
                 point: pt,
                 tab: self.tab,
                 selected: self.selected.clone(),
-                volume: self.current,
-                items: Self::row_menu_items(v, self.tab, &self.selected, self.current),
+                items: Self::row_menu_items(v, self.tab, &self.selected),
             };
             ROW_MENU.with(|pending| *pending.borrow_mut() = Some(request));
         }
@@ -4436,7 +4637,6 @@ impl Ui {
         v: &View,
         tab: usize,
         selected_keys: &[String],
-        volume: i32,
     ) -> Vec<(String, Action, Vec<String>)> {
         let rows = entries(v, tab);
         use Action::*;
@@ -4457,12 +4657,12 @@ impl Ui {
         } else {
             "非アクティブ消音を OFF にする"
         };
-        let set_label = format!("手動音量 {volume}% を保存");
         let items: &[(&str, Action)] = if tab == 0 {
             &[
                 ("再計測", Measure),
                 ("対象に追加", Enable),
                 ("除外", Ignore),
+                (REFERENCE_LABEL, Reference),
                 (mute_label, Mute),
             ]
         } else {
@@ -4470,7 +4670,7 @@ impl Ui {
                 (enable_label, Enable),
                 ("再計測", Measure),
                 ("固定解除", Unlock),
-                (&set_label, Set),
+                (REFERENCE_LABEL, Reference),
                 (mute_label, Mute),
                 ("削除", Remove),
             ]
@@ -4582,7 +4782,7 @@ impl Ui {
             DestroyMenu(menu);
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             match id {
-                1 => self.show(),
+                1 => self.show_interactive(),
                 3 => self.action(Action::Bypass),
                 4 => self.action(Action::Exit),
                 5 => self.action(Action::Startup),
@@ -4656,6 +4856,17 @@ impl Ui {
                     rows.iter().map(|r| r.key.as_str()).collect();
                 let count = self.selected.len();
                 self.selected.retain(|k| keys.contains(k.as_str()));
+                // 直前のドラッグや連続キー操作より古い通知で表示を巻き戻さない。
+                if count == 1
+                    && self.selected.len() == 1
+                    && self.volume_drag.is_none()
+                    && v.slider_revision >= self.slider_display.revision
+                    && let Some(row) = rows
+                        .iter()
+                        .find(|r| r.key == self.selected[0] && r.actionable)
+                {
+                    self.current = row.volume;
+                }
                 if self.selected.len() != count {
                     self.current = selected_volume(
                         &rows,
@@ -4702,6 +4913,18 @@ impl Ui {
             self.action(Action::Exit);
             return;
         }
+        if let Some((1, _, value)) = self.drag {
+            if self.volume_drag != self.volume_targets() {
+                self.cancel_drag();
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            } else {
+                self.send_volume(value as i32, false);
+            }
+        }
         let text = update_state().0;
         if self.update_text != text {
             if !self.update_text.is_empty() {
@@ -4726,6 +4949,14 @@ impl Ui {
         if let Some(event) = dialogs::poll() {
             use dialogs::DialogResult::*;
             match event {
+                AudioScope(choice) => {
+                    if let Some(all) = choice {
+                        self.send(Command::SetAudioScope(all));
+                    }
+                    if let Some(next) = self.view.as_ref().and_then(after_scope) {
+                        self.open_setup(next);
+                    }
+                }
                 Level(n) => {
                     if let Some(n) = n {
                         self.set_slider(n);
@@ -4780,17 +5011,24 @@ impl Ui {
             && self.ready
             && !dialogs::active()
             && let Some(v) = self.view.as_ref()
+            && let Some(next) = interactive_setup(self.background, v, unsafe {
+                IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0
+            })
         {
             self.first = false;
-            if !self.background && v.armed {
-                if !v.settings.level_setup_completed {
-                    self.action(Action::Sample);
-                } else if !v.settings.tutorial_completed {
-                    self.action(Action::Guide);
-                }
-            }
+            self.open_setup(next);
+        }
+        if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
+            self.select_recent_audio(false);
         }
         self.meter();
+    }
+    fn open_setup(&mut self, setup: Setup) {
+        match setup {
+            Setup::Scope => dialogs::audio_scope(self.hwnd),
+            Setup::Level => self.action(Action::Sample),
+            Setup::Guide => self.action(Action::Guide),
+        }
     }
     fn meter(&mut self) {
         unsafe {
@@ -4850,13 +5088,13 @@ impl Ui {
                 };
                 let progress = measurement_progress(m);
                 format!(
-                    "GameVolumeKeeper  |  {title}  |  {}\n{progress}    目標 {:.1} LUFS",
+                    "SoundKeeper  |  {title}  |  {}\n{progress}    目標 {:.1} LUFS",
                     m.name.replace(['\r', '\n'], " "),
                     m.target_lufs
                 )
             });
             let message = feedback
-                .map(|(_, _, message, _)| format!("GameVolumeKeeper  |  再計測\n{message}"))
+                .map(|(_, _, message, _)| format!("SoundKeeper  |  再計測\n{message}"))
                 .or(measurement_message)
                 .unwrap_or_default();
             let state = (x, y, w, h, message);
@@ -4999,6 +5237,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if msg == WM_KEYDOWN && dialogs::route_guide_key(hwnd, wp, lp) {
             return 0;
         }
+        if msg == WM_HOTKEY && GetForegroundWindow() == hwnd && dialogs::guide_step().is_some() {
+            if local_hotkey(lp) == Some(VK_F1) {
+                dialogs::route_guide_key(hwnd, usize::from(VK_F1), 0);
+            }
+            return 0;
+        }
         if msg == WM_HOTKEY
             && let Some(key) = local_hotkey(lp)
         {
@@ -5064,7 +5308,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 match msg {
-                    WM_PAINT => paint_layout(hwnd, true, |c| ui.draw(c)),
+                    WM_PAINT => paint_layout(hwnd, canvas_dpi, |c| ui.draw(c)),
                     crate::accessibility::SELECT_MSG | crate::accessibility::FOCUS_MSG => {
                         ui.publish_tab_accessibility();
                         if let Ok(tab) = usize::try_from(lp)
@@ -5208,11 +5452,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     TRAY_MSG => match lp as u32 {
-                        WM_LBUTTONUP => ui.show(),
+                        WM_LBUTTONUP => ui.show_interactive(),
                         WM_RBUTTONUP => ui.menu(),
                         _ => {}
                     },
-                    SHOW_MSG => ui.show(),
+                    SHOW_MSG => ui.show_interactive(),
                     _ if msg == ui.taskbar_created && msg != 0 => {
                         ui.tray_icon(true);
                         if !ui.tray && IsWindowVisible(ui.hwnd) == 0 {
@@ -5297,7 +5541,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             && !dialogs::active()
                             && ui.tab == request.tab
                             && ui.selected == request.selected
-                            && ui.current == request.volume
                     }) else {
                         return;
                     };
@@ -5308,19 +5551,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let Some(view) = ui.view.as_ref().filter(|v| v.activated && v.armed) else {
                         return;
                     };
-                    if Ui::row_menu_items(view, request.tab, &request.selected, request.volume)
-                        != request.items
-                    {
+                    if Ui::row_menu_items(view, request.tab, &request.selected) != request.items {
                         return;
                     }
                     if let Some(latest) = ui.initial_view.as_ref()
                         && (!(latest.activated && latest.armed)
-                            || Ui::row_menu_items(
-                                latest,
-                                request.tab,
-                                &request.selected,
-                                request.volume,
-                            ) != request.items)
+                            || Ui::row_menu_items(latest, request.tab, &request.selected)
+                                != request.items)
                     {
                         return;
                     }
@@ -5696,9 +5933,11 @@ pub fn run(
             view: None,
             initial_view,
             apply_all_pressed: false,
-            volume_pressed: None,
+            volume_drag: None,
+            preview_sent: None,
             row_pressed: None,
             selected: vec![],
+            auto_selected: false,
             anchor: None,
             tab: 0,
             rule: [None, None],
@@ -5817,7 +6056,6 @@ mod tests {
                 point: POINT::default(),
                 tab: 1,
                 selected: vec!["game".into()],
-                volume: 80,
                 items: vec![],
             })
         });
@@ -5828,7 +6066,7 @@ mod tests {
         present_row_menu(
             |request| {
                 assert!(STATE.with(|cell| cell.try_borrow_mut().is_ok()));
-                assert_eq!(request.volume, 80);
+                assert_eq!(request.tab, 1);
                 present_row_menu(|_| panic!("nested menu"), |_, _| unreachable!());
                 None
             },
@@ -5855,9 +6093,11 @@ mod tests {
             view: Some(view),
             initial_view: None,
             apply_all_pressed: false,
-            volume_pressed: None,
+            volume_drag: None,
+            preview_sent: None,
             row_pressed: None,
             selected: vec!["session".into()],
+            auto_selected: false,
             anchor: None,
             tab: if rule { 2 } else { 0 },
             rule: [None, None],
@@ -5900,6 +6140,321 @@ mod tests {
             popup_trace: None,
         }
     }
+    #[test]
+    fn audible_selection_syncs_the_slider_scrolls_and_refreshes_on_open() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        ui.view.as_mut().unwrap().audible_sessions = vec!["orbit".into(), "night".into()];
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["orbit"]);
+        assert_eq!(ui.current, 58);
+        assert_eq!(ui.top, 2);
+        assert!(ui.auto_selected);
+        assert!(rx.try_recv().is_err());
+
+        ui.view.as_mut().unwrap().audible_sessions.swap(0, 1);
+        ui.select_recent_audio(false);
+        assert_eq!(ui.selected, ["orbit"]);
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["night"]);
+        assert_eq!(ui.current, 65);
+        ui.focus = Some(Action::Slider(1));
+        ui.key_arrow(VK_RIGHT);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SlideVolume { live: true, targets, volume, commit: Some(_) })
+                if targets[0].0 == "night" && percentage(volume) == 66
+        ));
+    }
+
+    #[test]
+    fn audible_selection_skips_exited_and_hidden_rows() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        let v = ui.view.as_mut().unwrap();
+        v.settings.hide_ignored = true;
+        v.settings.exclude_exes.push("orbit rally.exe".into());
+        v.audible_sessions = vec!["exited".into(), "orbit".into(), "night".into()];
+        ui.select_recent_audio(false);
+        assert_eq!(ui.selected, ["night"]);
+        assert_eq!(ui.current, 65);
+
+        ui.selected.clear();
+        ui.current = manual_default(0);
+        ui.view.as_mut().unwrap().audible_sessions.pop();
+        ui.select_recent_audio(false);
+        assert!(ui.selected.is_empty());
+        assert_eq!(ui.current, manual_default(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn audible_selection_preserves_manual_selection_and_slider_drag() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        ui.view.as_mut().unwrap().audible_sessions = vec!["session".into(), "night".into()];
+        ui.select_recent_audio(false);
+        ui.view.as_mut().unwrap().audible_sessions.swap(0, 1);
+        ui.drag = Some((1, RECT::default(), 27.));
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["session"]);
+        assert_eq!(ui.current, 42);
+        assert_eq!(ui.drag.unwrap().2, 27.);
+        ui.drag = None;
+
+        ui.displayed_rows = vec![(2, "orbit".into())];
+        ui.action(Action::Row(2));
+        assert!(!ui.auto_selected);
+        for opening in [false, true] {
+            ui.select_recent_audio(opening);
+            assert_eq!(ui.selected, ["orbit"]);
+            assert_eq!(ui.current, 58);
+        }
+        ui.selected.clear();
+        ui.drag = Some((1, RECT::default(), 35.));
+        ui.select_recent_audio(false);
+        assert!(ui.selected.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn branding_and_interactive_scope_gating() {
+        assert_eq!(TITLE, "SoundKeeper");
+        assert_eq!(MAIN_CLASS, "GameVolumeKeeper Rust");
+        assert_eq!(MODE_PROP, "GVK.Rust.LaunchMode");
+        assert_eq!(PENDING_MODE_PROP, "GVK.Rust.PendingLaunchMode");
+        let mut v = View {
+            activated: true,
+            armed: true,
+            ..Default::default()
+        };
+        for existing in [false, true] {
+            v.settings.level_setup_completed = existing;
+            v.settings.tutorial_completed = existing;
+            assert_eq!(interactive_setup(true, &v, true), None);
+            assert_eq!(interactive_setup(false, &v, false), None);
+            assert_eq!(interactive_setup(false, &v, true), Some(Setup::Scope));
+        }
+        v.settings.all_audio_apps_prompted = true;
+        assert_eq!(interactive_setup(false, &v, true), None);
+        v.settings.level_setup_completed = false;
+        assert_eq!(interactive_setup(false, &v, true), Some(Setup::Level));
+        v.armed = false;
+        assert_eq!(interactive_setup(false, &v, true), None);
+    }
+
+    fn sample_ui() -> (Ui, Receiver<Command>) {
+        let (_, rx) = crate::view_mailbox::mailbox();
+        let (tx, commands) = std::sync::mpsc::channel();
+        let mut v = View {
+            armed: true,
+            activated: true,
+            healthy: true,
+            ..Default::default()
+        };
+        v.settings.level_setup_completed = true;
+        v.can_undo_sessions.push("session".into());
+        v.can_undo.push(normalize_path(r"C:\Games\Sky Garden.exe"));
+        v.settings.game_dirs = vec![
+            r"C:\Games".into(),
+            r"D:\SteamLibrary\steamapps\common".into(),
+        ];
+        for (name, key, volume) in [
+            ("Sky Garden", "session", 0.42),
+            ("夜の冒険", "night", 0.65),
+            ("Orbit Rally", "orbit", 0.58),
+        ] {
+            let path = normalize_path(&format!(r"C:\Games\{name}.exe"));
+            v.settings.games.insert(
+                path.clone(),
+                crate::config::GameSettings {
+                    display_name: name.into(),
+                    fixed_volume: Some(volume),
+                    measured_lufs: Some(-24.8),
+                    ..Default::default()
+                },
+            );
+            v.sessions.push(crate::engine::SessionView {
+                identity_verified: true,
+                enabled: true,
+                active: true,
+                name: name.into(),
+                volume,
+                reference_lufs: Some(-24.8),
+                key: key.into(),
+                exe_path: path,
+                device: "スピーカー".into(),
+                ..Default::default()
+            });
+        }
+        let mut ui = test_ui(null_mut(), Action::Measure, rx, tx, v);
+        ui.current = 42;
+        ui.spec = "Ctrl+Alt+F11".into();
+        ui.key_registered = true;
+        (ui, commands)
+    }
+
+    #[test]
+    fn audio_scope_checkbox_supports_keyboard_and_owned_clicks() {
+        let (mut ui, rx) = sample_ui();
+        ui.tab = 2;
+        ui.focus = Some(Action::AllAudio);
+        ui.hits = vec![(rect(SCOPE_X, 0, SCOPE_WIDTH, CONTROL), Action::AllAudio)];
+        for current in [false, true] {
+            ui.view.as_mut().unwrap().settings.apply_to_all_audio_apps = current;
+            assert!(ui.row_press(Action::AllAudio).is_some());
+            assert!(ui.keyboard_help().contains(SCOPE_LABEL));
+            ui.key(u32::from(VK_SPACE), &mut None);
+            assert!(matches!(rx.try_recv(),Ok(Command::SetAudioScope(all)) if all!=current));
+        }
+    }
+
+    #[test]
+    fn slider_preview_throttles_and_commits_only_the_original_targets() {
+        let (mut ui, rx) = sample_ui();
+        ui.volume_drag = ui.volume_targets();
+        ui.drag = Some((1, rect(0, 0, 200, CONTROL), 42.));
+        ui.drag_at(100);
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SlideVolume {commit:None,volume,..}) if volume == 0.5)
+        );
+        ui.drag_at(112);
+        assert!(rx.try_recv().is_err());
+        ui.finish_drag(200, 0);
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SlideVolume {commit:Some(_),live:true,volume,..}) if volume == 1.)
+        );
+        assert_eq!(ui.current, 100);
+        ui.volume_drag = ui.volume_targets();
+        ui.send_volume(44, false);
+        ui.selected = vec!["night".into()];
+        ui.send_volume(88, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SlideVolume { commit: None, .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Command::CancelVolumeSlide(_))));
+        assert!(rx.try_recv().is_err());
+        ui.tab = 1;
+        ui.selected = vec![normalize_path(r"C:\Games\Sky Garden.exe")];
+        ui.focus = Some(Action::Slider(1));
+        for (vk, expected) in [
+            (VK_HOME, 0),
+            (VK_RIGHT, 1),
+            (VK_PRIOR, 11),
+            (VK_NEXT, 1),
+            (VK_END, 100),
+            (VK_DOWN, 99),
+        ] {
+            ui.key_arrow(vk);
+            assert_eq!(ui.current, expected);
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::SlideVolume {commit:Some(_),live:false,volume,..}) if percentage(volume)==ui.current)
+            );
+        }
+    }
+
+    #[test]
+    fn soundkeeper_previews_and_guide_targets() {
+        let (mut ui, _rx) = sample_ui();
+        for (tab, name) in ["main", "games", "rules"].into_iter().enumerate() {
+            ui.tab = tab;
+            if tab == 1 {
+                ui.selected = vec![normalize_path(r"C:\Games\Sky Garden.exe")];
+            }
+            if tab == 2 {
+                ui.selected.clear();
+            }
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, 96, |c| {
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    c.theme.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let hit = |action| {
+                    ui.hits
+                        .iter()
+                        .find(|(_, a)| *a == action)
+                        .unwrap_or_else(|| panic!("{tab} {action:?}"))
+                        .0
+                };
+                let targets = guide_targets(c.width, c.height);
+                let check = |actual: RECT, expected: RECT| {
+                    assert_eq!(
+                        (actual.left, actual.top, actual.right, actual.bottom),
+                        (expected.left, expected.top, expected.right, expected.bottom)
+                    );
+                };
+                if tab != 2 {
+                    assert_eq!(REFERENCE_LABEL, "目標基準に設定");
+                    let items = Ui::row_menu_items(ui.view.as_ref().unwrap(), tab, &ui.selected);
+                    assert!(items.iter().any(|(s, _, _)| s == REFERENCE_LABEL));
+                    assert!(
+                        !items
+                            .iter()
+                            .any(|(s, _, _)| s.contains("保存") || s == "固定")
+                    );
+                    assert_eq!(
+                        hit(Action::Undo).left - hit(Action::Slider(1)).right,
+                        52 + 2 * ACTION_GAP
+                    );
+                }
+                if tab == 0 {
+                    check(targets[1], hit(Action::Measure));
+                    check(
+                        guide_extra_target(1, c.width).unwrap(),
+                        hit(Action::Bind(0)),
+                    );
+                    check(targets[2], hit(Action::Mute));
+                } else if tab == 2 {
+                    check(targets[4], hit(Action::AddDir));
+                    check(targets[5], hit(Action::AllAudio));
+                }
+                save_preview(c, name);
+                if tab != 1 {
+                    let step = if tab == 0 { 1 } else { 5 };
+                    dialogs::preview_guide(
+                        c,
+                        step,
+                        targets[step],
+                        guide_extra_target(step, c.width),
+                    );
+                }
+            });
+        }
+        dialogs::preview_scope();
+    }
+
+    #[test]
+    fn step_four_highlights_the_running_apps_list_at_each_dpi() {
+        let (mut ui, _rx) = sample_ui();
+        for dpi in [96, 120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    c.theme.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let target = guide_targets(c.width, c.height)[dialogs::RUNNING_APPS_STEP];
+                let rows: Vec<_> = ui
+                    .hits
+                    .iter()
+                    .filter_map(|(r, action)| matches!(action, Action::Row(_)).then_some(*r))
+                    .collect();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(scaled(target.top + ROW, dpi), rows[0].top);
+                assert!(rows.iter().all(|r| {
+                    r.left == scaled(target.left, dpi)
+                        && r.right == scaled(target.right - SCROLL_WIDTH, dpi)
+                        && r.bottom <= scaled(target.bottom, dpi)
+                }));
+                dialogs::preview_guide(c, dialogs::RUNNING_APPS_STEP, target, None);
+            });
+        }
+    }
+
     #[test]
     fn rtnc_gdi_dock_tab_well_and_selection_pixels_follow_tokens() {
         let (_, rx) = crate::view_mailbox::mailbox();
@@ -6323,8 +6878,8 @@ mod tests {
                     "closing during a drag must not commit a changed target"
                 );
                 ui.drag = Some((1, rect(0, 0, 100, 20), 10.));
-                ui.hits = vec![(rect(0, 0, 50, 50), Action::Set)];
-                ui.set_focus(Some(Action::Set));
+                ui.hits = vec![(rect(0, 0, 50, 50), Action::Slider(1))];
+                ui.set_focus(Some(Action::Slider(1)));
                 ui.key(u32::from(VK_RETURN), &mut None);
                 assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
                 ui.hits = vec![(rect(0, 0, 50, 50), Action::Slider(0))];
@@ -6552,34 +7107,16 @@ mod tests {
 
     #[test]
     fn pointer_owned_actions_do_not_dispatch_twice() {
-        for action in [Action::All, Action::Set] {
-            for released_inside in [false, true] {
-                let mut all = action == Action::All;
-                let mut volume = (action == Action::Set).then(|| VolumePress {
-                    tab: 1,
-                    value: 50,
-                    targets: vec![("game".into(), "path".into())],
-                });
-                let keyboard = keyboard_activation_allowed(action, all, volume.is_some());
-                let hit = released_inside.then_some(action);
-                let pointer = if all {
-                    finish_apply_all_press(&mut all, true, hit)
-                } else {
-                    let current = volume.as_ref().map(|p| VolumePress {
-                        tab: p.tab,
-                        value: p.value,
-                        targets: p.targets.clone(),
-                    });
-                    finish_volume_press(&mut volume, true, hit, current)
-                };
-                assert_eq!(
-                    u8::from(keyboard) + u8::from(pointer),
-                    u8::from(released_inside)
-                );
-                assert!(keyboard_activation_allowed(action, false, false));
-            }
+        for released_inside in [false, true] {
+            let mut all = true;
+            assert!(!keyboard_activation_allowed(Action::All, all));
+            assert_eq!(
+                finish_apply_all_press(&mut all, true, released_inside.then_some(Action::All)),
+                released_inside
+            );
+            assert!(keyboard_activation_allowed(Action::All, all));
         }
-        assert!(keyboard_activation_allowed(Action::Tab(1), true, true));
+        assert!(keyboard_activation_allowed(Action::Tab(1), true));
     }
 
     #[test]
@@ -6612,7 +7149,7 @@ mod tests {
                 (false, Some(action), Some(press()), None),
                 (true, Some(action), Some(reverse), None),
                 (true, None, Some(press()), None),
-                (true, Some(Action::Set), Some(press()), None),
+                (true, Some(Action::Slider(1)), Some(press()), None),
                 (true, Some(action), None, None),
                 (true, Some(action), Some(other_tab), None),
                 (true, Some(action), Some(other_selection), None),
@@ -6706,7 +7243,7 @@ mod tests {
             Action::Ignore,
             Action::Mute,
             Action::Measure,
-            Action::Set,
+            Action::Slider(1),
             Action::Undo,
             Action::Reference,
         ] {
@@ -6849,60 +7386,6 @@ mod tests {
         assert_eq!(wheel_rows(&mut lists[2], 30), 0);
         assert_eq!(lists, [0; 4]);
         assert_eq!(wheel_rows(&mut lists[2], -240), 6);
-    }
-
-    #[test]
-    fn volume_press_requires_same_target_value_and_captured_release() {
-        let snapshot = || VolumePress {
-            tab: 0,
-            value: 25,
-            targets: vec![("session".into(), "game".into())],
-        };
-        let check = |captured, hit, current, expected| {
-            let mut pending = Some(snapshot());
-            assert_eq!(
-                finish_volume_press(&mut pending, captured, hit, current),
-                expected
-            );
-            assert!(pending.is_none());
-            assert!(!finish_volume_press(
-                &mut pending,
-                true,
-                Some(Action::Set),
-                Some(snapshot())
-            ));
-        };
-        check(true, Some(Action::Set), Some(snapshot()), true);
-        check(false, Some(Action::Set), Some(snapshot()), false);
-        check(true, None, Some(snapshot()), false);
-        check(true, Some(Action::Set), None, false);
-        check(
-            true,
-            Some(Action::Set),
-            Some(VolumePress {
-                value: 50,
-                ..snapshot()
-            }),
-            false,
-        );
-        check(
-            true,
-            Some(Action::Set),
-            Some(VolumePress {
-                tab: 1,
-                ..snapshot()
-            }),
-            false,
-        );
-        check(
-            true,
-            Some(Action::Set),
-            Some(VolumePress {
-                targets: vec![("replacement".into(), "game".into())],
-                ..snapshot()
-            }),
-            false,
-        );
     }
 
     #[test]
@@ -7212,11 +7695,11 @@ mod tests {
     fn reference_and_enable_help_describe_each_tab() {
         assert_eq!(
             tip(Action::Reference, true),
-            "選択した操作可能な再生セッションのうち、一覧で先頭の 1 件の計測値と現在音量を使って、全体の目標音量を設定します。"
+            "「目標基準に設定」は、選んだ再生セッションの計測値と現在音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
         );
         assert_eq!(
             tip(Action::Reference, false),
-            "選択した操作可能なゲームのうち、一覧で先頭の 1 件の計測値と記憶音量を使って、全体の目標音量を設定します。"
+            "「目標基準に設定」は、選んだゲームの計測値と記憶音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
         );
         assert_eq!(
             tip(Action::Enable, true),
@@ -7265,25 +7748,23 @@ mod tests {
             .find(|row| row.key == "first")
             .expect("first device");
         assert!(
-            matches!(selected_row_command(&v, true, second, Action::Measure, 0.), Some(Command::RemeasureSession(key)) if key == "second")
+            matches!(selected_row_command(&v, true, second, Action::Measure), Some(Command::RemeasureSession(key)) if key == "second")
         );
         assert!(
-            matches!(selected_row_command(&v, true, second, Action::Reference, 0.), Some(Command::TargetFromSession(key)) if key == "second")
+            matches!(selected_row_command(&v, true, second, Action::Reference), Some(Command::TargetFromSession(key)) if key == "second")
         );
         assert!(
-            matches!(selected_row_command(&v, true, second, Action::Undo, 0.), Some(Command::UndoSession(key)) if key == "second")
+            matches!(selected_row_command(&v, true, second, Action::Undo), Some(Command::UndoSession(key)) if key == "second")
         );
-        assert!(selected_row_command(&v, true, first, Action::Undo, 0.).is_none());
+        assert!(selected_row_command(&v, true, first, Action::Undo).is_none());
+        assert!(row_eligible(&v, true, second, Action::Slider(1)));
         assert!(
-            matches!(selected_row_command(&v, true, second, Action::Set, 0.25), Some(Command::SetSessionVolume(key, value)) if key == "second" && value == 0.25)
-        );
-        assert!(
-            matches!(selected_row_command(&v, false, second, Action::Measure, 0.), Some(Command::Remeasure(p)) if p == path)
+            matches!(selected_row_command(&v, false, second, Action::Measure), Some(Command::Remeasure(p)) if p == path)
         );
         v.sessions[1].active = false;
         v.sessions[1].remeasure_block = Some("再計測できる対象ゲームの音声がありません");
-        assert!(selected_row_command(&v, true, second, Action::Measure, 0.).is_none());
-        assert!(selected_row_command(&v, false, second, Action::Measure, 0.).is_some());
+        assert!(selected_row_command(&v, true, second, Action::Measure).is_none());
+        assert!(selected_row_command(&v, false, second, Action::Measure).is_some());
         v.sessions[0].enabled = false;
         let in_display_order = entries(&v, 0);
         let selected = ["first", "second"];
@@ -7419,7 +7900,7 @@ mod tests {
             .filter(|r| row_eligible(&v, true, r, Action::Mute));
         assert!(!toggle_on(eligible, |r| r.mute));
         assert!(!row_eligible(&v, true, &unregistered, Action::Mute));
-        assert!(!row_eligible(&v, true, &unregistered, Action::Set));
+        assert!(!row_eligible(&v, true, &unregistered, Action::Slider(1)));
         assert!(row_eligible(&v, true, &unregistered, Action::Enable));
     }
 
@@ -7440,15 +7921,15 @@ mod tests {
         v.settings.exclude_exes.push(excluded.path.clone());
         let rows = [&enabled, &disabled, &excluded];
         assert_eq!(
-            selection_eligibility(&v, false, Action::Set, rows.into_iter()),
+            selection_eligibility(&v, false, Action::Slider(1), rows.into_iter()),
             (1, 3)
         );
         assert_eq!(partial_label("save", 1, 3), "save 1/3");
-        assert!(selected_row_command(&v, false, &enabled, Action::Set, 0.5).is_some());
-        assert!(selected_row_command(&v, false, &disabled, Action::Set, 0.5).is_none());
-        assert!(selected_row_command(&v, false, &excluded, Action::Set, 0.5).is_none());
+        assert!(row_eligible(&v, false, &enabled, Action::Slider(1)));
+        assert!(!row_eligible(&v, false, &disabled, Action::Slider(1)));
+        assert!(!row_eligible(&v, false, &excluded, Action::Slider(1)));
         v.bypass = true;
-        assert!(selected_row_command(&v, false, &enabled, Action::Set, 0.5).is_none());
+        assert!(!row_eligible(&v, false, &enabled, Action::Slider(1)));
     }
 
     #[test]
@@ -7672,7 +8153,14 @@ mod tests {
     #[test]
     fn tab_switch_drops_old_page_focus_but_keeps_common_and_explicit_tab_focus() {
         use Action::*;
-        for old in [Rule(0, 0), Rule(1, 0), Row(0), Slider(1), DelIgnore, Set] {
+        for old in [
+            Rule(0, 0),
+            Rule(1, 0),
+            Row(0),
+            Slider(1),
+            DelIgnore,
+            AllAudio,
+        ] {
             assert_eq!(tab_focus_after_switch(Some(old), 0), Some(Tab(0)));
         }
         for old in [None, Some(Tips), Some(Slider(0)), Some(Tab(1))] {

@@ -6,7 +6,7 @@ use crate::{
         global::{radius, space as sp},
     },
     preview::{MAX_AUDITION_LUFS, Playback, Preview},
-    ui::{Canvas, apply_window_theme, paint, scaled as scale},
+    ui::{Canvas, apply_window_theme, apps_list_anchor, paint_at_dpi, scaled as scale},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -23,29 +23,50 @@ use windows_sys::Win32::{
 const SLIDER_LEFT: i32 = PAD + comp::THUMB / 2;
 const SLIDER_SPAN: i32 = WIDTH - 2 * SLIDER_LEFT;
 
-const GUIDE_STEPS: usize = 4;
+const GUIDE_STEPS: usize = 6;
+pub(crate) const RUNNING_APPS_STEP: usize = 3;
+const LIST_GUIDE_GAP: i32 = sp::S;
+
+fn guide_footer_y(step: usize) -> i32 {
+    if step == RUNNING_APPS_STEP {
+        GUIDE_Y - 2 * crate::design_tokens::global::typography::BODY_1.line
+    } else {
+        GUIDE_Y
+    }
+}
+
+fn guide_height(step: usize) -> i32 {
+    GUIDE_H - GUIDE_Y + guide_footer_y(step)
+}
+const SCOPE_TITLE: &str = "音量を調整する対象を選択";
+const SCOPE_BODY: &str = "ゲーム以外のアプリも自動で音量を調整しますか？\n除外設定が優先されます。\n「対象フォルダ・除外設定」でいつでも変更できます。";
 const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
     "ゲーム音を再計測する",
     "裏画面のゲームだけ消音する",
+    "起動中の音声アプリを操作する",
     "自動検出されないゲームを追加する",
+    "ゲーム以外の音量も調整する",
 ];
 
 fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
     let remeasure = if remeasure.is_empty() {
-        String::new()
+        "右上の再計測ホットキー欄でショートカットを登録できます。".into()
     } else {
-        format!("{remeasure} なら操作中の対象ゲームを再計測できます。")
+        format!("右上の再計測ホットキー {remeasure} なら操作中の対象ゲームを再計測できます。")
     };
     [
     "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。初回は音が鳴っている時間を既定で60秒計測します。「基本設定」で変更できます。計測中は一時的に音量を下げることがあり、下げる前の音量が上限です。記憶後は音の大小に応じて調整し続けません。".into(),
     format!("一覧の「再計測」は音量を計算し直し、初回と同じ有音時間を使い、音量を少しずつ調整します。以前より上がることもあります。戦闘など大きな音が出る場面を再生してください。完了までは記憶音量や手動固定を維持します。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
+    "「起動中の音声アプリ」でアプリを選びます。右クリックからも「再計測」や「目標基準に設定」を選べます。手動音量はスライダーで調整すると、選択中の再生セッションだけに反映されます。".into(),
     "自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。".into(),
+    "「すべての音声アプリにも適用」をオンにすると、フォルダの場所に関係なく音量を調整します。除外設定は常に優先されます。ゲームだけに戻すときはチェックを外します。".into(),
     ]
 }
 
 pub enum DialogResult {
+    AudioScope(Option<bool>),
     // None means defer; only a confirmed value completes initial setup.
     Level(Option<f64>),
     Tutorial,
@@ -97,6 +118,7 @@ impl LevelTarget {
 }
 
 enum Page {
+    AudioScope,
     Level {
         target: LevelTarget,
         preview: Preview,
@@ -123,7 +145,7 @@ struct Window {
     focus: usize,
     pressed: Option<usize>,
     hover: Option<usize>,
-    balloon: Cell<Option<(i32, i32, bool)>>,
+    balloon: Cell<Option<(i32, i32, i32, bool)>>,
 }
 type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
@@ -131,6 +153,117 @@ thread_local! {
     static RESULT:RefCell<Option<DialogResult>>=const{RefCell::new(None)};
     static ANCHORS:Cell<[RECT;GUIDE_STEPS]>=Cell::new([RECT::default();GUIDE_STEPS]);
     static PICKER:RefCell<Option<Picker>>=const{RefCell::new(None)};
+}
+
+const GUIDE_TIMER: usize = 2;
+#[derive(Clone, Copy)]
+struct Motion {
+    started: std::time::Instant,
+    final_burst: bool,
+}
+impl Motion {
+    fn elapsed(self) -> u32 {
+        self.started.elapsed().as_millis().min(2000) as u32
+    }
+    fn finished(self) -> bool {
+        self.elapsed() >= if self.final_burst { 720 } else { 1500 }
+    }
+}
+
+thread_local! {
+    static MOTION: Cell<Option<Motion>> = const { Cell::new(None) };
+    static GUIDE_HELP: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static AUDITION_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+fn completing() -> bool {
+    MOTION.get().is_some_and(|m| m.final_burst)
+}
+fn stop_motion(hwnd: HWND) {
+    if MOTION.take().is_some() && !hwnd.is_null() {
+        unsafe {
+            KillTimer(hwnd, GUIDE_TIMER);
+        }
+    }
+}
+
+fn start_motion(hwnd: HWND, parent: HWND, final_burst: bool) -> bool {
+    stop_motion(hwnd);
+    GUIDE_HELP.set(false);
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        InvalidateRect(parent, null(), 0);
+    }
+    if crate::accessibility::high_contrast()
+        || unsafe { SetTimer(hwnd, GUIDE_TIMER, 32, None) } == 0
+    {
+        return false;
+    }
+    MOTION.set(Some(Motion {
+        started: std::time::Instant::now(),
+        final_burst,
+    }));
+    true
+}
+
+fn pulse() -> i32 {
+    MOTION.get().map_or(0, |m| {
+        ((m.elapsed() as i32 % 750 - 375).abs() * 3 / 375).min(2)
+    })
+}
+
+// 親画面のバックバッファに直接描き、入力を遮る別ウィンドウは作らない。
+pub fn highlight(c: &Canvas, r: RECT) {
+    let frame = |n| {
+        c.area(
+            r.left - n,
+            r.top - n,
+            r.right - r.left + n * 2,
+            r.bottom - r.top + n * 2,
+        )
+    };
+    if crate::accessibility::high_contrast() {
+        c.focus(frame(sp::XS), comp::CONTROL_RADIUS);
+        return;
+    }
+    let outer = sp::XS + pulse();
+    unsafe {
+        let old = SelectObject(c.dc, GetStockObject(DC_BRUSH));
+        let color = GetDCBrushColor(c.dc);
+        let mut bounds = frame(0);
+        for n in 1..=scale(outer, c.dpi) {
+            bounds.left -= 1;
+            bounds.right += 1;
+            bounds.top -= 1;
+            bounds.bottom += 1;
+            let brush = GetStockObject(DC_BRUSH);
+            SetDCBrushColor(
+                c.dc,
+                match (n * 96 + c.dpi - 1) / c.dpi {
+                    1 | 2 => NEON[0],
+                    3 => NEON[4],
+                    _ => GLOW,
+                },
+            );
+            FrameRect(c.dc, &bounds, brush);
+        }
+        SetDCBrushColor(c.dc, color);
+        SelectObject(c.dc, old);
+    }
+    for x in [r.left - outer, r.right + outer - sp::L] {
+        for y in [r.top - outer, r.bottom + outer - sp::XXS] {
+            c.fill(c.area(x, y, sp::L, sp::XXS), NEON[3], radius::SMALL);
+            let left = if x < r.left { x } else { x + sp::L - sp::XXS };
+            let top = if y < r.top { y } else { y - sp::S };
+            c.fill(
+                c.area(left, top, sp::XXS, sp::M_NUDGE),
+                NEON[3],
+                radius::SMALL,
+            );
+        }
+    }
 }
 
 pub fn poll() -> Option<DialogResult> {
@@ -177,7 +310,6 @@ pub fn route_guide_key(parent: HWND, key: WPARAM, flags: LPARAM) -> bool {
     });
     if let Some(guide) = guide {
         unsafe {
-            SetFocus(guide);
             SendMessageW(guide, WM_KEYDOWN, key, flags);
         }
         true
@@ -185,6 +317,10 @@ pub fn route_guide_key(parent: HWND, key: WPARAM, flags: LPARAM) -> bool {
         false
     }
 }
+pub fn audio_scope(parent: HWND) {
+    open(parent, crate::ui::TITLE, CLOSE_HEIGHT, Page::AudioScope);
+}
+
 pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
     open(
         parent,
@@ -220,7 +356,7 @@ pub fn confirm_close(
 ) {
     open(
         parent,
-        "GameVolumeKeeper",
+        crate::ui::TITLE,
         CLOSE_HEIGHT,
         Page::Close {
             armed,
@@ -241,15 +377,18 @@ fn close_behavior(armed: bool) -> &'static str {
 
 fn guide_tab(step: usize) -> Option<usize> {
     match step {
-        0..=2 => Some(0),
-        3 => Some(2),
+        0..=3 => Some(0),
+        4..=5 => Some(2),
         _ => None,
     }
 }
 
 pub fn tutorial_tab() -> Option<usize> {
+    guide_step().and_then(guide_tab)
+}
+pub fn guide_step() -> Option<usize> {
     WINDOW.with(|w| match &w.try_borrow().ok()?.as_ref()?.page {
-        Page::Guide { step, .. } => guide_tab(*step),
+        Page::Guide { step, .. } => Some(*step),
         _ => None,
     })
 }
@@ -286,6 +425,62 @@ fn placement(target: RECT, bounds: RECT, w: i32, h: i32, edge: i32) -> (i32, i32
     );
     (x, y, clamp_pos(mid - x, edge, w - edge), below)
 }
+
+fn guide_placement(step: usize, target: RECT, bounds: RECT, dpi: i32) -> (i32, i32, i32, bool) {
+    let w = scale(GUIDE_W, dpi);
+    let h = scale(guide_height(step) + TAIL, dpi);
+    let edge = scale(TAIL, dpi) + scale(comp::CARD_RADIUS, dpi);
+    if step == RUNNING_APPS_STEP {
+        // 一覧の上に収め、下向きの矢印と発光枠の間に余白を取る。
+        let mid = target.left + (target.right - target.left) / 2;
+        let x = clamp_pos(mid - w / 2, bounds.left, bounds.right - w);
+        let y = clamp_pos(
+            target.top - scale(LIST_GUIDE_GAP, dpi) - h,
+            bounds.top,
+            bounds.bottom - h,
+        );
+        (x, y, clamp_pos(mid - x, edge, w - edge), false)
+    } else {
+        placement(target, bounds, w, h, edge)
+    }
+}
+
+// 呼び出し元が所有権をウィンドウに渡すか、描画後に解放する。
+fn guide_region(step: usize, dpi: i32, tip: i32, below: bool) -> HRGN {
+    let w = scale(GUIDE_W, dpi);
+    let h = scale(guide_height(step) + TAIL, dpi);
+    let tail = scale(TAIL, dpi);
+    let (top, bottom, base, point) = if below {
+        (tail, h, tail + 1, 0)
+    } else {
+        (0, h - tail, h - tail - 1, h)
+    };
+    let diameter = scale(2 * comp::CARD_RADIUS, dpi);
+    let corners = [
+        POINT {
+            x: tip - tail,
+            y: base,
+        },
+        POINT { x: tip, y: point },
+        POINT {
+            x: tip + tail,
+            y: base,
+        },
+    ];
+    unsafe {
+        let region = CreateRoundRectRgn(0, top, w + 1, bottom + 1, diameter, diameter);
+        if region.is_null() {
+            return region;
+        }
+        let arrow = CreatePolygonRgn(corners.as_ptr(), 3, WINDING);
+        if !arrow.is_null() {
+            CombineRgn(region, region, arrow, RGN_OR);
+            DeleteObject(arrow);
+        }
+        region
+    }
+}
+
 fn work_area(monitor: HMONITOR) -> RECT {
     unsafe {
         let mut info = MONITORINFO {
@@ -326,7 +521,11 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
         } else {
             WS_POPUP | WS_CAPTION | WS_SYSMENU
         };
-        let ex = if guide { WS_EX_TOOLWINDOW } else { 0 };
+        let ex = if guide {
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        } else {
+            0
+        };
         let mut rect = RECT {
             right: scale(if guide { GUIDE_W } else { WIDTH }, dpi as i32),
             bottom: scale(height, dpi as i32),
@@ -370,11 +569,14 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
         };
         window.move_guide();
         WINDOW.with_borrow_mut(|w| *w = Some(window));
-        if !guide {
+        if guide {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            start_motion(hwnd, parent, false);
+        } else {
             EnableWindow(parent, 0);
+            ShowWindow(hwnd, SW_SHOW);
+            SetFocus(hwnd);
         }
-        ShowWindow(hwnd, SW_SHOW);
-        SetFocus(hwnd);
     }
 }
 
@@ -401,7 +603,7 @@ fn body(c: &Canvas, text: &str) {
     );
 }
 
-fn description(c: &Canvas, text: &str, mut rect: RECT, color: u32) {
+fn description(c: &Canvas, text: &str, mut rect: RECT, color: u32) -> i32 {
     unsafe {
         let old = SelectObject(c.dc, c.body);
         let text = wide(text);
@@ -417,8 +619,9 @@ fn description(c: &Canvas, text: &str, mut rect: RECT, color: u32) {
             assert!(fits(), "{} dpi で本文が収まりません", c.dpi);
         }
         SetTextColor(c.dc, color);
-        DrawTextW(c.dc, text.as_ptr(), -1, &mut rect, flags);
+        let height = DrawTextW(c.dc, text.as_ptr(), -1, &mut rect, flags);
         SelectObject(c.dc, old);
+        (height * 96 + c.dpi - 1) / c.dpi
     }
 }
 
@@ -456,7 +659,7 @@ impl Window {
                 ),
             ],
             Page::Guide { step, .. } => {
-                let y = GUIDE_Y + self.guide_offset();
+                let y = guide_footer_y(*step) + self.guide_offset();
                 let width = 80;
                 let next = GUIDE_W - PAD - width;
                 let skip = next - BUTTON_GAP - width;
@@ -479,6 +682,16 @@ impl Window {
                 }
                 buttons
             }
+            Page::AudioScope => vec![
+                (PAD, CLOSE_Y, 196, "ゲームのみ（このまま）", Kind::Primary),
+                (
+                    PAD + 196 + BUTTON_GAP,
+                    CLOSE_Y,
+                    BODY_WIDTH - 196 - BUTTON_GAP,
+                    "すべての音声アプリにも適用",
+                    Kind::Secondary,
+                ),
+            ],
             Page::Close { .. } => vec![
                 (PAD, CLOSE_Y, 136, "トレイに最小化", Kind::Primary),
                 (
@@ -515,7 +728,7 @@ impl Window {
         })
     }
     fn guide_offset(&self) -> i32 {
-        if self.balloon.get().is_some_and(|(_, _, below)| below) {
+        if self.balloon.get().is_some_and(|(_, _, _, below)| below) {
             TAIL
         } else {
             0
@@ -531,33 +744,50 @@ impl Window {
             return;
         }
         unsafe {
-            let dpi = GetDpiForWindow(self.parent).max(96) as i32;
+            let monitor_dpi = GetDpiForWindow(self.parent).max(96) as i32;
             let mut origin = POINT::default();
             ClientToScreen(self.parent, &mut origin);
             if IsIconic(self.parent) != 0 {
                 return;
             }
-            let s = |n: i32| scale(n.abs(), dpi) * n.signum();
-            let target = RECT {
-                left: origin.x + s(anchor.left),
-                right: origin.x + s(anchor.right),
-                top: origin.y + s(anchor.top),
-                bottom: origin.y + s(anchor.bottom),
-            };
-            let w = s(GUIDE_W);
-            let h = s(GUIDE_H + TAIL);
-            let tail = s(TAIL);
-            let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
-            let mut owner = RECT::default();
-            if GetWindowRect(self.parent, &mut owner) != 0 {
-                let top = bounds.top.max(owner.top);
-                let bottom = bounds.bottom.min(owner.bottom);
-                if (target.top - top).max(bottom - target.bottom) >= h {
-                    bounds.top = top;
-                    bounds.bottom = bottom;
+            let mut client = RECT::default();
+            let (mut target, dpi) = if *step == RUNNING_APPS_STEP {
+                if GetClientRect(self.parent, &mut client) == 0 {
+                    return;
                 }
-            }
-            let (x, y, tip, below) = placement(target, bounds, w, h, tail + s(comp::CARD_RADIUS));
+                apps_list_anchor(client.right, client.bottom, monitor_dpi)
+            } else {
+                let s = |n: i32| scale(n.abs(), monitor_dpi) * n.signum();
+                (
+                    RECT {
+                        left: s(anchor.left),
+                        right: s(anchor.right),
+                        top: s(anchor.top),
+                        bottom: s(anchor.bottom),
+                    },
+                    monitor_dpi,
+                )
+            };
+            OffsetRect(&mut target, origin.x, origin.y);
+            let w = scale(GUIDE_W, dpi);
+            let h = scale(guide_height(*step) + TAIL, dpi);
+            let mut owner = RECT::default();
+            let bounds = if *step == RUNNING_APPS_STEP {
+                OffsetRect(&mut client, origin.x, origin.y);
+                client
+            } else {
+                let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
+                if GetWindowRect(self.parent, &mut owner) != 0 {
+                    let top = bounds.top.max(owner.top);
+                    let bottom = bounds.bottom.min(owner.bottom);
+                    if (target.top - top).max(bottom - target.bottom) >= h {
+                        bounds.top = top;
+                        bounds.bottom = bottom;
+                    }
+                }
+                bounds
+            };
+            let (x, y, tip, below) = guide_placement(*step, target, bounds, dpi);
             let mut r = RECT::default();
             GetWindowRect(self.hwnd, &mut r);
             if r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h {
@@ -571,39 +801,174 @@ impl Window {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
-            if self.balloon.get() != Some((dpi, tip, below)) {
-                let (body_top, body_bottom, base, point) = if below {
-                    (tail, h, tail + 1, 0)
-                } else {
-                    (0, h - tail, h - tail - 1, h)
-                };
-                let diameter = s(2 * comp::CARD_RADIUS);
-                let region =
-                    CreateRoundRectRgn(0, body_top, w + 1, body_bottom + 1, diameter, diameter);
-                let corners = [
-                    POINT {
-                        x: tip - tail,
-                        y: base,
-                    },
-                    POINT { x: tip, y: point },
-                    POINT {
-                        x: tip + tail,
-                        y: base,
-                    },
-                ];
-                let arrow = CreatePolygonRgn(corners.as_ptr(), 3, WINDING);
-                let applied = !region.is_null()
-                    && !arrow.is_null()
-                    && CombineRgn(region, region, arrow, RGN_OR) != 0
-                    && SetWindowRgn(self.hwnd, region, 1) != 0;
-                if !arrow.is_null() {
-                    DeleteObject(arrow);
-                }
+            if self.balloon.get() != Some((h, dpi, tip, below)) {
+                let region = guide_region(*step, dpi, tip, below);
+                let applied = !region.is_null() && SetWindowRgn(self.hwnd, region, 1) != 0;
                 if applied {
-                    self.balloon.set(Some((dpi, tip, below)));
+                    self.balloon.set(Some((h, dpi, tip, below)));
                     InvalidateRect(self.hwnd, null(), 0);
                 } else if !region.is_null() {
                     DeleteObject(region);
+                }
+            }
+        }
+    }
+
+    fn draw_guide(&self, c: &Canvas, step: usize, body: &str) {
+        let y = self.guide_offset();
+        let w = GUIDE_W - 2 * PAD;
+        let footer = guide_footer_y(step);
+        let height = guide_height(step);
+        let hc = crate::accessibility::high_contrast();
+        let t = c.theme;
+        let (bg, text, accent, header, track) = if hc {
+            (
+                t.neutral_background_1,
+                t.text,
+                t.text,
+                t.neutral_background_1,
+                t.border,
+            )
+        } else {
+            (
+                INK,
+                crate::design_tokens::global::color::WHITE,
+                NEON[step],
+                HEADLINE,
+                GLOW,
+            )
+        };
+        c.fill(c.area(0, 0, GUIDE_W, height + TAIL), accent, radius::NONE);
+        let layer = |n, color| {
+            c.fill(
+                c.area(n, y + n, GUIDE_W - 2 * n, height - 2 * n),
+                color,
+                comp::CARD_RADIUS,
+            )
+        };
+        layer(sp::XXS, track);
+        layer(if hc { sp::XXS } else { sp::XS + pulse() }, bg);
+        if !hc {
+            let n = sp::S - pulse();
+            c.fill(
+                c.area(n, y + n, GUIDE_W - 2 * n, 76 + 2 * pulse()),
+                GLOW,
+                comp::CARD_RADIUS,
+            );
+        }
+        c.fill(
+            c.area(sp::S, y + sp::S, GUIDE_W - 2 * sp::S, 76),
+            header,
+            comp::CARD_RADIUS,
+        );
+        c.fill(
+            c.area(PAD, y + sp::L, 104, sp::XXL),
+            accent,
+            radius::pill(sp::XXL),
+        );
+        c.label(
+            c.area(PAD, y + sp::L, 104, sp::XXL),
+            &format!("STEP {} / {GUIDE_STEPS}", step + 1),
+            bg,
+            true,
+            true,
+        );
+        let elapsed = MOTION.get().map_or(2000, Motion::elapsed);
+        for (i, color) in NEON.iter().enumerate() {
+            let x = PAD + 120 + i as i32 * 48;
+            c.fill(c.area(x, y + sp::XXL, 40, sp::S), track, radius::MEDIUM);
+            if i <= step {
+                let extent = if i == step && !hc && !completing() {
+                    (elapsed / 8).clamp(2, 40) as i32
+                } else {
+                    40
+                };
+                c.fill(
+                    c.area(x, y + sp::XXL, extent, sp::S),
+                    if hc { text } else { *color },
+                    radius::MEDIUM,
+                );
+            }
+        }
+        c.text_with(
+            c.area(PAD, y + 44, w, CONTROL),
+            TITLES[step],
+            text,
+            c.title,
+            false,
+        );
+        let help = format!(
+            "{}\nTab / Shift+Tab で項目を移動、Enter / Space で実行します。Esc で終了、F1 で説明に戻ります。\n現在の項目　{}",
+            TITLES[step],
+            self.buttons()[self.focus].3
+        );
+        let description_text = if GUIDE_HELP.get() { &help } else { body };
+        let text_end = 96
+            + description(
+                c,
+                description_text,
+                c.area(PAD, y + 96, w, footer - 108),
+                text,
+            );
+        c.label(
+            c.area(PAD, y + footer, 108, CONTROL),
+            if completing() {
+                "設定ガイド完了！"
+            } else {
+                "F1  操作方法"
+            },
+            accent,
+            true,
+            false,
+        );
+        if !hc && elapsed < 900 {
+            // 本文・操作領域を避けて紙吹雪を散らす。乱数や粒子ごとのタイマーは不要。
+            for i in 0..if completing() { 108 } else { 64 } {
+                let age = elapsed as i32 - i * 47 % 160;
+                if age < 0 {
+                    continue;
+                }
+                let t = age as f32 / 1000.;
+                let turn = t * 8. + i as f32;
+                let (x, top) = if i % 3 == 0 {
+                    let side = 6 + (turn.sin() * 5. + 5.) as i32;
+                    (
+                        if i % 2 == 0 {
+                            side
+                        } else {
+                            GUIDE_W - 12 - side
+                        },
+                        (age * (i % 7 + 7) / 18 + i * 37) % height,
+                    )
+                } else {
+                    let speed = (i % 11 + 4) as f32 * 30.;
+                    let x = (i * 103 + (turn.sin() * 14.) as i32).rem_euclid(GUIDE_W - 20) + 6;
+                    (x, (footer - 12) - (speed * t - 460. * t * t) as i32)
+                };
+                if top > height - 12
+                    || (PAD - 10..GUIDE_W - PAD).contains(&x)
+                        && !(text_end + 2..footer - 10).contains(&top)
+                {
+                    continue;
+                }
+                let (a, b) = if (age / 90 + i) % 2 == 0 {
+                    (3, 8)
+                } else {
+                    (8, 3)
+                };
+                let color = NEON[i as usize % NEON.len()];
+                c.fill(c.area(x, y + top, a, b), color, radius::NONE);
+                if i % 7 == 0 {
+                    c.fill(
+                        c.area(x + a / 2 - 1, y + top + b / 2 - 4, 2, 8),
+                        color,
+                        radius::NONE,
+                    );
+                    c.fill(
+                        c.area(x + a / 2 - 4, y + top + b / 2 - 1, 8, 2),
+                        color,
+                        radius::NONE,
+                    );
                 }
             }
         }
@@ -664,42 +1029,21 @@ impl Window {
                     false,
                 );
             }
-            Page::Guide { step, text } => {
-                let offset = self.guide_offset();
-                c.fill(
-                    c.area(0, 0, GUIDE_W, GUIDE_H + TAIL),
-                    t.border,
-                    radius::NONE,
-                );
-                c.surface(
-                    c.area(0, offset, GUIDE_W, GUIDE_H),
-                    t.card(),
-                    comp::CARD_RADIUS,
-                );
-                c.dock(offset + GUIDE_Y - comp::DOCK_Y, comp::DOCK_HEIGHT);
-                let width = GUIDE_W - 2 * PAD;
-                c.label(
-                    c.area(PAD, offset + HEADER_Y, width, CONTROL),
-                    TITLES[*step],
-                    t.text,
-                    true,
-                    false,
-                );
+            Page::AudioScope => {
+                caption(c, SCOPE_TITLE);
                 description(
                     c,
-                    &text[*step],
-                    c.area(PAD, offset + BODY_Y, width, GUIDE_Y - FOOTER_GAP - BODY_Y),
-                    t.muted,
-                );
-                c.label(
-                    c.area(PAD, offset + GUIDE_Y, 112, CONTROL),
-                    &format!("{} / {GUIDE_STEPS}", step + 1),
-                    t.accent,
-                    true,
-                    false,
+                    SCOPE_BODY,
+                    c.area(
+                        PAD,
+                        BODY_Y,
+                        BODY_WIDTH,
+                        CLOSE_Y - BODY_Y - FOOTER_GAP - comp::DOCK_Y,
+                    ),
+                    t.text,
                 );
             }
-
+            Page::Guide { step, text } => self.draw_guide(c, *step, &text[*step]),
             Page::Close {
                 armed,
                 autostart: auto,
@@ -762,6 +1106,7 @@ impl Window {
                 format!("目標音量の初期設定\n目標：{}\n{status}", target.label()),
                 "\n矢印キー：目標音量を調整",
             ),
+            Page::AudioScope => (format!("{SCOPE_TITLE}\n{SCOPE_BODY}"), ""),
             Page::Guide { step, text } => (
                 format!(
                     "チュートリアル {} / {GUIDE_STEPS}\n{}\n{}",
@@ -801,13 +1146,20 @@ impl Window {
 
     fn cancel(&self) -> Effect {
         Effect::Finish(match self.page {
+            Page::AudioScope => Some(DialogResult::AudioScope(None)),
             Page::Level { .. } => Some(DialogResult::Level(None)),
             Page::Guide { .. } => Some(DialogResult::Tutorial),
             Page::Close { .. } => None,
         })
     }
     fn activate(&mut self, i: usize) -> Effect {
+        if completing() {
+            return Effect::Idle;
+        }
         match &mut self.page {
+            Page::AudioScope => {
+                return Effect::Finish(Some(DialogResult::AudioScope(Some(i == 1))));
+            }
             Page::Level {
                 target,
                 preview,
@@ -837,6 +1189,7 @@ impl Window {
             Page::Guide { step, .. } => {
                 match i {
                     0 if *step + 1 < GUIDE_STEPS => *step += 1,
+                    0 if start_motion(self.hwnd, self.parent, true) => return Effect::None,
                     0 | 1 => return self.cancel(),
                     2 if *step > 0 => {
                         *step -= 1;
@@ -848,6 +1201,7 @@ impl Window {
                     _ => return Effect::None,
                 }
                 self.move_guide();
+                start_motion(self.hwnd, self.parent, false);
             }
             Page::Close {
                 autostart: auto,
@@ -874,14 +1228,36 @@ impl Window {
         Effect::None
     }
     fn message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Effect> {
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        let dpi = if matches!(
+            self.page,
+            Page::Guide {
+                step: RUNNING_APPS_STEP,
+                ..
+            }
+        ) && let Some((_, dpi, _, _)) = self.balloon.get()
+        {
+            dpi
+        } else {
+            unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32
+        };
         let x = (lp as i16 as i32) * 96 / dpi;
         let y = ((lp >> 16) as i16 as i32) * 96 / dpi;
         match msg {
             WM_CLOSE => return Some(self.cancel()),
             WM_PAINT => {
-                paint(self.hwnd, |c| self.draw(c));
+                paint_at_dpi(self.hwnd, dpi, |c| self.draw(c));
                 return Some(Effect::None);
+            }
+            WM_TIMER if wp == GUIDE_TIMER && matches!(self.page, Page::Guide { .. }) => {
+                if let Some(motion) = MOTION.get() {
+                    if motion.finished() || crate::accessibility::high_contrast() {
+                        stop_motion(self.hwnd);
+                        if motion.final_burst {
+                            return Some(self.cancel());
+                        }
+                    }
+                    unsafe { InvalidateRect(self.parent, null(), 0) };
+                }
             }
             WM_TIMER => {
                 if let Page::Level {
@@ -910,6 +1286,11 @@ impl Window {
             }
             WM_KEYDOWN => match wp as u16 {
                 VK_ESCAPE => return Some(self.cancel()),
+                VK_F1 if matches!(self.page, Page::Guide { .. }) => {
+                    if lp & (1 << 30) == 0 {
+                        GUIDE_HELP.set(!GUIDE_HELP.get());
+                    }
+                }
                 VK_F1 if lp & (1 << 30) == 0 => return Some(Effect::Help(self.help_text())),
                 VK_RETURN | VK_SPACE if lp & (1 << 30) == 0 => {
                     // A pending click owns this button until release or capture loss.
@@ -1034,7 +1415,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         if msg == WM_ERASEBKGND {
             return 1;
         }
+        if msg == WM_MOUSEACTIVATE
+            && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0
+        {
+            return MA_NOACTIVATE as isize;
+        }
         if msg == WM_NCDESTROY {
+            stop_motion(hwnd);
             WINDOW.with(|state| {
                 if let Ok(mut w) = state.try_borrow_mut()
                     && w.as_ref().is_some_and(|w| w.hwnd == hwnd)
@@ -1077,11 +1464,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             Some((parent, Effect::Finish(result))) => {
-                WINDOW.with_borrow_mut(|w| w.take());
+                let guide = WINDOW
+                    .with_borrow_mut(|w| w.take())
+                    .is_some_and(|w| matches!(w.page, Page::Guide { .. }));
                 RESULT.with_borrow_mut(|pending| *pending = result);
-                EnableWindow(parent, 1);
+                if !guide {
+                    EnableWindow(parent, 1);
+                }
                 DestroyWindow(hwnd);
-                SetActiveWindow(parent);
+                if guide {
+                    InvalidateRect(parent, null(), 0);
+                } else {
+                    SetActiveWindow(parent);
+                }
                 0
             }
             Some((_, Effect::None)) => {
@@ -1094,6 +1489,159 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             None => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+#[cfg(test)]
+fn preview_window(page: Page) -> Window {
+    Window {
+        parent: null_mut(),
+        hwnd: null_mut(),
+        page,
+        focus: 0,
+        pressed: None,
+        hover: None,
+        balloon: Cell::new(None),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preview_scope() {
+    let mut window = preview_window(Page::AudioScope);
+    assert_eq!(window.buttons()[window.focus].3, "ゲームのみ（このまま）");
+    for i in 0..2 {
+        assert!(
+            matches!(window.activate(i), Effect::Finish(Some(DialogResult::AudioScope(Some(all)))) if all == (i == 1))
+        );
+    }
+    crate::ui::test_canvas(WIDTH, CLOSE_HEIGHT, 96, |c| {
+        c.fill(
+            c.area(0, 0, WIDTH, CLOSE_HEIGHT),
+            c.theme.neutral_background_2,
+            radius::NONE,
+        );
+        window.draw(c);
+        crate::ui::save_preview(c, "all_apps_prompt");
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option<RECT>) {
+    let window = preview_window(Page::Guide {
+        step,
+        text: steps("Ctrl+Alt+F11"),
+    });
+    let bounds = c.area(0, 0, c.width, c.height);
+    let pixels = |r: RECT| c.area(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    let (x, y, tip, below) = guide_placement(step, pixels(target), bounds, c.dpi);
+    let w = scale(GUIDE_W, c.dpi);
+    let h = scale(guide_height(step) + TAIL, c.dpi);
+    window.balloon.set(Some((h, c.dpi, tip, below)));
+    if step == RUNNING_APPS_STEP {
+        let list = pixels(target);
+        assert!(!below);
+        assert!(x >= bounds.left && y >= bounds.top);
+        assert!(x + w <= bounds.right && y + h <= bounds.bottom);
+        assert_eq!(y + h + scale(LIST_GUIDE_GAP, c.dpi), list.top);
+        assert_eq!(x + tip, list.left + (list.right - list.left) / 2);
+    }
+    MOTION.set(Some(Motion {
+        started: std::time::Instant::now() - std::time::Duration::from_millis(240),
+        final_burst: false,
+    }));
+    for r in [Some(target), extra].into_iter().flatten() {
+        let px = pixels(r);
+        assert!(px.bottom <= y || px.top >= y + h || px.left >= x + w || px.right <= x);
+        highlight(c, r);
+    }
+    unsafe {
+        let saved = SaveDC(c.dc);
+        SetViewportOrgEx(c.dc, x, y, null_mut());
+        let region = guide_region(step, c.dpi, tip, below);
+        assert!(!region.is_null());
+        if step == RUNNING_APPS_STEP {
+            assert_ne!(PtInRegion(region, tip, h - 2), 0);
+            assert_eq!(PtInRegion(region, tip + scale(TAIL, c.dpi), h - 2), 0);
+        }
+        OffsetRgn(region, x, y);
+        SelectClipRgn(c.dc, region);
+        window.draw(c);
+        RestoreDC(c.dc, saved);
+        DeleteObject(region);
+    }
+    stop_motion(null_mut());
+    if c.dpi == 96 {
+        crate::ui::save_preview(c, &format!("tutorial_step{}", step + 1));
+    }
+}
+
+#[test]
+fn running_apps_guide_fits_when_parent_uses_compact_scaling() {
+    let width = 1500;
+    let height = 800;
+    let (mut target, dpi) = apps_list_anchor(width, height, 192);
+    assert!(dpi < 192);
+    let bounds = RECT {
+        left: -width,
+        top: -height,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { OffsetRect(&mut target, bounds.left, bounds.top) };
+    let (x, y, tip, below) = guide_placement(RUNNING_APPS_STEP, target, bounds, dpi);
+    assert!(!below);
+    assert!(x >= bounds.left && x + scale(GUIDE_W, dpi) <= bounds.right);
+    assert!(y >= bounds.top);
+    assert_eq!(
+        y + scale(guide_height(RUNNING_APPS_STEP) + TAIL, dpi) + scale(LIST_GUIDE_GAP, dpi),
+        target.top
+    );
+    assert_eq!(x + tip, target.left + (target.right - target.left) / 2);
+}
+
+#[test]
+fn silent_motion_settles_and_cleans_up() {
+    let plays = AUDITION_CALLS.get();
+    for final_burst in [false, true] {
+        let mut motion = Motion {
+            started: std::time::Instant::now(),
+            final_burst,
+        };
+        assert!(!motion.finished());
+        MOTION.set(Some(motion));
+        assert_eq!(completing(), final_burst);
+        motion.started -= std::time::Duration::from_millis(800);
+        assert_eq!(motion.finished(), final_burst);
+        motion.started -= std::time::Duration::from_secs(1);
+        assert!(motion.finished());
+        stop_motion(null_mut());
+        assert!(MOTION.get().is_none());
+    }
+    let mut w = preview_window(Page::Guide {
+        step: 0,
+        text: steps(""),
+    });
+    assert!(matches!(
+        w.message(WM_KEYDOWN, VK_F1 as usize, 0),
+        Some(Effect::None)
+    ));
+    assert!(GUIDE_HELP.get());
+    for _ in 1..GUIDE_STEPS {
+        assert!(matches!(w.activate(0), Effect::None));
+    }
+    assert!(matches!(
+        w.activate(0),
+        Effect::Finish(Some(DialogResult::Tutorial))
+    ));
+    MOTION.set(Some(Motion {
+        started: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        final_burst: true,
+    }));
+    assert!(matches!(
+        w.message(WM_TIMER, GUIDE_TIMER, 0),
+        Some(Effect::Finish(Some(DialogResult::Tutorial)))
+    ));
+    assert!(MOTION.get().is_none());
+    assert_eq!(AUDITION_CALLS.get(), plays);
 }
 
 pub fn pick_folder(parent: HWND) {
@@ -1196,8 +1744,10 @@ mod tests {
                     let buttons = w.buttons();
                     let bar = buttons[0].1 - comp::DOCK_Y;
                     let pixel = |x, y| unsafe { GetPixel(c.dc, scale(x, dpi), scale(y, dpi)) };
-                    assert_eq!(pixel(width / 2, bar), c.theme.border);
-                    assert_eq!(pixel(sp::M, bar + sp::S), c.theme.card().background);
+                    if !matches!(w.page, Page::Guide { .. }) {
+                        assert_eq!(pixel(width / 2, bar), c.theme.border);
+                        assert_eq!(pixel(sp::M, bar + sp::S), c.theme.card().background);
+                    }
                     if matches!(w.page, Page::Level { .. }) {
                         assert_eq!(
                             pixel(WIDTH / 2, VALUE_Y + sp::XS),
@@ -1216,6 +1766,8 @@ mod tests {
                 });
             };
             check(&window, WIDTH, CLOSE_HEIGHT);
+            window.page = Page::AudioScope;
+            check(&window, WIDTH, CLOSE_HEIGHT);
             window.page = Page::Level {
                 target: LevelTarget::new(-34.5),
                 preview: Preview::new(),
@@ -1230,8 +1782,14 @@ mod tests {
                     text: steps("Ctrl+Alt+Shift+Win+F11"),
                 };
                 for below in [true, false] {
-                    window.balloon.set(Some((dpi, 0, below)));
-                    check(&window, GUIDE_W, GUIDE_H + TAIL);
+                    let h = guide_height(step) + TAIL;
+                    window.balloon.set(Some((scale(h, dpi), dpi, 0, below)));
+                    check(&window, GUIDE_W, h);
+                    if step == RUNNING_APPS_STEP {
+                        GUIDE_HELP.set(true);
+                        check(&window, GUIDE_W, h);
+                        GUIDE_HELP.set(false);
+                    }
                 }
             }
         }
@@ -1324,13 +1882,17 @@ mod tests {
         let text = steps("Ctrl+Alt+F11");
         assert!(text[1].contains("Ctrl+Alt+F11 なら"));
         let unavailable = steps("");
-        assert!(!unavailable[1].contains("ホットキー"));
+        assert!(unavailable[1].contains("ホットキー欄"));
         assert_eq!(clamp_pos(-2200, -1920, -480), -1920);
     }
     #[test]
     fn tutorial_distinguishes_monitoring_from_explicit_remeasurement() {
         let text = steps("");
-        assert_eq!(text.len(), 4);
+        assert_eq!(text.len(), 6);
+        assert!(text[2].contains("非アクティブ消音"));
+        assert!(text[3].contains("右クリック") && text[3].contains("目標基準に設定"));
+        assert!(text[4].contains("フォルダ追加"));
+        assert!(text[5].contains("すべての音声アプリにも適用"));
         assert!(text[0].contains("既定で60秒"));
         assert!(text[0].contains("「基本設定」で変更"));
         assert!(text[0].contains("記憶後は音の大小に応じて調整し続けません"));
@@ -1340,7 +1902,7 @@ mod tests {
         assert!(text[1].contains("完了までは記憶音量や手動固定を維持"));
         assert_eq!(
             (0..GUIDE_STEPS).map(guide_tab).collect::<Vec<_>>(),
-            [Some(0), Some(0), Some(0), Some(2)],
+            [Some(0), Some(0), Some(0), Some(0), Some(2), Some(2)],
         );
     }
 
@@ -1425,8 +1987,8 @@ mod tests {
             *step = GUIDE_STEPS - 1;
         }
         assert_eq!(w.buttons()[0].3, "完了");
-        assert!(w.help_text().contains("チュートリアル 4 / 4"));
-        assert!(w.help_text().contains("フォルダ追加"));
+        assert!(w.help_text().contains("チュートリアル 6 / 6"));
+        assert!(w.help_text().contains("すべての音声アプリにも適用"));
         assert!(!w.help_text().contains("トレイに最小化"));
         assert!(w.help_text().contains("現在の項目：完了"));
         assert!(matches!(w.activate(2), Effect::None));
@@ -1538,6 +2100,8 @@ fn start_audition(
     play: impl FnOnce() -> bool,
     stop_timer: impl FnOnce(),
 ) -> &'static str {
+    #[cfg(test)]
+    AUDITION_CALLS.set(AUDITION_CALLS.get() + 1);
     if !start_timer() {
         return "再生状態を確認できないため、試聴を開始できませんでした。";
     }

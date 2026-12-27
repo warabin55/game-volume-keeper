@@ -466,7 +466,7 @@ impl Node {
         };
         let value = match p {
             UIA_NamePropertyId => VARIANT::from(match self.id {
-                0 => "GameVolumeKeeper",
+                0 => crate::ui::TITLE,
                 1 => "設定タブ",
                 i => LABELS[i - 2],
             }),

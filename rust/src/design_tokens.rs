@@ -340,6 +340,19 @@ pub mod component {
         pub const STATUS_Y: i32 = LEVEL_Y + CONTROL + sp::S;
         pub const LEVEL_HEIGHT: i32 = STATUS_Y + sp::XXL + super::DOCK_Y;
         pub const GUIDE_W: i32 = 448;
+        // チュートリアルに限定した配色。通常の設定画面には適用しない。
+        use crate::design_tokens::global::color::rgb;
+        pub const INK: u32 = rgb(0x17112f);
+        pub const HEADLINE: u32 = rgb(0x30205b);
+        pub const GLOW: u32 = rgb(0x6643ba);
+        pub const NEON: [u32; 6] = [
+            rgb(0x51f6ff),
+            rgb(0xa1ff7a),
+            rgb(0xffdc60),
+            rgb(0xff90d8),
+            rgb(0xc2a3ff),
+            rgb(0x64f9ce),
+        ];
         pub const GUIDE_Y: i32 = BODY_Y + ty::BODY_1.line * 8 + FOOTER_GAP;
         pub const GUIDE_H: i32 = GUIDE_Y + CONTROL + super::DOCK_Y;
         pub const TAIL: i32 = sp::M;
@@ -595,6 +608,16 @@ mod tests {
         assert_ne!(hover, pressed);
         assert_ne!(t.selected, hover);
         assert_ne!(t.selected, pressed);
+    }
+
+    #[test]
+    fn guide_palette_is_readable() {
+        use component::dialog::*;
+        for color in NEON.into_iter().chain([WHITE]) {
+            for bg in [INK, HEADLINE] {
+                assert!(contrast(color, bg) >= 4.5);
+            }
+        }
     }
 
     #[test]
