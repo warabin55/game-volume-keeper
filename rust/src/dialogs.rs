@@ -6,7 +6,7 @@ use crate::{
         global::{radius, space as sp},
     },
     preview::{MAX_AUDITION_LUFS, Playback, Preview},
-    ui::{Canvas, apply_window_theme, apps_list_anchor, paint_at_dpi, scaled as scale},
+    ui::{Canvas, GuideBitmap, apply_window_theme, guide_anchor, paint_at_dpi, scaled as scale},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -151,22 +151,41 @@ type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
     static WINDOW:RefCell<Option<Window>>=const{RefCell::new(None)};
     static RESULT:RefCell<Option<DialogResult>>=const{RefCell::new(None)};
-    static ANCHORS:Cell<[RECT;GUIDE_STEPS]>=Cell::new([RECT::default();GUIDE_STEPS]);
     static PICKER:RefCell<Option<Picker>>=const{RefCell::new(None)};
 }
 
 const GUIDE_TIMER: usize = 2;
+const SWEEP_MS: u32 = 760;
+const ORBIT_MS: u32 = 12_000;
+const BLEED: f32 = 5.;
+const BADGE_WIDTH: i32 = 96;
+
 #[derive(Clone, Copy)]
 struct Motion {
     started: std::time::Instant,
-    final_burst: bool,
+    transition: bool,
 }
-impl Motion {
-    fn elapsed(self) -> u32 {
-        self.started.elapsed().as_millis().min(2000) as u32
+
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    turn: f32,
+    sweep: Option<f32>,
+}
+
+impl Frame {
+    fn at(ms: u32, transition: bool) -> Self {
+        Self {
+            turn: (ms % ORBIT_MS) as f32 / ORBIT_MS as f32,
+            sweep: (transition && ms < SWEEP_MS).then_some(ms as f32 / SWEEP_MS as f32),
+        }
     }
-    fn finished(self) -> bool {
-        self.elapsed() >= if self.final_burst { 720 } else { 1500 }
+    fn current() -> Self {
+        MOTION.get().map_or_else(Self::default, |m| {
+            Self::at(m.started.elapsed().as_millis() as u32, m.transition)
+        })
+    }
+    fn breath(self) -> f32 {
+        0.91 - 0.09 * (self.turn * 4. * std::f32::consts::TAU).cos()
     }
 }
 
@@ -176,9 +195,6 @@ thread_local! {
     #[cfg(test)]
     static AUDITION_CALLS: Cell<usize> = const { Cell::new(0) };
 }
-fn completing() -> bool {
-    MOTION.get().is_some_and(|m| m.final_burst)
-}
 fn stop_motion(hwnd: HWND) {
     if MOTION.take().is_some() && !hwnd.is_null() {
         unsafe {
@@ -187,282 +203,256 @@ fn stop_motion(hwnd: HWND) {
     }
 }
 
-fn start_motion(hwnd: HWND, parent: HWND, final_burst: bool) -> bool {
+fn start_motion(hwnd: HWND, parent: HWND, transition: bool) {
     stop_motion(hwnd);
     GUIDE_HELP.set(false);
     if hwnd.is_null() {
-        return false;
+        return;
     }
     unsafe {
         InvalidateRect(parent, null(), 0);
+        InvalidateRect(hwnd, null(), 0);
     }
-    if crate::accessibility::high_contrast()
-        || unsafe { SetTimer(hwnd, GUIDE_TIMER, 32, None) } == 0
+    if !crate::accessibility::high_contrast()
+        && unsafe { SetTimer(hwnd, GUIDE_TIMER, 32, None) } != 0
     {
-        return false;
+        MOTION.set(Some(Motion {
+            started: std::time::Instant::now(),
+            transition,
+        }));
     }
-    MOTION.set(Some(Motion {
-        started: std::time::Instant::now(),
-        final_burst,
-    }));
-    true
 }
 
 fn blend(a: u32, b: u32, fraction: f32) -> u32 {
     let channel = |n| {
-        ((a >> n & 255u32) as f32 * (1. - fraction) + (b >> n & 255u32) as f32 * fraction).round()
-            as u32
+        let start = (a >> n & 255u32) as f32;
+        (start + ((b >> n & 255u32) as f32 - start) * fraction + 0.5) as u32
     };
     channel(0) | channel(8) << 8 | channel(16) << 16
 }
 
-fn rainbow(turn: f32) -> u32 {
-    let index = turn.rem_euclid(1.) * SPECTRUM.len() as f32;
-    let color = |i: usize| SPECTRUM[i % SPECTRUM.len()];
-    blend(
-        color(index as usize),
-        color(index as usize + 1),
-        index.fract(),
-    )
-}
-
-// 画面遷移の直後だけ弾ませる。隣接する操作領域や吹き出しまでの余白は 8 DIP。
-fn spring(ms: u32) -> i32 {
-    let t = ms as f32 / 1000.;
-    (4. * (-5. * t).exp() * (26. * t).sin()).round() as i32
-}
-
-fn guide_frame(c: &Canvas, y: i32, height: i32, elapsed: u32) {
-    let layer = |n, color| {
-        c.fill(
-            c.area(n, y + n, GUIDE_W - 2 * n, height - 2 * n),
-            color,
-            comp::CARD_RADIUS,
-        );
-    };
-    let flash = (1. - elapsed as f32 / 130.).max(0.);
-    let turn = elapsed as f32 / 1500.;
-    let pulse = (1. - (turn * std::f32::consts::TAU * 2.).cos()) * 0.5;
-    // 金縁に沿って虹色を一周させる。閃光は縁に限定する。
-    layer(0, blend(GOLD, LIGHT_GOLD, pulse));
-    let perimeter = 2 * (GUIDE_W + height);
-    let mut distance = 0;
-    for side in 0..4 {
-        let len = if side % 2 == 0 { GUIDE_W } else { height };
-        for i in (6..len - 6).step_by(4) {
-            let pos = (distance + i) as f32 / perimeter as f32;
-            let color = blend(rainbow(pos - turn), LIGHT_GOLD, flash);
-            let end = (i + 4).min(len - 6);
-            let (x, top, w, h) = match side {
-                0 => (i, y + 2, end - i, 5),
-                1 => (GUIDE_W - 7, y + i, 5, end - i),
-                2 => (GUIDE_W - end, y + height - 7, end - i, 5),
-                _ => (2, y + height - end, 5, end - i),
-            };
-            unsafe {
-                let old = SetDCBrushColor(c.dc, color);
-                FillRect(c.dc, &c.area(x, top, w, h), GetStockObject(DC_BRUSH));
-                SetDCBrushColor(c.dc, old);
-            }
-        }
-        distance += len;
-    }
-    layer(6, LIGHT_GOLD);
-    layer(7, blend(GLOW, RAY, pulse));
-    layer(9, blend(HEADLINE, GLOW, pulse * 0.6));
-    layer(11, INK);
-    for x in [7, GUIDE_W - 7] {
-        for top in [y + 7, y + height - 7] {
-            star::<8>(c, x as f32, top as f32, 6., 0., LIGHT_GOLD);
-        }
-    }
-}
-
-fn star<const N: usize>(c: &Canvas, x: f32, y: f32, r: f32, turn: f32, color: u32) {
-    let points: [_; N] = std::array::from_fn(|i| {
-        let angle = turn + i as f32 * std::f32::consts::TAU / N as f32;
-        let radius = if i % 2 == 0 { r } else { r * 0.38 };
-        (x + radius * angle.sin(), y - radius * angle.cos())
-    });
-    c.polygon(points, color);
-}
-
-fn festive_header(c: &Canvas, y: i32, elapsed: u32, step: usize) {
-    let area = c.area(sp::M, y + sp::M, GUIDE_W - 2 * sp::M, 72);
-    c.fill(area, HEADLINE, radius::MEDIUM);
-    // 放射線の中心を右側のリボンの裏に置く。見出しの下地は常に暗色。
-    let center = (364., (y + 39) as f32);
-    let t = elapsed as f32 / 1000.;
-    unsafe {
-        let saved = SaveDC(c.dc);
-        if saved != 0 {
-            IntersectClipRect(c.dc, area.left, area.top, area.right, area.bottom);
-            for i in 0..40 {
-                let angle = (i as f32 + t * 2.) * std::f32::consts::TAU / 40.;
-                let tip = |a: f32| (center.0 + a.cos() * 400., center.1 + a.sin() * 150.);
-                c.polygon(
-                    [center, tip(angle), tip(angle + 0.068)],
-                    if i % 2 == 0 { RAY } else { GLOW },
-                );
-            }
-            RestoreDC(c.dc, saved);
-        }
-    }
-    if elapsed >= 1000 {
-        return;
-    }
-    let x = center.0;
-    let top = center.1 - 6. - spring(elapsed) as f32;
-    let ribbon = |w: f32, h: f32, color| {
-        c.polygon(
-            [
-                (x - w, top - h + 4.),
-                (x + w, top - h - 4.),
-                (x + w - 8., top - 1.),
-                (x + w, top + h - 4.),
-                (x - w, top + h + 4.),
-                (x - w + 8., top + 1.),
-            ],
-            color,
-        );
-    };
-    let pop = spring(elapsed) as f32;
-    ribbon(67. + pop, 17., GOLD);
-    ribbon(64. + pop, 15., LIGHT_GOLD);
-    ribbon(62. + pop, 13., CRIMSON);
-    let stamp = if completing() {
-        "CLEAR!"
-    } else if step == 0 {
-        "START!"
+// COLORREF から乗算済み BGRA に変換する。
+fn pixel(color: u32, opacity: f32) -> u32 {
+    let alpha = (opacity * 255. + 0.5) as u32;
+    let rgb = if alpha == 255 {
+        color
     } else {
-        "激アツ！"
+        blend(0, color, opacity)
     };
-    c.text_with(
-        c.area(x as i32 - 48, top as i32 - 14, 96, 28),
-        stamp,
-        LIGHT_GOLD,
-        c.title,
-        true,
-    );
-    for side in [-1., 1.] {
-        star::<10>(c, x + side * 56., top - side * 4., 8., t * 3., GOLD);
-        star::<8>(c, x + side * 56., top - side * 4., 5., 0., LIGHT_GOLD);
+    (alpha << 24) | (rgb.swap_bytes() >> 8)
+}
+
+fn orbit(position: f32) -> u32 {
+    let p = position.rem_euclid(1.);
+    let stops = [
+        (0., CYAN),
+        (0.38, ICE),
+        (0.60, CHAMPAGNE),
+        (0.84, ICE),
+        (1., CYAN),
+    ];
+    for pair in stops.windows(2) {
+        let (a, left) = pair[0];
+        let (b, right) = pair[1];
+        if p <= b {
+            return blend(left, right, (p - a) / (b - a));
+        }
+    }
+    CYAN
+}
+
+// 符号付き距離。負が内側で、境界の 1 物理ピクセルだけを線形補間する。
+fn rounded_distance(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let dx = radius - x.min(w - x);
+    let dy = radius - y.min(h - y);
+    if dx > 0. && dy > 0. {
+        (dx * dx + dy * dy).sqrt() - radius
+    } else {
+        dx.max(dy) - radius
     }
 }
 
-// 本文や操作ボタンに重ならない余白だけを使う。
-fn confetti(c: &Canvas, y: i32, elapsed: u32, text_end: i32, footer: i32) {
-    if elapsed >= 1200 {
-        return;
+fn tail_distance(dx: f32, outward: f32) -> f32 {
+    let length = TAIL as f32;
+    let u = ((dx + length - outward) * 0.5).clamp(0., length);
+    if dx >= length && u == length {
+        return outward;
     }
-    for i in 0..if completing() { 180 } else { 124 } {
-        let age = elapsed as i32 - i * 47 % 160;
-        if age < 0 {
-            continue;
-        }
-        let t = age as f32 / 1000.;
-        let turn = t * 8. + i as f32;
-        let (x, top, size) = if i % 3 == 0 {
-            let x = 16. + 2. * turn.sin();
+    let v = outward + u - length;
+    ((dx - u).powi(2) + v * v)
+        .sqrt()
+        .copysign(dx + outward - length)
+}
+
+fn perimeter(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let pos = if x.min(w - x) < y.min(h - y) {
+        if x < w / 2. { 2. * (w + h) - y } else { w + y }
+    } else if y < h / 2. {
+        x
+    } else {
+        2. * w + h - x
+    };
+    pos / (2. * (w + h))
+}
+
+fn surface(
+    c: &mut GuideBitmap,
+    dpi: i32,
+    step: usize,
+    tip: i32,
+    below: bool,
+    frame: Frame,
+    hc: Option<(u32, u32)>,
+) {
+    let scale_px = dpi as f32 / 96.;
+    let width = scale(GUIDE_W, dpi) as usize;
+    let w = GUIDE_W as f32;
+    let h = guide_height(step) as f32;
+    let offset = if below { TAIL as f32 } else { 0. };
+    let tip = tip as f32 / scale_px;
+    let edge = |distance: f32| (0.5 - distance * scale_px).clamp(0., 1.);
+    for (j, row) in c.pixels().chunks_exact_mut(width).enumerate() {
+        let y = (j as f32 + 0.5) / scale_px - offset;
+        let base = blend(SLATE_TOP, SLATE_BOTTOM, (y / h).clamp(0., 1.));
+        let wash = (1. - y.max(0.) / 82.).max(0.).powi(2);
+        let outward = if below { BLEED - y } else { y - h + BLEED };
+        let sweep = frame.sweep.map(|p| {
             (
-                if i % 2 == 0 { x } else { GUIDE_W as f32 - x },
-                62. + ((i * 43) as f32 + t * 187.) % (footer - 40) as f32,
-                4.,
+                p * (w + 136.) - 56. - 0.48 * y,
+                (p * std::f32::consts::PI).sin(),
             )
-        } else {
-            let speed = (i % 11 + 4) as f32 * 30.;
-            let x = ((i * 103) as f32 + turn.sin() * 16.).rem_euclid((GUIDE_W - 56) as f32) + 28.;
-            let h = footer as f32 - 12. - speed * t + 410. * t * t;
-            if h < (text_end + 9) as f32 || h > (footer - 10) as f32 {
+        });
+        let flat = pixel(hc.map_or(base, |t| t.0), 1.);
+        for (i, out) in row.iter_mut().enumerate() {
+            let x = (i as f32 + 0.5) / scale_px;
+            if y >= 82. && y < h - 18. && x >= 18. && x < w - 18. {
+                *out = flat;
                 continue;
             }
-            (x, h, 4. + (i % 5) as f32)
-        };
-        let top = y as f32 + top;
-        let r = size * ((1.2 - t) * 3.).clamp(0., 1.);
-        let color = if i % 4 == 0 {
-            GOLD
-        } else {
-            NEON[(i / 2) as usize % NEON.len()]
-        };
-        match i % 5 {
-            0 => star::<10>(c, x, top, r, turn, color),
-            1 => star::<8>(c, x, top, r, 0., LIGHT_GOLD),
-            2 => c.polygon(
-                [
-                    (x, top - r),
-                    (x + r * 0.6, top),
-                    (x, top + r),
-                    (x - r * 0.6, top),
-                ],
-                color,
-            ),
-            _ => {
-                let dx = turn.sin() * r * 0.6;
-                let dy = turn.cos() * r;
-                c.polygon(
-                    [
-                        (x - dx - 1.5, top - dy),
-                        (x - dx + 1.5, top - dy),
-                        (x + dx + 1.5, top + dy),
-                        (x + dx - 1.5, top + dy),
-                    ],
-                    color,
-                );
+            let dx = (x - tip).abs();
+            let d = if dx < 26. && outward >= -14. {
+                tail_distance(dx, outward)
+            } else {
+                rounded_distance(x - BLEED, y - BLEED, w - 2. * BLEED, h - 2. * BLEED, 12.)
+            };
+            let mut fill = base;
+            if wash > 0. && hc.is_none() {
+                fill = blend(base, CYAN, wash * (0.035 + 0.105 * (1. - x / w)));
+                if let Some((center, intensity)) = sweep {
+                    let u = (x - center).abs();
+                    let shine =
+                        0.12 * (1. - u / 4.).max(0.) + 0.16 * (1. - u / 44.).max(0.).powi(2);
+                    fill = blend(
+                        fill,
+                        crate::design_tokens::global::color::WHITE,
+                        shine * intensity * wash,
+                    );
+                }
+            }
+            *out = if let Some((bg, fg)) = hc {
+                if d > 0. {
+                    0
+                } else {
+                    pixel(if d < -1.5 { bg } else { fg }, 1.)
+                }
+            } else if d < -2. {
+                pixel(fill, 1.)
+            } else {
+                let tint = orbit(perimeter(x, y, w, h) - frame.turn);
+                let glow = 0.16 * (1. - d.max(0.) / BLEED).max(0.).powi(2);
+                pixel(blend(fill, tint, edge(-d - 1.25)), edge(d).max(glow))
+            };
+        }
+    }
+    // 徽章と進捗は同じ DIB 内で描き、狭い曲線にもアンチエイリアスを適用する。
+    let mut pill = |x: f32, top: f32, w: f32, h: f32, badge: bool, active: bool, done: bool| {
+        let top = top + offset;
+        let bits = c.pixels();
+        for j in ((top - 4.) * scale_px) as usize..((top + h + 4.) * scale_px).ceil() as usize {
+            for i in ((x - 4.) * scale_px) as usize..((x + w + 4.) * scale_px).ceil() as usize {
+                let u = (i as f32 + 0.5) / scale_px - x;
+                let v = (j as f32 + 0.5) / scale_px - top;
+                let d = rounded_distance(u, v, w, h, h * 0.5);
+                let p = &mut bits[j * width + i];
+                let bg = p.swap_bytes() >> 8;
+                let f = (u / w).clamp(0., 1.);
+                let color = if let Some((base, fg)) = hc {
+                    if (badge || !done && !active) && d < -1. {
+                        base
+                    } else {
+                        fg
+                    }
+                } else if badge {
+                    blend(BADGE, CYAN, edge(-d - 1.))
+                } else if active {
+                    let glint = (1. - (f - 0.86).abs() / 0.18).max(0.);
+                    blend(blend(CYAN, ICE, f), CHAMPAGNE, glint * 0.8)
+                } else if done {
+                    ICE
+                } else {
+                    DOT
+                };
+                let glow = if active && hc.is_none() {
+                    0.23 * (1. - d.max(0.) / 4.).max(0.).powi(2)
+                } else {
+                    0.
+                };
+                *p = pixel(blend(bg, color, edge(d).max(glow)), 1.);
             }
         }
+    };
+    pill(PAD as f32, 20., BADGE_WIDTH as f32, 24., true, false, false);
+    let growth = frame
+        .sweep
+        .map_or(1., |p| 1. - (1. - 2. * p).max(0.).powi(3));
+    let mut x = w - PAD as f32;
+    for i in (0..GUIDE_STEPS).rev() {
+        let active = i == step;
+        let length = if active { 7. + 23. * growth } else { 7. };
+        x -= length;
+        pill(x, 28.5, length, 7., false, active, i < step);
+        x -= 9.;
     }
 }
 
-// 親画面のバックバッファに直接描き、入力を遮る別ウィンドウは作らない。
 pub fn highlight(c: &Canvas, r: RECT) {
-    let frame = |n| {
-        c.area(
-            r.left - n,
-            r.top - n,
-            r.right - r.left + n * 2,
-            r.bottom - r.top + n * 2,
-        )
-    };
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
     if crate::accessibility::high_contrast() {
-        c.focus(frame(sp::XS), comp::CONTROL_RADIUS);
+        c.focus(
+            c.area(r.left - 4, r.top - 4, width + 8, height + 8),
+            comp::CONTROL_RADIUS,
+        );
         return;
     }
-    let elapsed = MOTION.get().map_or(1500, Motion::elapsed);
-    let outer = (5 + spring(elapsed)).clamp(3, sp::S);
-    let rim = rainbow(elapsed as f32 / 750.);
-    unsafe {
-        let old = SelectObject(c.dc, GetStockObject(DC_BRUSH));
-        let color = GetDCBrushColor(c.dc);
-        let mut bounds = frame(0);
-        for n in 1..=scale(outer, c.dpi) {
-            bounds.left -= 1;
-            bounds.right += 1;
-            bounds.top -= 1;
-            bounds.bottom += 1;
-            let brush = GetStockObject(DC_BRUSH);
-            SetDCBrushColor(
-                c.dc,
-                match (n * 96 + c.dpi - 1) / c.dpi {
-                    1 => LIGHT_GOLD,
-                    2 => NEON[0],
-                    3 | 4 => rim,
-                    _ => GLOW,
-                },
+    let area = c.area(r.left - 8, r.top - 8, width + 16, height + 16);
+    let (pw, ph) = (area.right - area.left, area.bottom - area.top);
+    let Some(mut bitmap) = GuideBitmap::new(pw, ph) else {
+        return;
+    };
+    let frame = Frame::current();
+    let pulse = frame.breath();
+    let dpi = c.dpi as f32 / 96.;
+    let w = width as f32 + 8.;
+    let h = height as f32 + 8.;
+    for (j, row) in bitmap.pixels().chunks_exact_mut(pw as usize).enumerate() {
+        let y = (j as f32 + 0.5) / dpi - 4.;
+        for (i, out) in row.iter_mut().enumerate() {
+            let x = (i as f32 + 0.5) / dpi - 4.;
+            let d = rounded_distance(x, y, w, h, 7.);
+            if !(-2. ..4.).contains(&d) {
+                *out = 0;
+                continue;
+            }
+            let hairline = (0.5 + (0.65 - d.abs()) * dpi).clamp(0., 1.);
+            let bloom = 0.23 * (1. - d.abs() / 4.).max(0.).powi(2);
+            *out = pixel(
+                orbit(perimeter(x, y, w, h) - frame.turn),
+                pulse * hairline.max(bloom),
             );
-            FrameRect(c.dc, &bounds, brush);
-        }
-        SetDCBrushColor(c.dc, color);
-        SelectObject(c.dc, old);
-    }
-    for x in [r.left - outer, r.right + outer - sp::L] {
-        for y in [r.top - outer, r.bottom + outer - sp::XXS] {
-            c.fill(c.area(x, y, sp::L, sp::XXS), GOLD, radius::SMALL);
-            let left = if x < r.left { x } else { x + sp::L - sp::XXS };
-            let top = if y < r.top { y } else { y - sp::S };
-            c.fill(c.area(left, top, sp::XXS, sp::M_NUDGE), GOLD, radius::SMALL);
         }
     }
+    bitmap.composite(c, area.left, area.top);
 }
 
 pub fn poll() -> Option<DialogResult> {
@@ -591,10 +581,6 @@ pub fn guide_step() -> Option<usize> {
         _ => None,
     })
 }
-pub fn anchors(areas: &[RECT; GUIDE_STEPS]) {
-    ANCHORS.set(*areas);
-    follow_guide();
-}
 pub fn follow_guide() {
     WINDOW.with(|state| {
         if let Ok(cell) = state.try_borrow()
@@ -629,55 +615,14 @@ fn guide_placement(step: usize, target: RECT, bounds: RECT, dpi: i32) -> (i32, i
     let w = scale(GUIDE_W, dpi);
     let h = scale(guide_height(step) + TAIL, dpi);
     let edge = scale(TAIL, dpi) + scale(comp::CARD_RADIUS, dpi);
-    if step == RUNNING_APPS_STEP {
-        // 一覧の上に収め、下向きの矢印と発光枠の間に余白を取る。
-        let mid = target.left + (target.right - target.left) / 2;
-        let x = clamp_pos(mid - w / 2, bounds.left, bounds.right - w);
-        let y = clamp_pos(
-            target.top - scale(LIST_GUIDE_GAP, dpi) - h,
-            bounds.top,
-            bounds.bottom - h,
-        );
-        (x, y, clamp_pos(mid - x, edge, w - edge), false)
-    } else {
-        placement(target, bounds, w, h, edge)
-    }
-}
-
-// 呼び出し元が所有権をウィンドウに渡すか、描画後に解放する。
-fn guide_region(step: usize, dpi: i32, tip: i32, below: bool) -> HRGN {
-    let w = scale(GUIDE_W, dpi);
-    let h = scale(guide_height(step) + TAIL, dpi);
-    let tail = scale(TAIL, dpi);
-    let (top, bottom, base, point) = if below {
-        (tail, h, tail + 1, 0)
-    } else {
-        (0, h - tail, h - tail - 1, h)
-    };
-    let diameter = scale(2 * comp::CARD_RADIUS, dpi);
-    let corners = [
-        POINT {
-            x: tip - tail,
-            y: base,
-        },
-        POINT { x: tip, y: point },
-        POINT {
-            x: tip + tail,
-            y: base,
-        },
-    ];
-    unsafe {
-        let region = CreateRoundRectRgn(0, top, w + 1, bottom + 1, diameter, diameter);
-        if region.is_null() {
-            return region;
-        }
-        let arrow = CreatePolygonRgn(corners.as_ptr(), 3, WINDING);
-        if !arrow.is_null() {
-            CombineRgn(region, region, arrow, RGN_OR);
-            DeleteObject(arrow);
-        }
-        region
-    }
+    let gap = scale(LIST_GUIDE_GAP, dpi);
+    let mut expanded = target;
+    expanded.top -= gap;
+    expanded.bottom += gap;
+    let mut inner = bounds;
+    inner.left += gap;
+    inner.right -= gap;
+    placement(expanded, inner, w, h, edge)
 }
 
 fn work_area(monitor: HMONITOR) -> RECT {
@@ -721,7 +666,7 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
             WS_POPUP | WS_CAPTION | WS_SYSMENU
         };
         let ex = if guide {
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
         } else {
             0
         };
@@ -938,156 +883,101 @@ impl Window {
         let Page::Guide { step, .. } = &self.page else {
             return;
         };
-        let anchor = ANCHORS.get()[*step];
-        if anchor.right <= anchor.left {
+        if self.parent.is_null() {
             return;
         }
         unsafe {
-            let monitor_dpi = GetDpiForWindow(self.parent).max(96) as i32;
-            let mut origin = POINT::default();
-            ClientToScreen(self.parent, &mut origin);
-            if IsIconic(self.parent) != 0 {
+            let mut client = RECT::default();
+            if IsIconic(self.parent) != 0
+                || GetClientRect(self.parent, &mut client) == 0
+                || client.right <= 0
+                || client.bottom <= 0
+            {
                 return;
             }
-            let mut client = RECT::default();
-            let (mut target, dpi) = if *step == RUNNING_APPS_STEP {
-                if GetClientRect(self.parent, &mut client) == 0 {
-                    return;
-                }
-                apps_list_anchor(client.right, client.bottom, monitor_dpi)
-            } else {
-                let s = |n: i32| scale(n.abs(), monitor_dpi) * n.signum();
-                (
-                    RECT {
-                        left: s(anchor.left),
-                        right: s(anchor.right),
-                        top: s(anchor.top),
-                        bottom: s(anchor.bottom),
-                    },
-                    monitor_dpi,
-                )
-            };
-            OffsetRect(&mut target, origin.x, origin.y);
+            let (target, dpi) = guide_anchor(
+                *step,
+                client.right,
+                client.bottom,
+                GetDpiForWindow(self.parent).max(96) as i32,
+            );
+            let (x, y, tip, below) = guide_placement(*step, target, client, dpi);
+            let mut origin = POINT { x, y };
+            if ClientToScreen(self.parent, &mut origin) == 0 {
+                return;
+            }
             let w = scale(GUIDE_W, dpi);
             let h = scale(guide_height(*step) + TAIL, dpi);
-            let mut owner = RECT::default();
-            let bounds = if *step == RUNNING_APPS_STEP {
-                OffsetRect(&mut client, origin.x, origin.y);
-                client
-            } else {
-                let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
-                if GetWindowRect(self.parent, &mut owner) != 0 {
-                    let top = bounds.top.max(owner.top);
-                    let bottom = bounds.bottom.min(owner.bottom);
-                    if (target.top - top).max(bottom - target.bottom) >= h {
-                        bounds.top = top;
-                        bounds.bottom = bottom;
-                    }
-                }
-                bounds
-            };
-            let (x, y, tip, below) = guide_placement(*step, target, bounds, dpi);
             let mut r = RECT::default();
             GetWindowRect(self.hwnd, &mut r);
-            if r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h {
+            if r.left != origin.x
+                || r.top != origin.y
+                || r.right - r.left != w
+                || r.bottom - r.top != h
+            {
                 SetWindowPos(
                     self.hwnd,
                     null_mut(),
-                    x,
-                    y,
+                    origin.x,
+                    origin.y,
                     w,
                     h,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
             if self.balloon.get() != Some((h, dpi, tip, below)) {
-                let region = guide_region(*step, dpi, tip, below);
-                let applied = !region.is_null() && SetWindowRgn(self.hwnd, region, 1) != 0;
-                if applied {
-                    self.balloon.set(Some((h, dpi, tip, below)));
-                    InvalidateRect(self.hwnd, null(), 0);
-                } else if !region.is_null() {
-                    DeleteObject(region);
-                }
+                self.balloon.set(Some((h, dpi, tip, below)));
+                InvalidateRect(self.hwnd, null(), 0);
             }
         }
+    }
+
+    fn guide_bitmap(&self, dpi: i32, step: usize, frame: Frame) -> Option<GuideBitmap> {
+        let width = scale(GUIDE_W, dpi);
+        let h = guide_height(step);
+        let mut bitmap = GuideBitmap::new(width, scale(h + TAIL, dpi))?;
+        let (_, _, tip, below) = self.balloon.get().unwrap_or((0, dpi, width / 2, false));
+        let hc = crate::accessibility::high_contrast().then(|| {
+            let t = crate::accessibility::theme();
+            (t.neutral_background_1, t.text)
+        });
+        surface(&mut bitmap, dpi, step, tip, below, frame, hc);
+        bitmap.draw(dpi, |c| self.draw(c));
+        // GDI の文字とボタン描画で消えたアルファを、不透明な内側だけ復元する。
+        let y = self.guide_offset();
+        let top = scale(y + 12, dpi) as usize;
+        let bottom = scale(y + h - 10, dpi) as usize;
+        let margin = scale(16, dpi) as usize;
+        for row in bitmap
+            .pixels()
+            .chunks_exact_mut(width as usize)
+            .take(bottom)
+            .skip(top)
+        {
+            for p in &mut row[margin..width as usize - margin] {
+                *p |= 0xff000000;
+            }
+        }
+        Some(bitmap)
     }
 
     fn draw_guide(&self, c: &Canvas, step: usize, body: &str) {
         let y = self.guide_offset();
         let w = GUIDE_W - 2 * PAD;
         let footer = guide_footer_y(step);
-        let height = guide_height(step);
         let hc = crate::accessibility::high_contrast();
-        let t = c.theme;
-        let elapsed = MOTION.get().map_or(1500, Motion::elapsed).min(1500);
-        let (bg, text, accent, track) = if hc {
-            (t.neutral_background_1, t.text, t.text, t.border)
-        } else {
-            (
-                INK,
-                crate::design_tokens::global::color::WHITE,
-                NEON[step],
-                GLOW,
-            )
-        };
-        c.fill(
-            c.area(0, 0, GUIDE_W, height + TAIL),
-            if hc { text } else { GOLD },
-            radius::NONE,
-        );
-        if hc {
-            c.fill(
-                c.area(
-                    sp::XXS,
-                    y + sp::XXS,
-                    GUIDE_W - 2 * sp::XXS,
-                    height - 2 * sp::XXS,
-                ),
-                bg,
-                comp::CARD_RADIUS,
-            );
-        } else {
-            guide_frame(c, y, height, elapsed);
-            festive_header(c, y, elapsed, step);
-            c.fill(
-                c.area(PAD + 110, y + sp::L, 162, sp::XXL),
-                INK,
-                radius::pill(sp::XXL),
-            );
-        }
-        c.fill(
-            c.area(PAD, y + sp::L, 104, sp::XXL),
-            accent,
-            radius::pill(sp::XXL),
-        );
+        let foreground = |color| if hc { c.theme.text } else { color };
         c.label(
-            c.area(PAD, y + sp::L, 104, sp::XXL),
+            c.area(PAD, y + sp::XL, BADGE_WIDTH, sp::XXL),
             &format!("STEP {} / {GUIDE_STEPS}", step + 1),
-            bg,
+            foreground(ICE),
             true,
             true,
         );
-        for (i, color) in NEON.iter().enumerate() {
-            let x = PAD + 116 + i as i32 * 26;
-            c.fill(c.area(x, y + sp::XXL, 20, sp::S), track, radius::MEDIUM);
-            if i <= step {
-                let extent = if i == step && !hc && !completing() {
-                    (elapsed / 16).clamp(2, 20) as i32
-                } else {
-                    20
-                };
-                c.fill(
-                    c.area(x, y + sp::XXL, extent, sp::S),
-                    if hc { text } else { *color },
-                    radius::MEDIUM,
-                );
-            }
-        }
         c.text_with(
-            c.area(PAD, y + 50, w, CONTROL),
+            c.area(PAD, y + 52, w, CONTROL),
             TITLES[step],
-            text,
+            foreground(crate::design_tokens::global::color::WHITE),
             c.title,
             false,
         );
@@ -1096,28 +986,24 @@ impl Window {
             TITLES[step],
             self.buttons()[self.focus].3
         );
-        let description_text = if GUIDE_HELP.get() { &help } else { body };
-        let text_end = 96
-            + description(
-                c,
-                description_text,
-                c.area(PAD, y + 96, w, footer - 108),
-                text,
-            );
+        description(
+            c,
+            if GUIDE_HELP.get() { &help } else { body },
+            c.area(PAD, y + 92, w, footer - 108),
+            foreground(GUIDE_TEXT),
+        );
+        c.fill(
+            c.area(PAD, y + footer - sp::M, w, 1),
+            foreground(GUIDE_RULE),
+            radius::NONE,
+        );
         c.label(
-            c.area(PAD, y + footer, 108, CONTROL),
-            if completing() {
-                "設定ガイド完了！"
-            } else {
-                "F1  操作方法"
-            },
-            accent,
-            true,
+            c.area(PAD, y + footer, 120, CONTROL),
+            "F1  操作方法",
+            foreground(GUIDE_HINT),
+            false,
             false,
         );
-        if !hc {
-            confetti(c, y, elapsed, text_end, footer);
-        }
     }
 
     fn draw(&self, c: &Canvas) {
@@ -1299,9 +1185,6 @@ impl Window {
         })
     }
     fn activate(&mut self, i: usize) -> Effect {
-        if completing() {
-            return Effect::Idle;
-        }
         match &mut self.page {
             Page::AudioScope => {
                 return Effect::Finish(Some(DialogResult::AudioScope(Some(i == 1))));
@@ -1335,7 +1218,6 @@ impl Window {
             Page::Guide { step, .. } => {
                 match i {
                     0 if *step + 1 < GUIDE_STEPS => *step += 1,
-                    0 if start_motion(self.hwnd, self.parent, true) => return Effect::None,
                     0 | 1 => return self.cancel(),
                     2 if *step > 0 => {
                         *step -= 1;
@@ -1347,7 +1229,7 @@ impl Window {
                     _ => return Effect::None,
                 }
                 self.move_guide();
-                start_motion(self.hwnd, self.parent, false);
+                start_motion(self.hwnd, self.parent, true);
             }
             Page::Close {
                 autostart: auto,
@@ -1374,36 +1256,42 @@ impl Window {
         Effect::None
     }
     fn message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Effect> {
-        let dpi = if matches!(
-            self.page,
-            Page::Guide {
-                step: RUNNING_APPS_STEP,
-                ..
-            }
-        ) && let Some((_, dpi, _, _)) = self.balloon.get()
-        {
-            dpi
-        } else {
-            unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32
-        };
+        let dpi = self.balloon.get().map_or_else(
+            || unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32,
+            |(_, dpi, ..)| dpi,
+        );
         let x = (lp as i16 as i32) * 96 / dpi;
         let y = ((lp >> 16) as i16 as i32) * 96 / dpi;
         match msg {
             WM_CLOSE => return Some(self.cancel()),
             WM_PAINT => {
-                paint_at_dpi(self.hwnd, dpi, |c| self.draw(c));
+                if let Page::Guide { step, .. } = self.page {
+                    let mut ps = PAINTSTRUCT::default();
+                    unsafe {
+                        BeginPaint(self.hwnd, &mut ps);
+                    }
+                    let painted = self
+                        .guide_bitmap(dpi, step, Frame::current())
+                        .is_some_and(|b| b.present(self.hwnd));
+                    unsafe {
+                        EndPaint(self.hwnd, &ps);
+                    }
+                    if !painted {
+                        return Some(self.cancel());
+                    }
+                } else {
+                    paint_at_dpi(self.hwnd, dpi, |c| self.draw(c));
+                }
                 return Some(Effect::None);
             }
             WM_TIMER if wp == GUIDE_TIMER && matches!(self.page, Page::Guide { .. }) => {
-                if let Some(motion) = MOTION.get() {
-                    if motion.finished() || crate::accessibility::high_contrast() {
-                        stop_motion(self.hwnd);
-                        if motion.final_burst {
-                            return Some(self.cancel());
-                        }
-                    }
-                    unsafe { InvalidateRect(self.parent, null(), 0) };
+                if MOTION.get().is_none() || unsafe { IsIconic(self.parent) } != 0 {
+                    return Some(Effect::Idle);
                 }
+                if crate::accessibility::high_contrast() {
+                    stop_motion(self.hwnd);
+                }
+                unsafe { InvalidateRect(self.parent, null(), 0) };
             }
             WM_TIMER => {
                 if let Page::Level {
@@ -1690,38 +1578,32 @@ pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option
         assert_eq!(y + h + scale(LIST_GUIDE_GAP, c.dpi), list.top);
         assert_eq!(x + tip, list.left + (list.right - list.left) / 2);
     }
-    MOTION.set(Some(Motion {
-        started: std::time::Instant::now() - std::time::Duration::from_millis(240),
-        final_burst: false,
-    }));
+    assert!(x >= bounds.left && y >= bounds.top);
+    assert!(x + w <= bounds.right && y + h <= bounds.bottom);
+    let frame = Frame::at(SWEEP_MS / 2, true);
     for r in [Some(target), extra].into_iter().flatten() {
         let px = pixels(r);
         assert!(px.bottom <= y || px.top >= y + h || px.left >= x + w || px.right <= x);
+        let x = px.left + scale(sp::XXL, c.dpi);
+        let y = px.top - scale(4, c.dpi);
+        let before = unsafe { GetPixel(c.dc, x, y) };
+        let inside = unsafe { GetPixel(c.dc, x, px.top + 1) };
         highlight(c, r);
-    }
-    unsafe {
-        let saved = SaveDC(c.dc);
-        SetViewportOrgEx(c.dc, x, y, null_mut());
-        let region = guide_region(step, c.dpi, tip, below);
-        assert!(!region.is_null());
-        if step == RUNNING_APPS_STEP {
-            assert_ne!(PtInRegion(region, tip, h - 2), 0);
-            assert_eq!(PtInRegion(region, tip + scale(TAIL, c.dpi), h - 2), 0);
-        }
-        OffsetRgn(region, x, y);
-        SelectClipRgn(c.dc, region);
-        window.draw(c);
-        RestoreDC(c.dc, saved);
-        DeleteObject(region);
-    }
-    stop_motion(null_mut());
-    if !crate::accessibility::high_contrast() {
-        for r in [Some(target), extra].into_iter().flatten() {
-            let x = scale(r.left + sp::XXL, c.dpi);
-            let y = scale(r.top, c.dpi) - 1;
-            assert_eq!(unsafe { GetPixel(c.dc, x, y) }, LIGHT_GOLD);
+        assert_eq!(unsafe { GetPixel(c.dc, x, px.top + 1) }, inside);
+        if !crate::accessibility::high_contrast() {
+            assert_ne!(unsafe { GetPixel(c.dc, x, y) }, before);
         }
     }
+    let mut card = window.guide_bitmap(c.dpi, step, frame).unwrap();
+    let arrow_y = if below {
+        scale(7, c.dpi)
+    } else {
+        h - scale(7, c.dpi)
+    };
+    let center = (arrow_y * w + tip) as usize;
+    assert_eq!(card.pixels()[center] >> 24, 255);
+    assert_eq!(card.pixels()[center + scale(TAIL, c.dpi) as usize] >> 24, 0);
+    card.composite(c, x, y);
     if c.dpi == 96 {
         crate::ui::save_preview(c, &format!("tutorial_step{}", step + 1));
     }
@@ -1731,7 +1613,7 @@ pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option
 fn running_apps_guide_fits_when_parent_uses_compact_scaling() {
     let width = 1500;
     let height = 800;
-    let (mut target, dpi) = apps_list_anchor(width, height, 192);
+    let (mut target, dpi) = guide_anchor(RUNNING_APPS_STEP, width, height, 192);
     assert!(dpi < 192);
     let bounds = RECT {
         left: -width,
@@ -1752,73 +1634,106 @@ fn running_apps_guide_fits_when_parent_uses_compact_scaling() {
 }
 
 #[test]
-fn guide_effects_bounce_then_settle_without_covering_text_or_controls() {
-    assert!(spring(64) > 0 && spring(160) < 0);
-    assert_eq!(spring(1500), 0);
-    assert_ne!(rainbow(0.), rainbow(0.5));
-    assert_eq!(rainbow(0.), rainbow(1.));
+fn guide_sweep_is_single_and_breath_is_restrained() {
+    assert_eq!(Frame::at(0, false).sweep, None);
+    assert_eq!(Frame::at(0, true).sweep, Some(0.));
+    assert_eq!(Frame::at(SWEEP_MS / 2, true).sweep, Some(0.5));
+    for ms in [SWEEP_MS, ORBIT_MS, ORBIT_MS + 1] {
+        assert_eq!(Frame::at(ms, true).sweep, None);
+    }
+    for ms in 0..=ORBIT_MS {
+        assert!((0.82..=1.).contains(&Frame::at(ms, true).breath()));
+    }
+    assert_eq!(orbit(0.), orbit(1.));
+    assert_eq!(orbit(0.38), ICE);
+    assert_eq!(orbit(0.60), CHAMPAGNE);
+}
+
+#[test]
+fn guide_shimmer_progresses_once_and_settles_without_residue() {
+    for dpi in [96, 120, 144, 192] {
+        let w = preview_window(Page::Guide {
+            step: 1,
+            text: steps("Ctrl+Alt+F11"),
+        });
+        let width = scale(GUIDE_W, dpi);
+        w.balloon.set(Some((
+            scale(guide_height(1) + TAIL, dpi),
+            dpi,
+            width / 2,
+            false,
+        )));
+        let top = |frame: Frame| {
+            let mut card = w.guide_bitmap(dpi, 1, frame).unwrap();
+            card.pixels()[..scale(sp::XL, dpi) as usize * width as usize].to_vec()
+        };
+        // 光沢は上部だけを横切り、進行に応じて位置が変わる。
+        let early = top(Frame::at(SWEEP_MS / 4, true));
+        let late = top(Frame::at(SWEEP_MS * 3 / 4, true));
+        assert_ne!(early, late);
+        // 収束後は遷移の有無にかかわらず同じ画素になり、残像を残さない。
+        let settled = SWEEP_MS + 40;
+        assert_eq!(
+            top(Frame::at(settled, true)),
+            top(Frame::at(settled, false))
+        );
+    }
+}
+
+#[test]
+fn guide_motion_preserves_text_and_button_pixels() {
     let plays = AUDITION_CALLS.get();
     for dpi in [96, 120, 144, 192] {
-        for step in [1, RUNNING_APPS_STEP, GUIDE_STEPS - 1] {
+        for step in 0..GUIDE_STEPS {
             let w = preview_window(Page::Guide {
                 step,
                 text: steps("Ctrl+Alt+Shift+Win+F11"),
             });
             let height = guide_height(step) + TAIL;
-            w.balloon.set(Some((scale(height, dpi), dpi, 0, true)));
-            crate::ui::test_canvas(GUIDE_W, height, dpi, |c| {
-                let sample =
-                    |x: i32, y: i32| unsafe { GetPixel(c.dc, scale(x, dpi), scale(y, dpi)) };
-                let draw = || {
-                    w.draw(c);
-                    let mut pixels = Vec::new();
-                    for y in (96..144).step_by(8) {
-                        for x in (PAD..GUIDE_W - PAD).step_by(12) {
-                            pixels.push(sample(x, y + TAIL));
-                        }
+            let below = step == 0;
+            let width = scale(GUIDE_W, dpi);
+            w.balloon
+                .set(Some((scale(height, dpi), dpi, width / 2, below)));
+            let mut a = w.guide_bitmap(dpi, step, Frame::default()).unwrap();
+            let mut b = w
+                .guide_bitmap(dpi, step, Frame::at(SWEEP_MS / 2, true))
+                .unwrap();
+            let y = w.guide_offset();
+            let first = scale(y + 86, dpi) as usize;
+            let last = scale(y + guide_height(step) - 12, dpi) as usize;
+            let margin = scale(PAD - 2, dpi) as usize;
+            for (a, b) in a
+                .pixels()
+                .chunks_exact(width as usize)
+                .zip(b.pixels().chunks_exact(width as usize))
+                .take(last)
+                .skip(first)
+            {
+                let inner = margin..width as usize - margin;
+                assert_eq!(a[inner.clone()], b[inner.clone()]);
+                assert!(a[inner].iter().all(|p| p >> 24 == 255));
+            }
+            for (i, (x, y, b, ..)) in w.buttons().into_iter().enumerate() {
+                for px in [scale(x, dpi), scale(x + b, dpi) - 1] {
+                    for py in [scale(y, dpi), scale(y + CONTROL, dpi) - 1] {
+                        assert_eq!(w.hit(px * 96 / dpi, py * 96 / dpi), Some(i));
                     }
-                    for (i, (x, y, width, ..)) in w.buttons().into_iter().enumerate() {
-                        let r = c.area(x, y, width, CONTROL);
-                        for px in [r.left, (r.left + r.right) / 2, r.right - 1] {
-                            for py in [r.top, (r.top + r.bottom) / 2, r.bottom - 1] {
-                                assert_eq!(w.hit(px * 96 / dpi, py * 96 / dpi), Some(i));
-                                pixels.push(unsafe { GetPixel(c.dc, px, py) });
-                            }
-                        }
-                    }
-                    pixels
-                };
-                let steady = draw();
-                MOTION.set(Some(Motion {
-                    started: std::time::Instant::now() - std::time::Duration::from_millis(240),
-                    final_burst: step == GUIDE_STEPS - 1,
-                }));
-                assert_eq!(steady, draw());
-                stop_motion(null_mut());
-            });
+                }
+            }
         }
     }
     assert_eq!(AUDITION_CALLS.get(), plays);
 }
 
 #[test]
-fn silent_motion_settles_and_cleans_up() {
+fn silent_motion_cleans_up() {
     let plays = AUDITION_CALLS.get();
-    for final_burst in [false, true] {
-        let mut motion = Motion {
-            started: std::time::Instant::now(),
-            final_burst,
-        };
-        assert!(!motion.finished());
-        MOTION.set(Some(motion));
-        assert_eq!(completing(), final_burst);
-        motion.started -= std::time::Duration::from_millis(800);
-        assert_eq!(motion.finished(), final_burst);
-        motion.started -= std::time::Duration::from_secs(1);
-        assert!(motion.finished());
-        stop_motion(null_mut());
-        assert!(MOTION.get().is_none());
-    }
+    MOTION.set(Some(Motion {
+        started: std::time::Instant::now(),
+        transition: true,
+    }));
+    stop_motion(null_mut());
+    assert!(MOTION.get().is_none());
     let mut w = preview_window(Page::Guide {
         step: 0,
         text: steps(""),
@@ -1835,15 +1750,6 @@ fn silent_motion_settles_and_cleans_up() {
         w.activate(0),
         Effect::Finish(Some(DialogResult::Tutorial))
     ));
-    MOTION.set(Some(Motion {
-        started: std::time::Instant::now() - std::time::Duration::from_secs(1),
-        final_burst: true,
-    }));
-    assert!(matches!(
-        w.message(WM_TIMER, GUIDE_TIMER, 0),
-        Some(Effect::Finish(Some(DialogResult::Tutorial)))
-    ));
-    assert!(MOTION.get().is_none());
     assert_eq!(AUDITION_CALLS.get(), plays);
 }
 

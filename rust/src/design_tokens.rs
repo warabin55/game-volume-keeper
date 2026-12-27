@@ -342,30 +342,16 @@ pub mod component {
         pub const GUIDE_W: i32 = 448;
         // チュートリアルに限定した配色。通常の設定画面には適用しない。
         use crate::design_tokens::global::color::rgb;
-        pub const INK: u32 = rgb(0x17112f);
-        pub const HEADLINE: u32 = rgb(0x30205b);
-        pub const GLOW: u32 = rgb(0x6643ba);
-        pub const GOLD: u32 = rgb(0xffce43);
-        pub const LIGHT_GOLD: u32 = rgb(0xfff4ae);
-        pub const CRIMSON: u32 = rgb(0xa6093c);
-        pub const RAY: u32 = rgb(0x622383);
-        pub const SPECTRUM: [u32; 7] = [
-            rgb(0xff307a),
-            rgb(0xff8433),
-            GOLD,
-            rgb(0x58ff95),
-            rgb(0x1edcff),
-            rgb(0x876bff),
-            rgb(0xff48ea),
-        ];
-        pub const NEON: [u32; 6] = [
-            rgb(0x51f6ff),
-            rgb(0xa1ff7a),
-            rgb(0xffdc60),
-            rgb(0xff90d8),
-            rgb(0xc2a3ff),
-            rgb(0x64f9ce),
-        ];
+        pub const SLATE_TOP: u32 = rgb(0x1a1d24);
+        pub const SLATE_BOTTOM: u32 = rgb(0x15181f);
+        pub const BADGE: u32 = rgb(0x141820);
+        pub const CYAN: u32 = rgb(0x56ccf2);
+        pub const ICE: u32 = rgb(0x75caff);
+        pub const CHAMPAGNE: u32 = rgb(0xf2c94c);
+        pub const DOT: u32 = rgb(0x63758b);
+        pub const GUIDE_TEXT: u32 = rgb(0xe2e8f0);
+        pub const GUIDE_HINT: u32 = rgb(0xadbed1);
+        pub const GUIDE_RULE: u32 = rgb(0x313944);
         pub const GUIDE_Y: i32 = BODY_Y + ty::BODY_1.line * 8 + FOOTER_GAP;
         pub const GUIDE_H: i32 = GUIDE_Y + CONTROL + super::DOCK_Y;
         pub const TAIL: i32 = sp::M;
@@ -626,14 +612,17 @@ mod tests {
     #[test]
     fn guide_palette_is_readable() {
         use component::dialog::*;
-        for bg in [RAY, GLOW, CRIMSON] {
-            assert!(contrast(WHITE, bg) >= 4.5);
+        for bg in [SLATE_TOP, SLATE_BOTTOM, BADGE] {
+            for text in [WHITE, GUIDE_TEXT, GUIDE_HINT, ICE, CYAN] {
+                assert!(contrast(text, bg) >= 4.5);
+            }
+            for stroke in [CYAN, ICE, CHAMPAGNE, DOT] {
+                assert!(contrast(stroke, bg) >= 3.);
+            }
         }
-        assert!(contrast(LIGHT_GOLD, CRIMSON) >= 4.5);
-        assert!(contrast(INK, GOLD) >= 4.5);
-        for color in NEON.into_iter().chain([WHITE]) {
-            for bg in [INK, HEADLINE] {
-                assert!(contrast(color, bg) >= 4.5);
+        for bg in [rgb(0x141414), rgb(0x242424), rgb(0x2e2e2e), rgb(0x3a3a3a)] {
+            for focus in [CYAN, ICE, CHAMPAGNE] {
+                assert!(contrast(focus, bg) >= 3.);
             }
         }
     }
