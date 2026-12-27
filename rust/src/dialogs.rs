@@ -1,8 +1,12 @@
 //! Owned, modeless onboarding windows. The main loop continues receiving
 //! mixer snapshots and the controller commits changes only after confirmation.
 use crate::{
+    design_tokens::{
+        component::{self as comp, Button as Kind, CONTROL, dialog::*},
+        global::{radius, space as sp},
+    },
     preview::{MAX_AUDITION_LUFS, Playback, Preview},
-    ui::{Canvas, paint},
+    ui::{Canvas, apply_window_theme, paint, scaled as scale},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -11,22 +15,14 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const WIDTH: i32 = 468;
-const GUIDE_W: i32 = 400;
-const GUIDE_H: i32 = 190;
-const TAIL: i32 = 13;
-const GUIDE_BLUE: u32 = 0xff8d4c;
-const GUIDE_CARD: u32 = 0x2e2522;
-const FG: u32 = 0xfff8f4;
-const DIM: u32 = 0xc2afaa;
-const BLUE: u32 = 0xde6734;
-const LIGHT: u32 = 0xffb388;
-const PANEL: u32 = 0x453c36;
+const SLIDER_LEFT: i32 = PAD + comp::THUMB / 2;
+const SLIDER_SPAN: i32 = WIDTH - 2 * SLIDER_LEFT;
+
 const GUIDE_STEPS: usize = 4;
 const TITLES: [&str; GUIDE_STEPS] = [
     "目標音量を決める",
@@ -126,6 +122,7 @@ struct Window {
     page: Page,
     focus: usize,
     pressed: Option<usize>,
+    hover: Option<usize>,
     balloon: Cell<Option<(i32, i32, bool)>>,
 }
 type Picker = JoinHandle<Option<DialogResult>>;
@@ -192,7 +189,7 @@ pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
     open(
         parent,
         "目標音量の初期設定",
-        266,
+        LEVEL_HEIGHT,
         Page::Level {
             target: LevelTarget::new(target),
             preview: Preview::new(),
@@ -224,7 +221,7 @@ pub fn confirm_close(
     open(
         parent,
         "GameVolumeKeeper",
-        190,
+        CLOSE_HEIGHT,
         Page::Close {
             armed,
             autostart,
@@ -273,9 +270,7 @@ pub fn follow_guide() {
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
-fn scale(x: i32, dpi: i32) -> i32 {
-    (x * dpi + 48) / 96
-}
+
 fn clamp_pos(p: i32, min: i32, max: i32) -> i32 {
     p.min(max).max(min)
 }
@@ -362,7 +357,7 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
             return;
         }
         if !guide {
-            DwmSetWindowAttribute(hwnd, 20, (&1i32 as *const i32).cast(), 4);
+            apply_window_theme(hwnd);
         }
         let window = Window {
             parent,
@@ -370,6 +365,7 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
             page,
             focus: 0,
             pressed: None,
+            hover: None,
             balloon: Cell::new(None),
         };
         window.move_guide();
@@ -384,74 +380,121 @@ fn open(parent: HWND, title: &str, height: i32, page: Page) {
 
 fn slider(x: i32) -> i32 {
     MIN_TENTHS
-        + ((x - 28).clamp(0, WIDTH - 56) * (MAX_TENTHS - MIN_TENTHS) + (WIDTH - 56) / 2)
-            / (WIDTH - 56)
+        + ((x - SLIDER_LEFT).clamp(0, SLIDER_SPAN) * (MAX_TENTHS - MIN_TENTHS) + SLIDER_SPAN / 2)
+            / SLIDER_SPAN
 }
 fn caption(c: &Canvas, text: &str) {
-    c.label(c.area(22, 14, WIDTH - 44, 28), text, FG, true, false);
+    c.text_with(
+        c.area(PAD, HEADER_Y, BODY_WIDTH, CONTROL),
+        text,
+        c.theme.text,
+        c.title,
+        false,
+    );
 }
 fn body(c: &Canvas, text: &str) {
-    description(c, text, c.area(22, 51, WIDTH - 44, 94), DIM);
+    description(
+        c,
+        text,
+        c.area(PAD, BODY_Y, BODY_WIDTH, VALUE_Y - BODY_Y),
+        c.theme.muted,
+    );
 }
+
 fn description(c: &Canvas, text: &str, mut rect: RECT, color: u32) {
     unsafe {
         let old = SelectObject(c.dc, c.body);
+        let text = wide(text);
+        let flags = DT_NOPREFIX | DT_WORDBREAK | DT_LEFT;
+        let fits = || {
+            let mut measured = rect;
+            DrawTextW(c.dc, text.as_ptr(), -1, &mut measured, flags | DT_CALCRECT);
+            measured.bottom <= rect.bottom && measured.right <= rect.right
+        };
+        if !fits() {
+            SelectObject(c.dc, c.caption);
+            #[cfg(test)]
+            assert!(fits(), "{} dpi で本文が収まりません", c.dpi);
+        }
         SetTextColor(c.dc, color);
-        DrawTextW(
-            c.dc,
-            wide(text).as_ptr(),
-            -1,
-            &mut rect,
-            DT_NOPREFIX | DT_WORDBREAK | DT_LEFT,
-        );
+        DrawTextW(c.dc, text.as_ptr(), -1, &mut rect, flags);
         SelectObject(c.dc, old);
     }
 }
 
-// Client DIPs for action buttons; keyboard focus and mouse use the same order.
-type Button = (i32, i32, i32, &'static str, u32);
+// マウスとキーボードが同じボタン順序・座標を参照する。
+type Button = (i32, i32, i32, &'static str, Kind);
+
 impl Window {
     fn buttons(&self) -> Vec<Button> {
         match &self.page {
             Page::Level { preview, .. } => vec![
                 (
-                    22,
-                    180,
-                    125,
+                    PAD,
+                    LEVEL_Y,
+                    136,
                     match preview.playback() {
                         Playback::Starting | Playback::Playing => "サンプルを停止",
                         Playback::Stopping => "停止処理中",
                         Playback::Idle => "サンプルを再生",
                     },
-                    PANEL,
+                    Kind::Secondary,
                 ),
-                (242, 180, 88, "後で設定", PANEL),
-                (340, 180, 106, "この値を使う", BLUE),
+                (
+                    WIDTH - PAD - 112 - BUTTON_GAP - 96,
+                    LEVEL_Y,
+                    96,
+                    "後で設定",
+                    Kind::Secondary,
+                ),
+                (
+                    WIDTH - PAD - 112,
+                    LEVEL_Y,
+                    112,
+                    "この値を使う",
+                    Kind::Primary,
+                ),
             ],
             Page::Guide { step, .. } => {
+                let y = GUIDE_Y + self.guide_offset();
+                let width = 80;
+                let next = GUIDE_W - PAD - width;
+                let skip = next - BUTTON_GAP - width;
                 let mut buttons = vec![
                     (
-                        300,
-                        145 + self.guide_offset(),
-                        78,
+                        next,
+                        y,
+                        width,
                         if *step + 1 == GUIDE_STEPS {
                             "完了"
                         } else {
                             "次へ"
                         },
-                        GUIDE_BLUE,
+                        Kind::Primary,
                     ),
-                    (211, 145 + self.guide_offset(), 79, "スキップ", PANEL),
+                    (skip, y, width, "スキップ", Kind::Subtle),
                 ];
                 if *step > 0 {
-                    buttons.push((122, 145 + self.guide_offset(), 79, "戻る", PANEL));
+                    buttons.push((skip - BUTTON_GAP - width, y, width, "戻る", Kind::Secondary));
                 }
                 buttons
             }
             Page::Close { .. } => vec![
-                (22, 132, 132, "トレイに最小化", BLUE),
-                (164, 132, 118, "アプリを終了", 0x5244a7),
-                (340, 132, 106, "キャンセル", PANEL),
+                (PAD, CLOSE_Y, 136, "トレイに最小化", Kind::Primary),
+                (
+                    PAD + 136 + BUTTON_GAP,
+                    CLOSE_Y,
+                    120,
+                    "アプリを終了",
+                    Kind::Danger,
+                ),
+                (
+                    WIDTH - PAD - 112,
+                    CLOSE_Y,
+                    112,
+                    "キャンセル",
+                    Kind::Secondary,
+                ),
             ],
         }
     }
@@ -462,13 +505,13 @@ impl Window {
                 can_autostart: true,
                 ..
             }
-        ) && (20..420).contains(&x)
-            && (83..117).contains(&y)
+        ) && (PAD..WIDTH - PAD).contains(&x)
+            && (CHECK_Y..CHECK_Y + CONTROL).contains(&y)
         {
             return Some(3);
         }
         self.buttons().iter().position(|&(left, top, w, ..)| {
-            (left..left + w).contains(&x) && (top..top + 32).contains(&y)
+            (left..left + w).contains(&x) && (top..top + CONTROL).contains(&y)
         })
     }
     fn guide_offset(&self) -> i32 {
@@ -514,7 +557,7 @@ impl Window {
                     bounds.bottom = bottom;
                 }
             }
-            let (x, y, tip, below) = placement(target, bounds, w, h, tail + 1);
+            let (x, y, tip, below) = placement(target, bounds, w, h, tail + s(comp::CARD_RADIUS));
             let mut r = RECT::default();
             GetWindowRect(self.hwnd, &mut r);
             if r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h {
@@ -534,7 +577,9 @@ impl Window {
                 } else {
                     (0, h - tail, h - tail - 1, h)
                 };
-                let region = CreateRectRgn(0, body_top, w, body_bottom);
+                let diameter = s(2 * comp::CARD_RADIUS);
+                let region =
+                    CreateRoundRectRgn(0, body_top, w + 1, body_bottom + 1, diameter, diameter);
                 let corners = [
                     POINT {
                         x: tip - tail,
@@ -565,6 +610,21 @@ impl Window {
     }
 
     fn draw(&self, c: &Canvas) {
+        let t = c.theme;
+        if !matches!(self.page, Page::Guide { .. }) {
+            let footer = if matches!(self.page, Page::Level { .. }) {
+                LEVEL_Y
+            } else {
+                CLOSE_Y
+            } - comp::DOCK_Y;
+            let edge = comp::CARD_PADDING;
+            c.surface(
+                c.area(edge, sp::S, WIDTH - 2 * edge, footer - 2 * sp::S),
+                t.card(),
+                comp::CARD_RADIUS,
+            );
+            c.dock(footer, c.height - footer);
+        }
         match &self.page {
             Page::Level {
                 target,
@@ -581,50 +641,65 @@ impl Window {
                         "サンプルは Windows の既定の出力で鳴ります。\n普段使うヘッドホンやスピーカーを既定にして試聴してください。"
                     },
                 );
+                c.surface(
+                    c.area(PAD - sp::XS, VALUE_Y, BODY_WIDTH + 2 * sp::XS, 2 * CONTROL),
+                    t.well(),
+                    comp::CONTROL_RADIUS,
+                );
                 c.label(
-                    c.area(22, 102, 390, 26),
+                    c.area(PAD, VALUE_Y, BODY_WIDTH, CONTROL),
                     &target.label(),
-                    LIGHT,
+                    t.accent,
                     true,
                     false,
                 );
-                let span = MAX_TENTHS - MIN_TENTHS;
-                let x =
-                    28 + ((target.audition_tenths - MIN_TENTHS) * (WIDTH - 56) + span / 2) / span;
-                c.fill(c.area(28, 146, WIDTH - 56, 5), PANEL, 2);
-                c.fill(c.area(28, 146, x - 28, 5), BLUE, 2);
-                c.fill(c.area(x - 8, 140, 16, 16), LIGHT, 8);
-                c.label(c.area(22, 219, WIDTH - 44, 28), status, DIM, false, false);
+                let fraction = f64::from(target.audition_tenths - MIN_TENTHS)
+                    / f64::from(MAX_TENTHS - MIN_TENTHS);
+                c.slider(PAD, SLIDER_Y, BODY_WIDTH, fraction, true);
+                c.text_with(
+                    c.area(PAD, STATUS_Y, BODY_WIDTH, sp::XXL),
+                    status,
+                    t.muted,
+                    c.caption,
+                    false,
+                );
             }
             Page::Guide { step, text } => {
                 let offset = self.guide_offset();
-                c.fill(c.area(0, 0, GUIDE_W, GUIDE_H + TAIL), GUIDE_BLUE, 0);
                 c.fill(
-                    c.area(2, offset + 2, GUIDE_W - 4, GUIDE_H - 4),
-                    GUIDE_CARD,
-                    0,
+                    c.area(0, 0, GUIDE_W, GUIDE_H + TAIL),
+                    t.border,
+                    radius::NONE,
                 );
+                c.surface(
+                    c.area(0, offset, GUIDE_W, GUIDE_H),
+                    t.card(),
+                    comp::CARD_RADIUS,
+                );
+                c.dock(offset + GUIDE_Y - comp::DOCK_Y, comp::DOCK_HEIGHT);
+                let width = GUIDE_W - 2 * PAD;
                 c.label(
-                    c.area(20, offset + 12, GUIDE_W - 40, 29),
+                    c.area(PAD, offset + HEADER_Y, width, CONTROL),
                     TITLES[*step],
-                    FG,
+                    t.text,
                     true,
                     false,
                 );
                 description(
                     c,
                     &text[*step],
-                    c.area(20, offset + 49, GUIDE_W - 40, 86),
-                    FG,
+                    c.area(PAD, offset + BODY_Y, width, GUIDE_Y - FOOTER_GAP - BODY_Y),
+                    t.muted,
                 );
                 c.label(
-                    c.area(22, offset + 145, 100, 32),
+                    c.area(PAD, offset + GUIDE_Y, 112, CONTROL),
                     &format!("{} / {GUIDE_STEPS}", step + 1),
-                    LIGHT,
+                    t.accent,
                     true,
                     false,
                 );
             }
+
             Page::Close {
                 armed,
                 autostart: auto,
@@ -634,36 +709,42 @@ impl Window {
             } => {
                 caption(c, "設定画面を閉じますか？");
                 body(c, close_behavior(*armed));
+                c.check_mark(PAD, CHECK_Y, *auto, *can_autostart);
                 if self.focus == 3 {
-                    c.fill(c.area(20, 89, 23, 23), LIGHT, 6);
-                }
-                c.fill(
-                    c.area(22, 91, 19, 19),
-                    if *auto && *can_autostart { BLUE } else { PANEL },
-                    4,
-                );
-                if *auto {
-                    c.label(c.area(22, 91, 19, 19), "✓", FG, true, true);
+                    c.focus(
+                        c.area(PAD - sp::XS, CHECK_Y, BODY_WIDTH + 2 * sp::XS, CONTROL),
+                        comp::CONTROL_RADIUS,
+                    );
                 }
                 c.label(
-                    c.area(50, 83, 392, 34),
+                    c.area(
+                        PAD + comp::CHECK_LABEL,
+                        CHECK_Y,
+                        BODY_WIDTH - comp::CHECK_LABEL,
+                        CONTROL,
+                    ),
                     unavailable.unwrap_or(if *can_autostart {
                         "Windows 起動時に自動起動（次回自動起動）"
                     } else {
                         "Windows 起動時に自動起動（制御モードで変更可能）"
                     }),
-                    FG,
+                    if *can_autostart { t.text } else { t.disabled },
                     false,
                     false,
                 );
             }
         }
-        for (i, (x, y, w, label, color)) in self.buttons().into_iter().enumerate() {
+        for (i, (x, y, w, label, kind)) in self.buttons().into_iter().enumerate() {
+            let hover = self.hover == Some(i);
+            let r = c.area(x, y, w, CONTROL);
+            c.button(
+                r,
+                label,
+                t.button(kind, true, hover, hover && self.pressed == Some(i)),
+            );
             if i == self.focus {
-                c.fill(c.area(x - 2, y - 2, w + 4, 36), LIGHT, 8);
+                c.focus(r, comp::CONTROL_RADIUS);
             }
-            c.fill(c.area(x, y, w, 32), color, 6);
-            c.label(c.area(x, y, w, 32), label, FG, false, true);
         }
     }
 }
@@ -866,6 +947,7 @@ impl Window {
             },
             WM_LBUTTONDOWN => {
                 self.pressed = self.hit(x, y);
+                self.hover = self.pressed;
                 if let Some(i) = self.pressed {
                     self.focus = i;
                     unsafe {
@@ -878,8 +960,8 @@ impl Window {
                     preview,
                     ..
                 } = &mut self.page
-                    && (132..=166).contains(&y)
-                    && (20..WIDTH - 19).contains(&x)
+                    && (SLIDER_Y..SLIDER_Y + CONTROL).contains(&y)
+                    && (PAD..WIDTH - PAD).contains(&x)
                 {
                     *drag = true;
                     unsafe {
@@ -889,7 +971,22 @@ impl Window {
                     preview.set_volume(target.audition());
                 }
             }
+            0x02a3 => self.hover = None,
             WM_MOUSEMOVE | WM_LBUTTONUP => {
+                let hit = self.hit(x, y);
+                let changed = self.hover != hit;
+                self.hover = hit;
+                if changed && hit.is_some() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        TrackMouseEvent(&mut track);
+                    }
+                }
                 if let Page::Level {
                     drag: true,
                     target,
@@ -916,7 +1013,7 @@ impl Window {
                             return Some(self.activate(i));
                         }
                     }
-                } else {
+                } else if !changed {
                     return Some(Effect::Idle);
                 }
             }
@@ -945,6 +1042,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     w.take();
                 }
             });
+        }
+        if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE) {
+            apply_window_theme(hwnd);
+            InvalidateRect(hwnd, null(), 0);
         }
         if msg == WM_DPICHANGED && lp != 0 {
             let r = *(lp as *const RECT);
@@ -1067,6 +1168,75 @@ fn choose(parent: usize, folder: bool) -> windows::core::Result<DialogResult> {
 mod tests {
     use super::*;
     #[test]
+    fn fluent_dialog_button_bounds_and_japanese_text_fit() {
+        for dpi in [96, 120, 144, 192] {
+            let mut window = Window {
+                parent: null_mut(),
+                hwnd: null_mut(),
+                focus: 0,
+                pressed: None,
+                hover: None,
+                balloon: Cell::new(None),
+                page: Page::Close {
+                    armed: true,
+                    autostart: true,
+                    can_autostart: true,
+                    startup_snapshot: crate::startup::Status::Off,
+                    unavailable: None,
+                },
+            };
+            let check = |w: &Window, width, height| {
+                crate::ui::test_canvas(width, height, dpi, |c| {
+                    c.fill(
+                        c.area(0, 0, c.width, c.height),
+                        c.theme.neutral_background_2,
+                        radius::NONE,
+                    );
+                    w.draw(c);
+                    let buttons = w.buttons();
+                    let bar = buttons[0].1 - comp::DOCK_Y;
+                    let pixel = |x, y| unsafe { GetPixel(c.dc, scale(x, dpi), scale(y, dpi)) };
+                    assert_eq!(pixel(width / 2, bar), c.theme.border);
+                    assert_eq!(pixel(sp::M, bar + sp::S), c.theme.card().background);
+                    if matches!(w.page, Page::Level { .. }) {
+                        assert_eq!(
+                            pixel(WIDTH / 2, VALUE_Y + sp::XS),
+                            c.theme.well().background
+                        );
+                        assert_eq!(pixel(PAD + sp::XXL, SLIDER_Y + CONTROL / 2), c.theme.accent);
+                    }
+                    for (i, &(x, y, b, ..)) in buttons.iter().enumerate() {
+                        assert!(x >= PAD && x + b <= width - PAD && y + CONTROL <= height);
+                        assert_eq!(w.hit(x + b / 2, y + CONTROL / 2), Some(i));
+                        assert_eq!(w.hit(x, y + CONTROL), None);
+                        for &(other, _, bw, ..) in &buttons[..i] {
+                            assert!(x + b + BUTTON_GAP <= other || other + bw + BUTTON_GAP <= x);
+                        }
+                    }
+                });
+            };
+            check(&window, WIDTH, CLOSE_HEIGHT);
+            window.page = Page::Level {
+                target: LevelTarget::new(-34.5),
+                preview: Preview::new(),
+                status: "試聴はボタンを押したときだけ鳴ります。",
+                drag: false,
+                awaiting_initial_setup: false,
+            };
+            check(&window, WIDTH, LEVEL_HEIGHT);
+            for step in 0..GUIDE_STEPS {
+                window.page = Page::Guide {
+                    step,
+                    text: steps("Ctrl+Alt+Shift+Win+F11"),
+                };
+                for below in [true, false] {
+                    window.balloon.set(Some((dpi, 0, below)));
+                    check(&window, GUIDE_W, GUIDE_H + TAIL);
+                }
+            }
+        }
+    }
+    #[test]
     fn startup_checkbox_is_editable_only_in_control_mode() {
         for can_autostart in [false, true] {
             let mut window = Window {
@@ -1074,6 +1244,7 @@ mod tests {
                 hwnd: null_mut(),
                 focus: 0,
                 pressed: None,
+                hover: None,
                 balloon: Cell::new(None),
                 page: Page::Close {
                     armed: true,
@@ -1083,7 +1254,10 @@ mod tests {
                     unavailable: None,
                 },
             };
-            assert_eq!(window.hit(30, 95), can_autostart.then_some(3));
+            assert_eq!(
+                window.hit(PAD + sp::S, CHECK_Y + CONTROL / 2),
+                can_autostart.then_some(3)
+            );
             assert!(matches!(window.activate(3), Effect::None));
             assert!(matches!(
                 window.activate(0),
@@ -1108,6 +1282,7 @@ mod tests {
                     hwnd: null_mut(),
                     focus: 3,
                     pressed,
+                    hover: None,
                     balloon: Cell::new(None),
                     page: Page::Close {
                         armed: true,
@@ -1176,6 +1351,7 @@ mod tests {
             hwnd: null_mut(),
             focus: 3,
             pressed: None,
+            hover: None,
             balloon: Cell::new(None),
             page: Page::Close {
                 armed: true,
@@ -1207,6 +1383,7 @@ mod tests {
                 hwnd: null_mut(),
                 focus: 0,
                 pressed: None,
+                hover: None,
                 balloon: Cell::new(None),
                 page: Page::Close {
                     armed: true,
@@ -1229,6 +1406,7 @@ mod tests {
             hwnd: null_mut(),
             focus: 0,
             pressed: None,
+            hover: None,
             balloon: Cell::new(None),
             page: Page::Guide {
                 step: 0,
@@ -1299,6 +1477,7 @@ mod tests {
             hwnd: null_mut(),
             focus: 2,
             pressed: None,
+            hover: None,
             balloon: Cell::new(None),
             page: Page::Level {
                 target,
@@ -1330,6 +1509,7 @@ mod tests {
             hwnd: null_mut(),
             focus: 0,
             pressed: None,
+            hover: None,
             balloon: Cell::new(None),
             page: Page::Level {
                 target: LevelTarget::new(-345. / 10.),
@@ -1339,8 +1519,9 @@ mod tests {
                 awaiting_initial_setup: true,
             },
         };
-        assert_eq!(w.hit(40, 190), Some(0));
-        assert_eq!(w.hit(40, 145), None);
+        assert_eq!(w.hit(PAD + sp::S, LEVEL_Y + CONTROL / 2), Some(0));
+        assert_eq!(w.hit(PAD + sp::S, SLIDER_Y + CONTROL / 2), None);
+
         assert!(matches!(
             w.activate(1),
             Effect::Finish(Some(DialogResult::Level(None)))

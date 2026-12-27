@@ -239,7 +239,7 @@ pub fn lock_directory(settings_path: &Path) -> Result<fs::File, String> {
         .truncate(false)
         .share_mode(0)
         .open(dir.join(".settings.lock"))
-        .map_err(|e| format!("Could not lock the Rust settings directory: {e}"))
+        .map_err(|e| format!("Could not lock the settings directory: {e}"))
 }
 
 fn validate(mut s: Settings) -> Result<Settings, String> {

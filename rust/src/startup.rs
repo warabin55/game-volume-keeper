@@ -14,8 +14,7 @@ const REG_SZ: u32 = 1;
 const RRF_RT_REG_SZ: u32 = 2;
 const MAX_COMMAND: usize = 260;
 const ACTION: &str = "\" --armed --background";
-const OTHER_INSTALLATION: &str =
-    "GameVolumeKeeperRust startup belongs to a different installation. Disable it there first.";
+const OTHER_INSTALLATION: &str = "GameVolumeKeeper is set to start from a different location. Disable automatic startup there first.";
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -55,7 +54,7 @@ fn command(exe: &Path) -> Result<Vec<u16>, String> {
         || path.iter().any(|&ch| matches!(ch, 0 | 34 | 10 | 13))
         || matches!(path.last(), Some(92 | 47))
     {
-        return Err("Invalid GameVolumeKeeper Rust executable path".into());
+        return Err("Invalid GameVolumeKeeper executable path".into());
     }
     let mut cmd = vec![34];
     cmd.extend(path);
@@ -63,8 +62,7 @@ fn command(exe: &Path) -> Result<Vec<u16>, String> {
     // Keep the full command, including quotes and terminator, within Run's limit.
     if cmd.len() > MAX_COMMAND {
         return Err(
-            "Windows startup command is too long. Move GameVolumeKeeper Rust to a shorter path."
-                .into(),
+            "Windows startup command is too long. Move GameVolumeKeeper to a shorter path.".into(),
         );
     }
     Ok(cmd)
