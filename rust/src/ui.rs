@@ -1148,10 +1148,18 @@ fn working_rect(r: RECT, area: RECT) -> RECT {
 }
 
 pub(crate) fn paint(hwnd: HWND, draw: impl FnOnce(&Canvas)) {
-    paint_layout(hwnd, false, draw);
+    paint_layout(hwnd, |dpi, _, _| dpi, draw);
 }
 
-fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
+pub(crate) fn paint_at_dpi(hwnd: HWND, dpi: i32, draw: impl FnOnce(&Canvas)) {
+    paint_layout(hwnd, |_, _, _| dpi, draw);
+}
+
+fn paint_layout(
+    hwnd: HWND,
+    layout_dpi: impl FnOnce(i32, i32, i32) -> i32,
+    draw: impl FnOnce(&Canvas),
+) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let target = BeginPaint(hwnd, &mut ps);
@@ -1160,7 +1168,7 @@ fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
         let (w, h) = dims(&r);
         if w > 0 && h > 0 && !target.is_null() {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let dpi = if compact { canvas_dpi(dpi, w, h) } else { dpi };
+            let dpi = layout_dpi(dpi, w, h);
             let dc = CreateCompatibleDC(target);
             let bm = CreateCompatibleBitmap(target, w, h);
             let prev = SelectObject(dc, bm);
@@ -2333,6 +2341,25 @@ fn shortcut(spec: &str) -> Option<(u32, u32)> {
     .then_some((mods, vk))
 }
 
+fn apps_list_area(w: i32, h: i32) -> RECT {
+    let top = FIRST - ROW;
+    rect(EDGE, top, w - 2 * EDGE, h - LIST_BOTTOM - top)
+}
+
+pub(crate) fn apps_list_anchor(width: i32, height: i32, monitor_dpi: i32) -> (RECT, i32) {
+    let dpi = canvas_dpi(monitor_dpi, width, height);
+    let list = apps_list_area(width * 96 / dpi, height * 96 / dpi);
+    (
+        RECT {
+            left: scaled(list.left, dpi),
+            top: scaled(list.top, dpi),
+            right: scaled(list.right, dpi),
+            bottom: scaled(list.bottom, dpi),
+        },
+        dpi,
+    )
+}
+
 fn guide_targets(w: i32, h: i32) -> [RECT; 6] {
     [
         rect(
@@ -2343,7 +2370,7 @@ fn guide_targets(w: i32, h: i32) -> [RECT; 6] {
         ),
         rect(EDGE, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
         rect(LIVE_MUTE_X, h - ACTION_BOTTOM, MUTE_WIDTH, CONTROL),
-        rect(EDGE, TAB_TOP, comp::TAB_WIDTHS[0], TAB_HEIGHT),
+        apps_list_area(w, h),
         rect(EDGE, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
         rect(SCOPE_X, h - RULE_BUTTON_BOTTOM, SCOPE_WIDTH, CONTROL),
     ]
@@ -2846,11 +2873,12 @@ impl Ui {
             self.top = self.top.min(data.len().saturating_sub(self.rows));
             let b = w - 2 * EDGE - SCROLL_WIDTH;
             let header = t.header();
+            let area = apps_list_area(w, h);
             let list = c.area(
-                EDGE,
-                FIRST - ROW,
-                b + SCROLL_WIDTH,
-                h - LIST_BOTTOM - (FIRST - ROW),
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
             );
             c.surface(inset(list, -stroke::THIN), t.well(), comp::CARD_RADIUS);
             d.fill(EDGE, FIRST - ROW, b, ROW, header.background);
@@ -5230,7 +5258,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 match msg {
-                    WM_PAINT => paint_layout(hwnd, true, |c| ui.draw(c)),
+                    WM_PAINT => paint_layout(hwnd, canvas_dpi, |c| ui.draw(c)),
                     crate::accessibility::SELECT_MSG | crate::accessibility::FOCUS_MSG => {
                         ui.publish_tab_accessibility();
                         if let Ok(tab) = usize::try_from(lp)
@@ -6250,7 +6278,6 @@ mod tests {
                         hit(Action::Bind(0)),
                     );
                     check(targets[2], hit(Action::Mute));
-                    check(targets[3], hit(Action::Tab(0)));
                 } else if tab == 2 {
                     check(targets[4], hit(Action::AddDir));
                     check(targets[5], hit(Action::AllAudio));
@@ -6268,6 +6295,35 @@ mod tests {
             });
         }
         dialogs::preview_scope();
+    }
+
+    #[test]
+    fn step_four_highlights_the_running_apps_list_at_each_dpi() {
+        let (mut ui, _rx) = sample_ui();
+        for dpi in [96, 120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    c.theme.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let target = guide_targets(c.width, c.height)[dialogs::RUNNING_APPS_STEP];
+                let rows: Vec<_> = ui
+                    .hits
+                    .iter()
+                    .filter_map(|(r, action)| matches!(action, Action::Row(_)).then_some(*r))
+                    .collect();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(scaled(target.top + ROW, dpi), rows[0].top);
+                assert!(rows.iter().all(|r| {
+                    r.left == scaled(target.left, dpi)
+                        && r.right == scaled(target.right - SCROLL_WIDTH, dpi)
+                        && r.bottom <= scaled(target.bottom, dpi)
+                }));
+                dialogs::preview_guide(c, dialogs::RUNNING_APPS_STEP, target, None);
+            });
+        }
     }
 
     #[test]

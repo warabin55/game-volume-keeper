@@ -6,7 +6,7 @@ use crate::{
         global::{radius, space as sp},
     },
     preview::{MAX_AUDITION_LUFS, Playback, Preview},
-    ui::{Canvas, apply_window_theme, paint, scaled as scale},
+    ui::{Canvas, apply_window_theme, apps_list_anchor, paint_at_dpi, scaled as scale},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -24,6 +24,20 @@ const SLIDER_LEFT: i32 = PAD + comp::THUMB / 2;
 const SLIDER_SPAN: i32 = WIDTH - 2 * SLIDER_LEFT;
 
 const GUIDE_STEPS: usize = 6;
+pub(crate) const RUNNING_APPS_STEP: usize = 3;
+const LIST_GUIDE_GAP: i32 = sp::S;
+
+fn guide_footer_y(step: usize) -> i32 {
+    if step == RUNNING_APPS_STEP {
+        GUIDE_Y - 2 * crate::design_tokens::global::typography::BODY_1.line
+    } else {
+        GUIDE_Y
+    }
+}
+
+fn guide_height(step: usize) -> i32 {
+    GUIDE_H - GUIDE_Y + guide_footer_y(step)
+}
 const SCOPE_TITLE: &str = "音量を調整する対象を選択";
 const SCOPE_BODY: &str = "ゲーム以外のアプリも自動で音量を調整しますか？\n除外設定が優先されます。\n「対象フォルダ・除外設定」でいつでも変更できます。";
 const TITLES: [&str; GUIDE_STEPS] = [
@@ -131,7 +145,7 @@ struct Window {
     focus: usize,
     pressed: Option<usize>,
     hover: Option<usize>,
-    balloon: Cell<Option<(i32, i32, bool)>>,
+    balloon: Cell<Option<(i32, i32, i32, bool)>>,
 }
 type Picker = JoinHandle<Option<DialogResult>>;
 thread_local! {
@@ -411,10 +425,30 @@ fn placement(target: RECT, bounds: RECT, w: i32, h: i32, edge: i32) -> (i32, i32
     );
     (x, y, clamp_pos(mid - x, edge, w - edge), below)
 }
-// 呼び出し元が所有権をウィンドウに渡すか、描画後に解放する。
-fn guide_region(dpi: i32, tip: i32, below: bool) -> HRGN {
+
+fn guide_placement(step: usize, target: RECT, bounds: RECT, dpi: i32) -> (i32, i32, i32, bool) {
     let w = scale(GUIDE_W, dpi);
-    let h = scale(GUIDE_H + TAIL, dpi);
+    let h = scale(guide_height(step) + TAIL, dpi);
+    let edge = scale(TAIL, dpi) + scale(comp::CARD_RADIUS, dpi);
+    if step == RUNNING_APPS_STEP {
+        // 一覧の上に収め、下向きの矢印と発光枠の間に余白を取る。
+        let mid = target.left + (target.right - target.left) / 2;
+        let x = clamp_pos(mid - w / 2, bounds.left, bounds.right - w);
+        let y = clamp_pos(
+            target.top - scale(LIST_GUIDE_GAP, dpi) - h,
+            bounds.top,
+            bounds.bottom - h,
+        );
+        (x, y, clamp_pos(mid - x, edge, w - edge), false)
+    } else {
+        placement(target, bounds, w, h, edge)
+    }
+}
+
+// 呼び出し元が所有権をウィンドウに渡すか、描画後に解放する。
+fn guide_region(step: usize, dpi: i32, tip: i32, below: bool) -> HRGN {
+    let w = scale(GUIDE_W, dpi);
+    let h = scale(guide_height(step) + TAIL, dpi);
     let tail = scale(TAIL, dpi);
     let (top, bottom, base, point) = if below {
         (tail, h, tail + 1, 0)
@@ -625,7 +659,7 @@ impl Window {
                 ),
             ],
             Page::Guide { step, .. } => {
-                let y = GUIDE_Y + self.guide_offset();
+                let y = guide_footer_y(*step) + self.guide_offset();
                 let width = 80;
                 let next = GUIDE_W - PAD - width;
                 let skip = next - BUTTON_GAP - width;
@@ -694,7 +728,7 @@ impl Window {
         })
     }
     fn guide_offset(&self) -> i32 {
-        if self.balloon.get().is_some_and(|(_, _, below)| below) {
+        if self.balloon.get().is_some_and(|(_, _, _, below)| below) {
             TAIL
         } else {
             0
@@ -710,33 +744,50 @@ impl Window {
             return;
         }
         unsafe {
-            let dpi = GetDpiForWindow(self.parent).max(96) as i32;
+            let monitor_dpi = GetDpiForWindow(self.parent).max(96) as i32;
             let mut origin = POINT::default();
             ClientToScreen(self.parent, &mut origin);
             if IsIconic(self.parent) != 0 {
                 return;
             }
-            let s = |n: i32| scale(n.abs(), dpi) * n.signum();
-            let target = RECT {
-                left: origin.x + s(anchor.left),
-                right: origin.x + s(anchor.right),
-                top: origin.y + s(anchor.top),
-                bottom: origin.y + s(anchor.bottom),
-            };
-            let w = s(GUIDE_W);
-            let h = s(GUIDE_H + TAIL);
-            let tail = s(TAIL);
-            let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
-            let mut owner = RECT::default();
-            if GetWindowRect(self.parent, &mut owner) != 0 {
-                let top = bounds.top.max(owner.top);
-                let bottom = bounds.bottom.min(owner.bottom);
-                if (target.top - top).max(bottom - target.bottom) >= h {
-                    bounds.top = top;
-                    bounds.bottom = bottom;
+            let mut client = RECT::default();
+            let (mut target, dpi) = if *step == RUNNING_APPS_STEP {
+                if GetClientRect(self.parent, &mut client) == 0 {
+                    return;
                 }
-            }
-            let (x, y, tip, below) = placement(target, bounds, w, h, tail + s(comp::CARD_RADIUS));
+                apps_list_anchor(client.right, client.bottom, monitor_dpi)
+            } else {
+                let s = |n: i32| scale(n.abs(), monitor_dpi) * n.signum();
+                (
+                    RECT {
+                        left: s(anchor.left),
+                        right: s(anchor.right),
+                        top: s(anchor.top),
+                        bottom: s(anchor.bottom),
+                    },
+                    monitor_dpi,
+                )
+            };
+            OffsetRect(&mut target, origin.x, origin.y);
+            let w = scale(GUIDE_W, dpi);
+            let h = scale(guide_height(*step) + TAIL, dpi);
+            let mut owner = RECT::default();
+            let bounds = if *step == RUNNING_APPS_STEP {
+                OffsetRect(&mut client, origin.x, origin.y);
+                client
+            } else {
+                let mut bounds = work_area(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
+                if GetWindowRect(self.parent, &mut owner) != 0 {
+                    let top = bounds.top.max(owner.top);
+                    let bottom = bounds.bottom.min(owner.bottom);
+                    if (target.top - top).max(bottom - target.bottom) >= h {
+                        bounds.top = top;
+                        bounds.bottom = bottom;
+                    }
+                }
+                bounds
+            };
+            let (x, y, tip, below) = guide_placement(*step, target, bounds, dpi);
             let mut r = RECT::default();
             GetWindowRect(self.hwnd, &mut r);
             if r.left != x || r.top != y || r.right - r.left != w || r.bottom - r.top != h {
@@ -750,11 +801,11 @@ impl Window {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
-            if self.balloon.get() != Some((dpi, tip, below)) {
-                let region = guide_region(dpi, tip, below);
+            if self.balloon.get() != Some((h, dpi, tip, below)) {
+                let region = guide_region(*step, dpi, tip, below);
                 let applied = !region.is_null() && SetWindowRgn(self.hwnd, region, 1) != 0;
                 if applied {
-                    self.balloon.set(Some((dpi, tip, below)));
+                    self.balloon.set(Some((h, dpi, tip, below)));
                     InvalidateRect(self.hwnd, null(), 0);
                 } else if !region.is_null() {
                     DeleteObject(region);
@@ -766,6 +817,8 @@ impl Window {
     fn draw_guide(&self, c: &Canvas, step: usize, body: &str) {
         let y = self.guide_offset();
         let w = GUIDE_W - 2 * PAD;
+        let footer = guide_footer_y(step);
+        let height = guide_height(step);
         let hc = crate::accessibility::high_contrast();
         let t = c.theme;
         let (bg, text, accent, header, track) = if hc {
@@ -785,10 +838,10 @@ impl Window {
                 GLOW,
             )
         };
-        c.fill(c.area(0, 0, GUIDE_W, GUIDE_H + TAIL), accent, radius::NONE);
+        c.fill(c.area(0, 0, GUIDE_W, height + TAIL), accent, radius::NONE);
         let layer = |n, color| {
             c.fill(
-                c.area(n, y + n, GUIDE_W - 2 * n, GUIDE_H - 2 * n),
+                c.area(n, y + n, GUIDE_W - 2 * n, height - 2 * n),
                 color,
                 comp::CARD_RADIUS,
             )
@@ -854,11 +907,11 @@ impl Window {
             + description(
                 c,
                 description_text,
-                c.area(PAD, y + 96, w, GUIDE_Y - 108),
+                c.area(PAD, y + 96, w, footer - 108),
                 text,
             );
         c.label(
-            c.area(PAD, y + GUIDE_Y, 108, CONTROL),
+            c.area(PAD, y + footer, 108, CONTROL),
             if completing() {
                 "設定ガイド完了！"
             } else {
@@ -885,16 +938,16 @@ impl Window {
                         } else {
                             GUIDE_W - 12 - side
                         },
-                        (age * (i % 7 + 7) / 18 + i * 37) % GUIDE_H,
+                        (age * (i % 7 + 7) / 18 + i * 37) % height,
                     )
                 } else {
                     let speed = (i % 11 + 4) as f32 * 30.;
                     let x = (i * 103 + (turn.sin() * 14.) as i32).rem_euclid(GUIDE_W - 20) + 6;
-                    (x, (GUIDE_Y - 12) - (speed * t - 460. * t * t) as i32)
+                    (x, (footer - 12) - (speed * t - 460. * t * t) as i32)
                 };
-                if top > GUIDE_H - 12
+                if top > height - 12
                     || (PAD - 10..GUIDE_W - PAD).contains(&x)
-                        && !(text_end + 2..GUIDE_Y - 10).contains(&top)
+                        && !(text_end + 2..footer - 10).contains(&top)
                 {
                     continue;
                 }
@@ -1175,13 +1228,24 @@ impl Window {
         Effect::None
     }
     fn message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Effect> {
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        let dpi = if matches!(
+            self.page,
+            Page::Guide {
+                step: RUNNING_APPS_STEP,
+                ..
+            }
+        ) && let Some((_, dpi, _, _)) = self.balloon.get()
+        {
+            dpi
+        } else {
+            unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32
+        };
         let x = (lp as i16 as i32) * 96 / dpi;
         let y = ((lp >> 16) as i16 as i32) * 96 / dpi;
         match msg {
             WM_CLOSE => return Some(self.cancel()),
             WM_PAINT => {
-                paint(self.hwnd, |c| self.draw(c));
+                paint_at_dpi(self.hwnd, dpi, |c| self.draw(c));
                 return Some(Effect::None);
             }
             WM_TIMER if wp == GUIDE_TIMER && matches!(self.page, Page::Guide { .. }) => {
@@ -1466,28 +1530,38 @@ pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option
         step,
         text: steps("Ctrl+Alt+F11"),
     });
-    let h = GUIDE_H + TAIL;
-    let (x, y, tip, below) = placement(
-        target,
-        c.area(0, 0, c.width, c.height),
-        GUIDE_W,
-        h,
-        TAIL + comp::CARD_RADIUS,
-    );
-    window.balloon.set(Some((96, tip, below)));
+    let bounds = c.area(0, 0, c.width, c.height);
+    let pixels = |r: RECT| c.area(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    let (x, y, tip, below) = guide_placement(step, pixels(target), bounds, c.dpi);
+    let w = scale(GUIDE_W, c.dpi);
+    let h = scale(guide_height(step) + TAIL, c.dpi);
+    window.balloon.set(Some((h, c.dpi, tip, below)));
+    if step == RUNNING_APPS_STEP {
+        let list = pixels(target);
+        assert!(!below);
+        assert!(x >= bounds.left && y >= bounds.top);
+        assert!(x + w <= bounds.right && y + h <= bounds.bottom);
+        assert_eq!(y + h + scale(LIST_GUIDE_GAP, c.dpi), list.top);
+        assert_eq!(x + tip, list.left + (list.right - list.left) / 2);
+    }
     MOTION.set(Some(Motion {
         started: std::time::Instant::now() - std::time::Duration::from_millis(240),
         final_burst: false,
     }));
     for r in [Some(target), extra].into_iter().flatten() {
-        assert!(r.bottom <= y || r.top >= y + h || r.left >= x + GUIDE_W || r.right <= x);
+        let px = pixels(r);
+        assert!(px.bottom <= y || px.top >= y + h || px.left >= x + w || px.right <= x);
         highlight(c, r);
     }
     unsafe {
         let saved = SaveDC(c.dc);
         SetViewportOrgEx(c.dc, x, y, null_mut());
-        let region = guide_region(96, tip, below);
+        let region = guide_region(step, c.dpi, tip, below);
         assert!(!region.is_null());
+        if step == RUNNING_APPS_STEP {
+            assert_ne!(PtInRegion(region, tip, h - 2), 0);
+            assert_eq!(PtInRegion(region, tip + scale(TAIL, c.dpi), h - 2), 0);
+        }
         OffsetRgn(region, x, y);
         SelectClipRgn(c.dc, region);
         window.draw(c);
@@ -1495,7 +1569,33 @@ pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option
         DeleteObject(region);
     }
     stop_motion(null_mut());
-    crate::ui::save_preview(c, &format!("tutorial_step{}", step + 1));
+    if c.dpi == 96 {
+        crate::ui::save_preview(c, &format!("tutorial_step{}", step + 1));
+    }
+}
+
+#[test]
+fn running_apps_guide_fits_when_parent_uses_compact_scaling() {
+    let width = 1500;
+    let height = 800;
+    let (mut target, dpi) = apps_list_anchor(width, height, 192);
+    assert!(dpi < 192);
+    let bounds = RECT {
+        left: -width,
+        top: -height,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { OffsetRect(&mut target, bounds.left, bounds.top) };
+    let (x, y, tip, below) = guide_placement(RUNNING_APPS_STEP, target, bounds, dpi);
+    assert!(!below);
+    assert!(x >= bounds.left && x + scale(GUIDE_W, dpi) <= bounds.right);
+    assert!(y >= bounds.top);
+    assert_eq!(
+        y + scale(guide_height(RUNNING_APPS_STEP) + TAIL, dpi) + scale(LIST_GUIDE_GAP, dpi),
+        target.top
+    );
+    assert_eq!(x + tip, target.left + (target.right - target.left) / 2);
 }
 
 #[test]
@@ -1682,8 +1782,14 @@ mod tests {
                     text: steps("Ctrl+Alt+Shift+Win+F11"),
                 };
                 for below in [true, false] {
-                    window.balloon.set(Some((dpi, 0, below)));
-                    check(&window, GUIDE_W, GUIDE_H + TAIL);
+                    let h = guide_height(step) + TAIL;
+                    window.balloon.set(Some((scale(h, dpi), dpi, 0, below)));
+                    check(&window, GUIDE_W, h);
+                    if step == RUNNING_APPS_STEP {
+                        GUIDE_HELP.set(true);
+                        check(&window, GUIDE_W, h);
+                        GUIDE_HELP.set(false);
+                    }
                 }
             }
         }
