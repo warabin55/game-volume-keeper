@@ -27,16 +27,16 @@ const GUIDE_STEPS: usize = 6;
 pub(crate) const RUNNING_APPS_STEP: usize = 3;
 const LIST_GUIDE_GAP: i32 = sp::S;
 
-fn guide_footer_y(step: usize) -> i32 {
+fn guide_height(step: usize) -> i32 {
     if step == RUNNING_APPS_STEP {
-        GUIDE_Y - 2 * crate::design_tokens::global::typography::BODY_1.line
+        GUIDE_H - 2 * crate::design_tokens::global::typography::BODY_1.line
     } else {
-        GUIDE_Y
+        GUIDE_H
     }
 }
 
-fn guide_height(step: usize) -> i32 {
-    GUIDE_H - GUIDE_Y + guide_footer_y(step)
+fn guide_footer_y(step: usize) -> i32 {
+    guide_height(step) - CONTROL - sp::L
 }
 const SCOPE_TITLE: &str = "音量を調整する対象を選択";
 const SCOPE_BODY: &str = "ゲーム以外のアプリも自動で音量を調整しますか？\n除外設定が優先されます。\n「対象フォルダ・除外設定」でいつでも変更できます。";
@@ -56,7 +56,7 @@ fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
         format!("右上の再計測ホットキー {remeasure} なら操作中の対象ゲームを再計測できます。")
     };
     [
-    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。初回は音が鳴っている時間を既定で60秒計測します。「基本設定」で変更できます。計測中は一時的に音量を下げることがあり、下げる前の音量が上限です。記憶後は音の大小に応じて調整し続けません。".into(),
+    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。初回は音が鳴っている時間を既定で30秒計測します。「基本設定」で変更できます。計測中は一時的に音量を下げることがあり、下げる前の音量が上限です。記憶後は音の大小に応じて調整し続けません。".into(),
     format!("一覧の「再計測」は音量を計算し直し、初回と同じ有音時間を使い、音量を少しずつ調整します。以前より上がることもあります。戦闘など大きな音が出る場面を再生してください。完了までは記憶音量や手動固定を維持します。{remeasure}"),
     "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
     "「起動中の音声アプリ」でアプリを選びます。右クリックからも「再計測」や「目標基準に設定」を選べます。手動音量はスライダーで調整すると、選択中の再生セッションだけに反映されます。".into(),
@@ -208,10 +208,210 @@ fn start_motion(hwnd: HWND, parent: HWND, final_burst: bool) -> bool {
     true
 }
 
-fn pulse() -> i32 {
-    MOTION.get().map_or(0, |m| {
-        ((m.elapsed() as i32 % 750 - 375).abs() * 3 / 375).min(2)
-    })
+fn blend(a: u32, b: u32, fraction: f32) -> u32 {
+    let channel = |n| {
+        ((a >> n & 255u32) as f32 * (1. - fraction) + (b >> n & 255u32) as f32 * fraction).round()
+            as u32
+    };
+    channel(0) | channel(8) << 8 | channel(16) << 16
+}
+
+fn rainbow(turn: f32) -> u32 {
+    let index = turn.rem_euclid(1.) * SPECTRUM.len() as f32;
+    let color = |i: usize| SPECTRUM[i % SPECTRUM.len()];
+    blend(
+        color(index as usize),
+        color(index as usize + 1),
+        index.fract(),
+    )
+}
+
+// 画面遷移の直後だけ弾ませる。隣接する操作領域や吹き出しまでの余白は 8 DIP。
+fn spring(ms: u32) -> i32 {
+    let t = ms as f32 / 1000.;
+    (4. * (-5. * t).exp() * (26. * t).sin()).round() as i32
+}
+
+fn guide_frame(c: &Canvas, y: i32, height: i32, elapsed: u32) {
+    let layer = |n, color| {
+        c.fill(
+            c.area(n, y + n, GUIDE_W - 2 * n, height - 2 * n),
+            color,
+            comp::CARD_RADIUS,
+        );
+    };
+    let flash = (1. - elapsed as f32 / 130.).max(0.);
+    let turn = elapsed as f32 / 1500.;
+    let pulse = (1. - (turn * std::f32::consts::TAU * 2.).cos()) * 0.5;
+    // 金縁に沿って虹色を一周させる。閃光は縁に限定する。
+    layer(0, blend(GOLD, LIGHT_GOLD, pulse));
+    let perimeter = 2 * (GUIDE_W + height);
+    let mut distance = 0;
+    for side in 0..4 {
+        let len = if side % 2 == 0 { GUIDE_W } else { height };
+        for i in (6..len - 6).step_by(4) {
+            let pos = (distance + i) as f32 / perimeter as f32;
+            let color = blend(rainbow(pos - turn), LIGHT_GOLD, flash);
+            let end = (i + 4).min(len - 6);
+            let (x, top, w, h) = match side {
+                0 => (i, y + 2, end - i, 5),
+                1 => (GUIDE_W - 7, y + i, 5, end - i),
+                2 => (GUIDE_W - end, y + height - 7, end - i, 5),
+                _ => (2, y + height - end, 5, end - i),
+            };
+            unsafe {
+                let old = SetDCBrushColor(c.dc, color);
+                FillRect(c.dc, &c.area(x, top, w, h), GetStockObject(DC_BRUSH));
+                SetDCBrushColor(c.dc, old);
+            }
+        }
+        distance += len;
+    }
+    layer(6, LIGHT_GOLD);
+    layer(7, blend(GLOW, RAY, pulse));
+    layer(9, blend(HEADLINE, GLOW, pulse * 0.6));
+    layer(11, INK);
+    for x in [7, GUIDE_W - 7] {
+        for top in [y + 7, y + height - 7] {
+            star::<8>(c, x as f32, top as f32, 6., 0., LIGHT_GOLD);
+        }
+    }
+}
+
+fn star<const N: usize>(c: &Canvas, x: f32, y: f32, r: f32, turn: f32, color: u32) {
+    let points: [_; N] = std::array::from_fn(|i| {
+        let angle = turn + i as f32 * std::f32::consts::TAU / N as f32;
+        let radius = if i % 2 == 0 { r } else { r * 0.38 };
+        (x + radius * angle.sin(), y - radius * angle.cos())
+    });
+    c.polygon(points, color);
+}
+
+fn festive_header(c: &Canvas, y: i32, elapsed: u32, step: usize) {
+    let area = c.area(sp::M, y + sp::M, GUIDE_W - 2 * sp::M, 72);
+    c.fill(area, HEADLINE, radius::MEDIUM);
+    // 放射線の中心を右側のリボンの裏に置く。見出しの下地は常に暗色。
+    let center = (364., (y + 39) as f32);
+    let t = elapsed as f32 / 1000.;
+    unsafe {
+        let saved = SaveDC(c.dc);
+        if saved != 0 {
+            IntersectClipRect(c.dc, area.left, area.top, area.right, area.bottom);
+            for i in 0..40 {
+                let angle = (i as f32 + t * 2.) * std::f32::consts::TAU / 40.;
+                let tip = |a: f32| (center.0 + a.cos() * 400., center.1 + a.sin() * 150.);
+                c.polygon(
+                    [center, tip(angle), tip(angle + 0.068)],
+                    if i % 2 == 0 { RAY } else { GLOW },
+                );
+            }
+            RestoreDC(c.dc, saved);
+        }
+    }
+    if elapsed >= 1000 {
+        return;
+    }
+    let x = center.0;
+    let top = center.1 - 6. - spring(elapsed) as f32;
+    let ribbon = |w: f32, h: f32, color| {
+        c.polygon(
+            [
+                (x - w, top - h + 4.),
+                (x + w, top - h - 4.),
+                (x + w - 8., top - 1.),
+                (x + w, top + h - 4.),
+                (x - w, top + h + 4.),
+                (x - w + 8., top + 1.),
+            ],
+            color,
+        );
+    };
+    let pop = spring(elapsed) as f32;
+    ribbon(67. + pop, 17., GOLD);
+    ribbon(64. + pop, 15., LIGHT_GOLD);
+    ribbon(62. + pop, 13., CRIMSON);
+    let stamp = if completing() {
+        "CLEAR!"
+    } else if step == 0 {
+        "START!"
+    } else {
+        "激アツ！"
+    };
+    c.text_with(
+        c.area(x as i32 - 48, top as i32 - 14, 96, 28),
+        stamp,
+        LIGHT_GOLD,
+        c.title,
+        true,
+    );
+    for side in [-1., 1.] {
+        star::<10>(c, x + side * 56., top - side * 4., 8., t * 3., GOLD);
+        star::<8>(c, x + side * 56., top - side * 4., 5., 0., LIGHT_GOLD);
+    }
+}
+
+// 本文や操作ボタンに重ならない余白だけを使う。
+fn confetti(c: &Canvas, y: i32, elapsed: u32, text_end: i32, footer: i32) {
+    if elapsed >= 1200 {
+        return;
+    }
+    for i in 0..if completing() { 180 } else { 124 } {
+        let age = elapsed as i32 - i * 47 % 160;
+        if age < 0 {
+            continue;
+        }
+        let t = age as f32 / 1000.;
+        let turn = t * 8. + i as f32;
+        let (x, top, size) = if i % 3 == 0 {
+            let x = 16. + 2. * turn.sin();
+            (
+                if i % 2 == 0 { x } else { GUIDE_W as f32 - x },
+                62. + ((i * 43) as f32 + t * 187.) % (footer - 40) as f32,
+                4.,
+            )
+        } else {
+            let speed = (i % 11 + 4) as f32 * 30.;
+            let x = ((i * 103) as f32 + turn.sin() * 16.).rem_euclid((GUIDE_W - 56) as f32) + 28.;
+            let h = footer as f32 - 12. - speed * t + 410. * t * t;
+            if h < (text_end + 9) as f32 || h > (footer - 10) as f32 {
+                continue;
+            }
+            (x, h, 4. + (i % 5) as f32)
+        };
+        let top = y as f32 + top;
+        let r = size * ((1.2 - t) * 3.).clamp(0., 1.);
+        let color = if i % 4 == 0 {
+            GOLD
+        } else {
+            NEON[(i / 2) as usize % NEON.len()]
+        };
+        match i % 5 {
+            0 => star::<10>(c, x, top, r, turn, color),
+            1 => star::<8>(c, x, top, r, 0., LIGHT_GOLD),
+            2 => c.polygon(
+                [
+                    (x, top - r),
+                    (x + r * 0.6, top),
+                    (x, top + r),
+                    (x - r * 0.6, top),
+                ],
+                color,
+            ),
+            _ => {
+                let dx = turn.sin() * r * 0.6;
+                let dy = turn.cos() * r;
+                c.polygon(
+                    [
+                        (x - dx - 1.5, top - dy),
+                        (x - dx + 1.5, top - dy),
+                        (x + dx + 1.5, top + dy),
+                        (x + dx - 1.5, top + dy),
+                    ],
+                    color,
+                );
+            }
+        }
+    }
 }
 
 // 親画面のバックバッファに直接描き、入力を遮る別ウィンドウは作らない。
@@ -228,7 +428,9 @@ pub fn highlight(c: &Canvas, r: RECT) {
         c.focus(frame(sp::XS), comp::CONTROL_RADIUS);
         return;
     }
-    let outer = sp::XS + pulse();
+    let elapsed = MOTION.get().map_or(1500, Motion::elapsed);
+    let outer = (5 + spring(elapsed)).clamp(3, sp::S);
+    let rim = rainbow(elapsed as f32 / 750.);
     unsafe {
         let old = SelectObject(c.dc, GetStockObject(DC_BRUSH));
         let color = GetDCBrushColor(c.dc);
@@ -242,8 +444,9 @@ pub fn highlight(c: &Canvas, r: RECT) {
             SetDCBrushColor(
                 c.dc,
                 match (n * 96 + c.dpi - 1) / c.dpi {
-                    1 | 2 => NEON[0],
-                    3 => NEON[4],
+                    1 => LIGHT_GOLD,
+                    2 => NEON[0],
+                    3 | 4 => rim,
                     _ => GLOW,
                 },
             );
@@ -254,14 +457,10 @@ pub fn highlight(c: &Canvas, r: RECT) {
     }
     for x in [r.left - outer, r.right + outer - sp::L] {
         for y in [r.top - outer, r.bottom + outer - sp::XXS] {
-            c.fill(c.area(x, y, sp::L, sp::XXS), NEON[3], radius::SMALL);
+            c.fill(c.area(x, y, sp::L, sp::XXS), GOLD, radius::SMALL);
             let left = if x < r.left { x } else { x + sp::L - sp::XXS };
             let top = if y < r.top { y } else { y - sp::S };
-            c.fill(
-                c.area(left, top, sp::XXS, sp::M_NUDGE),
-                NEON[3],
-                radius::SMALL,
-            );
+            c.fill(c.area(left, top, sp::XXS, sp::M_NUDGE), GOLD, radius::SMALL);
         }
     }
 }
@@ -821,46 +1020,42 @@ impl Window {
         let height = guide_height(step);
         let hc = crate::accessibility::high_contrast();
         let t = c.theme;
-        let (bg, text, accent, header, track) = if hc {
-            (
-                t.neutral_background_1,
-                t.text,
-                t.text,
-                t.neutral_background_1,
-                t.border,
-            )
+        let elapsed = MOTION.get().map_or(1500, Motion::elapsed).min(1500);
+        let (bg, text, accent, track) = if hc {
+            (t.neutral_background_1, t.text, t.text, t.border)
         } else {
             (
                 INK,
                 crate::design_tokens::global::color::WHITE,
                 NEON[step],
-                HEADLINE,
                 GLOW,
             )
         };
-        c.fill(c.area(0, 0, GUIDE_W, height + TAIL), accent, radius::NONE);
-        let layer = |n, color| {
+        c.fill(
+            c.area(0, 0, GUIDE_W, height + TAIL),
+            if hc { text } else { GOLD },
+            radius::NONE,
+        );
+        if hc {
             c.fill(
-                c.area(n, y + n, GUIDE_W - 2 * n, height - 2 * n),
-                color,
-                comp::CARD_RADIUS,
-            )
-        };
-        layer(sp::XXS, track);
-        layer(if hc { sp::XXS } else { sp::XS + pulse() }, bg);
-        if !hc {
-            let n = sp::S - pulse();
-            c.fill(
-                c.area(n, y + n, GUIDE_W - 2 * n, 76 + 2 * pulse()),
-                GLOW,
+                c.area(
+                    sp::XXS,
+                    y + sp::XXS,
+                    GUIDE_W - 2 * sp::XXS,
+                    height - 2 * sp::XXS,
+                ),
+                bg,
                 comp::CARD_RADIUS,
             );
+        } else {
+            guide_frame(c, y, height, elapsed);
+            festive_header(c, y, elapsed, step);
+            c.fill(
+                c.area(PAD + 110, y + sp::L, 162, sp::XXL),
+                INK,
+                radius::pill(sp::XXL),
+            );
         }
-        c.fill(
-            c.area(sp::S, y + sp::S, GUIDE_W - 2 * sp::S, 76),
-            header,
-            comp::CARD_RADIUS,
-        );
         c.fill(
             c.area(PAD, y + sp::L, 104, sp::XXL),
             accent,
@@ -873,15 +1068,14 @@ impl Window {
             true,
             true,
         );
-        let elapsed = MOTION.get().map_or(2000, Motion::elapsed);
         for (i, color) in NEON.iter().enumerate() {
-            let x = PAD + 120 + i as i32 * 48;
-            c.fill(c.area(x, y + sp::XXL, 40, sp::S), track, radius::MEDIUM);
+            let x = PAD + 116 + i as i32 * 26;
+            c.fill(c.area(x, y + sp::XXL, 20, sp::S), track, radius::MEDIUM);
             if i <= step {
                 let extent = if i == step && !hc && !completing() {
-                    (elapsed / 8).clamp(2, 40) as i32
+                    (elapsed / 16).clamp(2, 20) as i32
                 } else {
-                    40
+                    20
                 };
                 c.fill(
                     c.area(x, y + sp::XXL, extent, sp::S),
@@ -891,7 +1085,7 @@ impl Window {
             }
         }
         c.text_with(
-            c.area(PAD, y + 44, w, CONTROL),
+            c.area(PAD, y + 50, w, CONTROL),
             TITLES[step],
             text,
             c.title,
@@ -921,56 +1115,8 @@ impl Window {
             true,
             false,
         );
-        if !hc && elapsed < 900 {
-            // 本文・操作領域を避けて紙吹雪を散らす。乱数や粒子ごとのタイマーは不要。
-            for i in 0..if completing() { 108 } else { 64 } {
-                let age = elapsed as i32 - i * 47 % 160;
-                if age < 0 {
-                    continue;
-                }
-                let t = age as f32 / 1000.;
-                let turn = t * 8. + i as f32;
-                let (x, top) = if i % 3 == 0 {
-                    let side = 6 + (turn.sin() * 5. + 5.) as i32;
-                    (
-                        if i % 2 == 0 {
-                            side
-                        } else {
-                            GUIDE_W - 12 - side
-                        },
-                        (age * (i % 7 + 7) / 18 + i * 37) % height,
-                    )
-                } else {
-                    let speed = (i % 11 + 4) as f32 * 30.;
-                    let x = (i * 103 + (turn.sin() * 14.) as i32).rem_euclid(GUIDE_W - 20) + 6;
-                    (x, (footer - 12) - (speed * t - 460. * t * t) as i32)
-                };
-                if top > height - 12
-                    || (PAD - 10..GUIDE_W - PAD).contains(&x)
-                        && !(text_end + 2..footer - 10).contains(&top)
-                {
-                    continue;
-                }
-                let (a, b) = if (age / 90 + i) % 2 == 0 {
-                    (3, 8)
-                } else {
-                    (8, 3)
-                };
-                let color = NEON[i as usize % NEON.len()];
-                c.fill(c.area(x, y + top, a, b), color, radius::NONE);
-                if i % 7 == 0 {
-                    c.fill(
-                        c.area(x + a / 2 - 1, y + top + b / 2 - 4, 2, 8),
-                        color,
-                        radius::NONE,
-                    );
-                    c.fill(
-                        c.area(x + a / 2 - 4, y + top + b / 2 - 1, 8, 2),
-                        color,
-                        radius::NONE,
-                    );
-                }
-            }
+        if !hc {
+            confetti(c, y, elapsed, text_end, footer);
         }
     }
 
@@ -1569,6 +1715,13 @@ pub(crate) fn preview_guide(c: &Canvas, step: usize, target: RECT, extra: Option
         DeleteObject(region);
     }
     stop_motion(null_mut());
+    if !crate::accessibility::high_contrast() {
+        for r in [Some(target), extra].into_iter().flatten() {
+            let x = scale(r.left + sp::XXL, c.dpi);
+            let y = scale(r.top, c.dpi) - 1;
+            assert_eq!(unsafe { GetPixel(c.dc, x, y) }, LIGHT_GOLD);
+        }
+    }
     if c.dpi == 96 {
         crate::ui::save_preview(c, &format!("tutorial_step{}", step + 1));
     }
@@ -1596,6 +1749,56 @@ fn running_apps_guide_fits_when_parent_uses_compact_scaling() {
         target.top
     );
     assert_eq!(x + tip, target.left + (target.right - target.left) / 2);
+}
+
+#[test]
+fn guide_effects_bounce_then_settle_without_covering_text_or_controls() {
+    assert!(spring(64) > 0 && spring(160) < 0);
+    assert_eq!(spring(1500), 0);
+    assert_ne!(rainbow(0.), rainbow(0.5));
+    assert_eq!(rainbow(0.), rainbow(1.));
+    let plays = AUDITION_CALLS.get();
+    for dpi in [96, 120, 144, 192] {
+        for step in [1, RUNNING_APPS_STEP, GUIDE_STEPS - 1] {
+            let w = preview_window(Page::Guide {
+                step,
+                text: steps("Ctrl+Alt+Shift+Win+F11"),
+            });
+            let height = guide_height(step) + TAIL;
+            w.balloon.set(Some((scale(height, dpi), dpi, 0, true)));
+            crate::ui::test_canvas(GUIDE_W, height, dpi, |c| {
+                let sample =
+                    |x: i32, y: i32| unsafe { GetPixel(c.dc, scale(x, dpi), scale(y, dpi)) };
+                let draw = || {
+                    w.draw(c);
+                    let mut pixels = Vec::new();
+                    for y in (96..144).step_by(8) {
+                        for x in (PAD..GUIDE_W - PAD).step_by(12) {
+                            pixels.push(sample(x, y + TAIL));
+                        }
+                    }
+                    for (i, (x, y, width, ..)) in w.buttons().into_iter().enumerate() {
+                        let r = c.area(x, y, width, CONTROL);
+                        for px in [r.left, (r.left + r.right) / 2, r.right - 1] {
+                            for py in [r.top, (r.top + r.bottom) / 2, r.bottom - 1] {
+                                assert_eq!(w.hit(px * 96 / dpi, py * 96 / dpi), Some(i));
+                                pixels.push(unsafe { GetPixel(c.dc, px, py) });
+                            }
+                        }
+                    }
+                    pixels
+                };
+                let steady = draw();
+                MOTION.set(Some(Motion {
+                    started: std::time::Instant::now() - std::time::Duration::from_millis(240),
+                    final_burst: step == GUIDE_STEPS - 1,
+                }));
+                assert_eq!(steady, draw());
+                stop_motion(null_mut());
+            });
+        }
+    }
+    assert_eq!(AUDITION_CALLS.get(), plays);
 }
 
 #[test]
@@ -1893,7 +2096,7 @@ mod tests {
         assert!(text[3].contains("右クリック") && text[3].contains("目標基準に設定"));
         assert!(text[4].contains("フォルダ追加"));
         assert!(text[5].contains("すべての音声アプリにも適用"));
-        assert!(text[0].contains("既定で60秒"));
+        assert!(text[0].contains("既定で30秒"));
         assert!(text[0].contains("「基本設定」で変更"));
         assert!(text[0].contains("記憶後は音の大小に応じて調整し続けません"));
         assert!(text.iter().all(|s| !s.contains("音量アップを許可")));

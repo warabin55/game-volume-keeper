@@ -792,6 +792,20 @@ impl Canvas {
             (corner - stroke::THIN).max(0),
         );
     }
+    // 小さな粒子ごとに GDI オブジェクトを生成しない。
+    pub(crate) fn polygon<const N: usize>(&self, points: [(f32, f32); N], color: u32) {
+        let px = |v: f32| (v * self.dpi as f32 / 96.).round() as i32;
+        let points = points.map(|(x, y)| POINT { x: px(x), y: px(y) });
+        unsafe {
+            let brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            let old = SetDCBrushColor(self.dc, color);
+            Polygon(self.dc, points.as_ptr(), N as i32);
+            SetDCBrushColor(self.dc, old);
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, brush);
+        }
+    }
     pub(crate) fn dock(&self, y: i32, height: i32) {
         self.surface(
             self.area(0, y, self.width, height),
@@ -1219,13 +1233,18 @@ fn with_canvas(dc: HDC, w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
 
 #[cfg(test)]
 pub(crate) fn save_preview(c: &Canvas, name: &str) {
-    use windows_sys::Win32::Graphics::GdiPlus::*;
     if std::env::var_os("SOUNDKEEPER_PREVIEW").is_none() {
         return;
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/soundkeeper-preview");
     std::fs::create_dir_all(&dir).unwrap();
-    let filename = wide(dir.join(format!("{name}.png")).to_str().unwrap());
+    save_png(c, &dir.join(format!("{name}.png")));
+}
+
+#[cfg(test)]
+fn save_png(c: &Canvas, path: &std::path::Path) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let filename = wide(path.to_str().unwrap());
     let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
     unsafe {
         GdiFlush();
@@ -6043,6 +6062,10 @@ mod tests {
         assert_eq!(step_initial_sample_count(601, true), 750);
         assert_eq!(step_initial_sample_count(150, false), 150);
         assert_eq!(step_initial_sample_count(3000, true), 3000);
+        assert_eq!(
+            initial_duration_text(crate::config::DEFAULT_INITIAL_SAMPLE_COUNT),
+            "30 秒"
+        );
         assert_eq!(initial_duration_text(600), "60 秒");
         assert_eq!(initial_duration_text(601), "60.1 秒");
         assert_eq!(audible_progress(600, 3000), "有音 60 / 300 秒");
@@ -6424,6 +6447,30 @@ mod tests {
             });
         }
         dialogs::preview_scope();
+    }
+
+    #[test]
+    fn step_two_highlights_both_controls_at_each_dpi() {
+        let (mut ui, _rx) = sample_ui();
+        // 96 DPI は soundkeeper_previews_and_guide_targets で描画する。
+        for dpi in [120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    c.theme.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let primary = guide_targets(c.width, c.height)[1];
+                let extra = guide_extra_target(1, c.width).unwrap();
+                dialogs::preview_guide(c, 1, primary, Some(extra));
+                if dpi == 192
+                    && let Some(path) = std::env::var_os("SOUNDKEEPER_TUTORIAL_PNG")
+                {
+                    save_png(c, std::path::Path::new(&path));
+                }
+            });
+        }
     }
 
     #[test]

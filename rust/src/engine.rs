@@ -4715,8 +4715,9 @@ mod tests {
     fn duration_changes_until_first_audible_job_then_snapshots() {
         let mut c = state();
         let path = normalize_path(EXE);
+        assert_eq!(c.initial_total(&path, "a"), 300);
         c.preference(&Command::StepInitialSampleCount(false), &[]);
-        assert_eq!(c.initial_total(&path, "a"), 450);
+        assert_eq!(c.initial_total(&path, "a"), 150);
         let total = c.initial_total(&path, "a");
         c.initial_jobs.insert(
             path.clone(),
@@ -4725,8 +4726,8 @@ mod tests {
         for _ in 0..3 {
             c.preference(&Command::StepInitialSampleCount(true), &[]);
         }
-        assert_eq!(c.initial_total(&path, "a"), 450);
-        assert_eq!(c.initial_total(&path, "b"), 900);
+        assert_eq!(c.initial_total(&path, "a"), 150);
+        assert_eq!(c.initial_total(&path, "b"), 600);
     }
 
     #[test]
@@ -6394,6 +6395,10 @@ mod tests {
 
     #[test]
     fn remeasure_timeout_is_bounded_by_shared_audible_duration() {
+        assert_eq!(
+            remeasure_timeout(Settings::default().initial_sample_count),
+            Duration::from_secs(90)
+        );
         assert_eq!(remeasure_timeout(150), Duration::from_secs(45));
         assert_eq!(remeasure_timeout(600), Duration::from_secs(180));
         assert_eq!(remeasure_timeout(1200), Duration::from_secs(360));

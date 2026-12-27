@@ -345,6 +345,19 @@ pub mod component {
         pub const INK: u32 = rgb(0x17112f);
         pub const HEADLINE: u32 = rgb(0x30205b);
         pub const GLOW: u32 = rgb(0x6643ba);
+        pub const GOLD: u32 = rgb(0xffce43);
+        pub const LIGHT_GOLD: u32 = rgb(0xfff4ae);
+        pub const CRIMSON: u32 = rgb(0xa6093c);
+        pub const RAY: u32 = rgb(0x622383);
+        pub const SPECTRUM: [u32; 7] = [
+            rgb(0xff307a),
+            rgb(0xff8433),
+            GOLD,
+            rgb(0x58ff95),
+            rgb(0x1edcff),
+            rgb(0x876bff),
+            rgb(0xff48ea),
+        ];
         pub const NEON: [u32; 6] = [
             rgb(0x51f6ff),
             rgb(0xa1ff7a),
@@ -613,6 +626,11 @@ mod tests {
     #[test]
     fn guide_palette_is_readable() {
         use component::dialog::*;
+        for bg in [RAY, GLOW, CRIMSON] {
+            assert!(contrast(WHITE, bg) >= 4.5);
+        }
+        assert!(contrast(LIGHT_GOLD, CRIMSON) >= 4.5);
+        assert!(contrast(INK, GOLD) >= 4.5);
         for color in NEON.into_iter().chain([WHITE]) {
             for bg in [INK, HEADLINE] {
                 assert!(contrast(color, bg) >= 4.5);

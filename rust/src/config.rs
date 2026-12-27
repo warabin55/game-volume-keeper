@@ -13,7 +13,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) const DEFAULT_INITIAL_SAMPLE_COUNT: usize = 600;
+// 有音時間を 100 ms 単位で保存する。
+pub(crate) const DEFAULT_INITIAL_SAMPLE_COUNT: usize = 30 * 10;
 pub(crate) const MIN_INITIAL_SAMPLE_COUNT: usize = 150;
 pub(crate) const MAX_INITIAL_SAMPLE_COUNT: usize = 3000;
 
@@ -72,6 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             target_lufs: -34.5,
+            // 旧形式の互換用。初回計測と再計測には initial_sample_count を使う。
             sample_count: 60,
             initial_sample_count: DEFAULT_INITIAL_SAMPLE_COUNT,
             min_volume: DEFAULT_MIN_VOLUME,
@@ -715,6 +717,12 @@ pub(crate) fn fixture_dir(prefix: &str) -> PathBuf {
 mod tests {
     #[test]
     fn initial_duration_defaults_round_trips_and_clamps_independently() {
+        assert_eq!(Settings::default().initial_sample_count, 300);
+        for count in [600, 601, 1200] {
+            let json = format!(r#"{{"initial_sample_count":{count}}}"#);
+            let saved = validate(serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(saved.initial_sample_count, count);
+        }
         let old: Settings = serde_json::from_str(r#"{"sample_count":225}"#).unwrap();
         assert_eq!(old.initial_sample_count, DEFAULT_INITIAL_SAMPLE_COUNT);
         assert_eq!(old.sample_count, 225);
