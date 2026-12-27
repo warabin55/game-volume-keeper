@@ -3,7 +3,7 @@
 use crate::{
     design_tokens::{
         component::{self as comp, Button as Kind, CONTROL, dialog::*},
-        global::{radius, space as sp, stroke},
+        global::{radius, space as sp},
     },
     preview::{MAX_AUDITION_LUFS, Playback, Preview},
     ui::{Canvas, apply_window_theme, paint, scaled as scale},
@@ -387,7 +387,7 @@ fn caption(c: &Canvas, text: &str) {
     c.text_with(
         c.area(PAD, HEADER_Y, BODY_WIDTH, CONTROL),
         text,
-        c.theme.neutral_foreground_1,
+        c.theme.text,
         c.title,
         false,
     );
@@ -397,7 +397,7 @@ fn body(c: &Canvas, text: &str) {
         c,
         text,
         c.area(PAD, BODY_Y, BODY_WIDTH, VALUE_Y - BODY_Y),
-        c.theme.neutral_foreground_2,
+        c.theme.muted,
     );
 }
 
@@ -612,7 +612,18 @@ impl Window {
     fn draw(&self, c: &Canvas) {
         let t = c.theme;
         if !matches!(self.page, Page::Guide { .. }) {
-            c.surface(c.area(0, 0, WIDTH, c.height), t.card(), comp::CARD_RADIUS);
+            let footer = if matches!(self.page, Page::Level { .. }) {
+                LEVEL_Y
+            } else {
+                CLOSE_Y
+            } - comp::DOCK_Y;
+            let edge = comp::CARD_PADDING;
+            c.surface(
+                c.area(edge, sp::S, WIDTH - 2 * edge, footer - 2 * sp::S),
+                t.card(),
+                comp::CARD_RADIUS,
+            );
+            c.dock(footer, c.height - footer);
         }
         match &self.page {
             Page::Level {
@@ -630,21 +641,26 @@ impl Window {
                         "サンプルは Windows の既定の出力で鳴ります。\n普段使うヘッドホンやスピーカーを既定にして試聴してください。"
                     },
                 );
+                c.surface(
+                    c.area(PAD - sp::XS, VALUE_Y, BODY_WIDTH + 2 * sp::XS, 2 * CONTROL),
+                    t.well(),
+                    comp::CONTROL_RADIUS,
+                );
                 c.label(
                     c.area(PAD, VALUE_Y, BODY_WIDTH, CONTROL),
                     &target.label(),
-                    t.brand.rest,
+                    t.accent,
                     true,
                     false,
                 );
                 let fraction = f64::from(target.audition_tenths - MIN_TENTHS)
                     / f64::from(MAX_TENTHS - MIN_TENTHS);
                 c.slider(PAD, SLIDER_Y, BODY_WIDTH, fraction, true);
-                c.label(
-                    c.area(PAD, STATUS_Y, BODY_WIDTH, CONTROL),
+                c.text_with(
+                    c.area(PAD, STATUS_Y, BODY_WIDTH, sp::XXL),
                     status,
-                    t.neutral_foreground_3,
-                    false,
+                    t.muted,
+                    c.caption,
                     false,
                 );
             }
@@ -652,20 +668,20 @@ impl Window {
                 let offset = self.guide_offset();
                 c.fill(
                     c.area(0, 0, GUIDE_W, GUIDE_H + TAIL),
-                    t.info.border,
+                    t.border,
                     radius::NONE,
                 );
-                let edge = stroke::THIN;
-                c.fill(
-                    c.area(edge, offset + edge, GUIDE_W - 2 * edge, GUIDE_H - 2 * edge),
-                    t.neutral_background_2,
+                c.surface(
+                    c.area(0, offset, GUIDE_W, GUIDE_H),
+                    t.card(),
                     comp::CARD_RADIUS,
                 );
+                c.dock(offset + GUIDE_Y - comp::DOCK_Y, comp::DOCK_HEIGHT);
                 let width = GUIDE_W - 2 * PAD;
                 c.label(
                     c.area(PAD, offset + HEADER_Y, width, CONTROL),
                     TITLES[*step],
-                    t.neutral_foreground_1,
+                    t.text,
                     true,
                     false,
                 );
@@ -673,12 +689,12 @@ impl Window {
                     c,
                     &text[*step],
                     c.area(PAD, offset + BODY_Y, width, GUIDE_Y - FOOTER_GAP - BODY_Y),
-                    t.neutral_foreground_2,
+                    t.muted,
                 );
                 c.label(
                     c.area(PAD, offset + GUIDE_Y, 112, CONTROL),
                     &format!("{} / {GUIDE_STEPS}", step + 1),
-                    t.brand.rest,
+                    t.accent,
                     true,
                     false,
                 );
@@ -712,11 +728,7 @@ impl Window {
                     } else {
                         "Windows 起動時に自動起動（制御モードで変更可能）"
                     }),
-                    if *can_autostart {
-                        t.neutral_foreground_1
-                    } else {
-                        t.disabled
-                    },
+                    if *can_autostart { t.text } else { t.disabled },
                     false,
                     false,
                 );
@@ -1175,8 +1187,24 @@ mod tests {
             };
             let check = |w: &Window, width, height| {
                 crate::ui::test_canvas(width, height, dpi, |c| {
+                    c.fill(
+                        c.area(0, 0, c.width, c.height),
+                        c.theme.neutral_background_2,
+                        radius::NONE,
+                    );
                     w.draw(c);
                     let buttons = w.buttons();
+                    let bar = buttons[0].1 - comp::DOCK_Y;
+                    let pixel = |x, y| unsafe { GetPixel(c.dc, scale(x, dpi), scale(y, dpi)) };
+                    assert_eq!(pixel(width / 2, bar), c.theme.border);
+                    assert_eq!(pixel(sp::M, bar + sp::S), c.theme.card().background);
+                    if matches!(w.page, Page::Level { .. }) {
+                        assert_eq!(
+                            pixel(WIDTH / 2, VALUE_Y + sp::XS),
+                            c.theme.well().background
+                        );
+                        assert_eq!(pixel(PAD + sp::XXL, SLIDER_Y + CONTROL / 2), c.theme.accent);
+                    }
                     for (i, &(x, y, b, ..)) in buttons.iter().enumerate() {
                         assert!(x >= PAD && x + b <= width - PAD && y + CONTROL <= height);
                         assert_eq!(w.hit(x + b / 2, y + CONTROL / 2), Some(i));

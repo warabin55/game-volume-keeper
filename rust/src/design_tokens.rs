@@ -83,48 +83,47 @@ pub mod global {
         }
         pub const BLACK: u32 = rgb(0x000000);
         pub const WHITE: u32 = rgb(0xffffff);
-        pub const NEUTRAL_DARK: [u32; 12] = [
-            rgb(0x18191b),
-            rgb(0x222326),
-            rgb(0x2b2d31),
-            rgb(0x35373b),
-            rgb(0x303236),
-            rgb(0xfafafa),
-            rgb(0xe5e5e5),
-            rgb(0xd6d6d6),
-            rgb(0xc9c9c9),
-            rgb(0xb7b7b7),
-            rgb(0x929497),
-            rgb(0x87898c),
+        // RTNC の順序。くぼみ、キャンバス、カード、操作面、ホバー、境界、強調境界、補助文字、本文。
+        pub const GREY: [u32; 9] = [
+            rgb(0x141414),
+            rgb(0x1c1c1c),
+            rgb(0x242424),
+            rgb(0x2e2e2e),
+            rgb(0x3a3a3a),
+            rgb(0x4a4a4a),
+            rgb(0x686868),
+            rgb(0xc1c1c1),
+            rgb(0xf5f5f5),
         ];
-        pub const NEUTRAL_LIGHT: [u32; 12] = [
+        pub const BLUE: u32 = rgb(0x75caff);
+        pub const DEEP_BLUE: u32 = rgb(0x1b4866);
+        pub const GREEN: u32 = rgb(0x64d697);
+        pub const YELLOW: u32 = rgb(0xffd86a);
+        pub const RED: u32 = rgb(0xff7a83);
+        pub const BLUE_HOVER: u32 = rgb(0x24577a);
+        pub const BLUE_PRESSED: u32 = rgb(0x12374e);
+
+        pub const LIGHT_GREY: [u32; 9] = [
+            rgb(0xededed),
             rgb(0xf5f5f5),
             WHITE,
             rgb(0xf0f0f0),
-            rgb(0xe8e8e8),
-            rgb(0xe0e0e0),
-            rgb(0x1a1a1a),
-            rgb(0x303030),
-            rgb(0x424242),
-            rgb(0x515151),
-            rgb(0x5b5b5b),
-            rgb(0x727272),
-            rgb(0x787878),
+            rgb(0xe4e4e4),
+            rgb(0x767676),
+            rgb(0x626262),
+            rgb(0x535353),
+            rgb(0x191919),
         ];
-        pub const BRAND_DARK: [u32; 4] =
-            [rgb(0x75bfff), rgb(0x98d2ff), rgb(0x57a8ec), rgb(0x83caff)];
-        pub const BRAND_LIGHT: [u32; 4] =
-            [rgb(0x005a9e), rgb(0x004e8c), rgb(0x003f73), rgb(0x004578)];
-        pub const GREEN: [u32; 4] = [rgb(0x9be5ad), rgb(0x133722), rgb(0x0e572c), rgb(0xe1f5e5)];
-        pub const AMBER: [u32; 4] = [rgb(0xffd581), rgb(0x402e0c), rgb(0x754400), rgb(0xfff3d6)];
-        pub const RED: [u32; 4] = [rgb(0xffb4b4), rgb(0x472128), rgb(0x98182e), rgb(0xffeaee)];
-        pub const BLUE: [u32; 4] = [rgb(0x9ed6ff), rgb(0x123652), rgb(0x004e8c), rgb(0xe2f2ff)];
+        pub const LIGHT_BLUE: u32 = rgb(0x004e82);
+        pub const LIGHT_TRACK: u32 = rgb(0xbcbcbc);
+        pub const LIGHT_SELECTION: [u32; 3] = [rgb(0xd3ebfc), rgb(0xc1e3fc), rgb(0xacd9f7)];
+        pub const LIGHT_STATUS: [u32; 3] = [rgb(0x0e572c), rgb(0x754400), rgb(0x98182e)];
     }
 }
 
 use global::color::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Surface {
     pub background: u32,
     pub foreground: u32,
@@ -139,50 +138,26 @@ impl Surface {
         }
     }
 }
-#[derive(Clone, Copy)]
-pub struct States {
-    pub rest: u32,
-    pub hover: u32,
-    pub pressed: u32,
-    pub selected: u32,
-}
-impl States {
-    fn new([rest, hover, pressed, selected]: [u32; 4]) -> Self {
-        Self {
-            rest,
-            hover,
-            pressed,
-            selected,
-        }
-    }
-    pub fn fill(self, hover: bool, pressed: bool, selected: bool) -> u32 {
-        if pressed {
-            self.pressed
-        } else if selected {
-            self.selected
-        } else if hover {
-            self.hover
-        } else {
-            self.rest
-        }
-    }
-}
+
+/// 面の番号は RTNC と共通。選択面の塗りとアクセント線は独立して扱う。
 #[derive(Clone, Copy)]
 pub struct ThemeTokens {
     pub neutral_background_1: u32,
     pub neutral_background_2: u32,
     pub neutral_background_3: u32,
-    pub neutral_fill: States,
-    pub neutral_foreground_1: u32,
-    pub neutral_foreground_2: u32,
-    pub neutral_foreground_3: u32,
-    pub neutral_foreground_4: u32,
-    pub disabled: u32,
-    pub neutral_stroke_1: u32,
-    pub neutral_stroke_2: u32,
+    pub neutral_background_4: u32,
+    pub hover: u32,
+    pub border: u32,
+    pub strong_border: u32,
     pub neutral_stroke_accessible: u32,
-    pub brand: States,
-    pub on_brand: u32,
+    slider_track: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub disabled: u32,
+    pub accent: u32,
+    pub selected: Surface,
+    selected_hover: u32,
+    selected_pressed: u32,
     pub success: Surface,
     pub warning: Surface,
     pub danger: Surface,
@@ -190,71 +165,69 @@ pub struct ThemeTokens {
     pub focus_stroke_outer: u32,
     pub focus_stroke_inner: u32,
 }
+
 impl ThemeTokens {
     pub fn dark() -> Self {
         Self::palette(true)
     }
-    pub fn light() -> Self {
-        Self::palette(false)
-    }
-    fn palette(dark: bool) -> Self {
+    pub fn palette(dark: bool) -> Self {
         let [
+            well,
             canvas,
             card,
-            well,
+            control,
             hover,
-            pressed,
-            fg1,
-            fg2,
-            fg3,
-            fg4,
-            disabled,
-            stroke1,
-            stroke2,
-        ] = if dark { NEUTRAL_DARK } else { NEUTRAL_LIGHT };
-        let brand = States::new(if dark { BRAND_DARK } else { BRAND_LIGHT });
-        let status = |[light, on_dark, deep, on_light]: [u32; 4]| {
-            if dark {
-                Surface::new(on_dark, light, light)
-            } else {
-                Surface::new(on_light, deep, deep)
-            }
+            border,
+            strong_border,
+            muted,
+            text,
+        ] = if dark { GREY } else { LIGHT_GREY };
+        let accent = if dark { BLUE } else { LIGHT_BLUE };
+        let [selected, selected_hover, selected_pressed] = if dark {
+            [DEEP_BLUE, BLUE_HOVER, BLUE_PRESSED]
+        } else {
+            LIGHT_SELECTION
         };
+        let [success, warning, danger] = if dark {
+            [GREEN, YELLOW, RED]
+        } else {
+            LIGHT_STATUS
+        };
+        let status = |color| Surface::new(well, color, color);
         Self {
-            neutral_background_1: canvas,
-            neutral_background_2: card,
+            neutral_background_1: card,
+            neutral_background_2: canvas,
             neutral_background_3: well,
-            neutral_fill: States::new([well, hover, pressed, brand.selected]),
-            neutral_foreground_1: fg1,
-            neutral_foreground_2: fg2,
-            neutral_foreground_3: fg3,
-            neutral_foreground_4: fg4,
-            disabled,
-            neutral_stroke_1: stroke1,
-            neutral_stroke_2: stroke2,
-            neutral_stroke_accessible: fg4,
-            brand,
-            on_brand: if dark { BLACK } else { WHITE },
-            success: status(GREEN),
-            warning: status(AMBER),
-            danger: status(RED),
-            info: status(BLUE),
-            focus_stroke_outer: if dark { WHITE } else { BLACK },
-            focus_stroke_inner: if dark { BLACK } else { WHITE },
+            neutral_background_4: control,
+            hover,
+            border,
+            strong_border,
+            neutral_stroke_accessible: muted,
+            slider_track: if dark { border } else { LIGHT_TRACK },
+            text,
+            muted,
+            disabled: muted,
+            accent,
+            selected: Surface::new(selected, text, accent),
+            selected_hover,
+            selected_pressed,
+            success: status(success),
+            warning: status(warning),
+            danger: status(danger),
+            info: status(accent),
+            focus_stroke_outer: accent,
+            focus_stroke_inner: well,
         }
     }
 
-    // 利用者がカスタマイズしたシステム色でも、文字と選択範囲を識別できる組を使う。
+    // 高コントラスト時はシステムの選択色と選択文字色を組にして優先する。
     pub fn high_contrast(bg: u32, text: u32, highlight: u32, highlight_text: u32) -> Self {
-        let fallback = if contrast(bg, WHITE) > contrast(bg, BLACK) {
-            Self::dark()
-        } else {
-            Self::light()
-        };
         let fg = if contrast(bg, text) >= 4.5 {
             text
+        } else if contrast(bg, WHITE) > contrast(bg, BLACK) {
+            WHITE
         } else {
-            fallback.focus_stroke_outer
+            BLACK
         };
         let (accent, on_accent) =
             if contrast(bg, highlight) >= 4.5 && contrast(highlight, highlight_text) >= 4.5 {
@@ -267,17 +240,19 @@ impl ThemeTokens {
             neutral_background_1: bg,
             neutral_background_2: bg,
             neutral_background_3: bg,
-            neutral_fill: States::new([bg, bg, bg, accent]),
-            neutral_foreground_1: fg,
-            neutral_foreground_2: fg,
-            neutral_foreground_3: fg,
-            neutral_foreground_4: fg,
-            disabled: fg,
-            neutral_stroke_1: fg,
-            neutral_stroke_2: fg,
+            neutral_background_4: bg,
+            hover: bg,
+            border: fg,
+            strong_border: fg,
             neutral_stroke_accessible: fg,
-            brand: States::new([accent; 4]),
-            on_brand: on_accent,
+            slider_track: bg,
+            text: fg,
+            muted: fg,
+            disabled: fg,
+            accent,
+            selected: Surface::new(accent, on_accent, accent),
+            selected_hover: accent,
+            selected_pressed: accent,
             success: status,
             warning: status,
             danger: status,
@@ -287,6 +262,7 @@ impl ThemeTokens {
         }
     }
 }
+
 fn contrast(a: u32, b: u32) -> f64 {
     let luminance = |color: u32| {
         let channel = |shift: u32| {
@@ -311,6 +287,11 @@ pub mod component {
     pub const CONTROL: i32 = sp::XXXL;
     pub const CONTROL_RADIUS: i32 = radius::MEDIUM;
     pub const CARD_RADIUS: i32 = radius::LARGE;
+    pub const CARD_PADDING: i32 = sp::M;
+    pub const ITEM_GAP: i32 = sp::S;
+    pub const DOCK_X: i32 = sp::M;
+    pub const DOCK_Y: i32 = sp::S;
+    pub const DOCK_HEIGHT: i32 = CONTROL + 2 * DOCK_Y;
     pub const CHECK_SIZE: i32 = sp::L;
     pub const CHECK_LABEL: i32 = CHECK_SIZE + sp::S_NUDGE;
     pub const CHECK_INSET: i32 = sp::XXS;
@@ -319,12 +300,15 @@ pub mod component {
     pub const THUMB: i32 = sp::L;
     pub const TRACK: i32 = sp::XS;
     pub const ROW: i32 = CONTROL;
-    pub const TAB_HEIGHT: i32 = CONTROL + sp::XS;
+    pub const TAB_HEIGHT: i32 = CONTROL;
+    pub const TAB_GAP: i32 = sp::XS;
     pub const TAB_WIDTHS: [i32; 3] = [160, 160, 192];
     pub const BUTTON_PADDING: i32 = sp::XS;
     pub const INPUT_PADDING: i32 = sp::S;
-    pub const STATUS_RADIUS: i32 = radius::pill(CONTROL);
-    pub const STATUS_WIDTH: i32 = 240;
+    pub const BADGE_X: i32 = sp::S;
+    pub const BADGE_Y: i32 = sp::XS;
+    pub const BADGE_HEIGHT: i32 = ty::CAPTION_1.line + 2 * BADGE_Y;
+    pub const STATUS_RADIUS: i32 = radius::pill(BADGE_HEIGHT);
     pub const TOOLTIP_PAD: i32 = sp::M_NUDGE;
     pub const TOOLTIP_GAP: i32 = sp::XS;
     pub const TOOLTIP_EDGE: i32 = sp::M;
@@ -348,16 +332,16 @@ pub mod component {
         pub const BUTTON_GAP: i32 = sp::S;
         pub const FOOTER_GAP: i32 = sp::L;
         pub const CHECK_Y: i32 = BODY_Y + ty::BODY_1.line + sp::M;
-        pub const CLOSE_Y: i32 = CHECK_Y + CONTROL + FOOTER_GAP;
-        pub const CLOSE_HEIGHT: i32 = CLOSE_Y + CONTROL + PAD;
+        pub const CLOSE_Y: i32 = CHECK_Y + CONTROL + super::CARD_PADDING + FOOTER_GAP;
+        pub const CLOSE_HEIGHT: i32 = CLOSE_Y + CONTROL + super::DOCK_Y;
         pub const VALUE_Y: i32 = BODY_Y + ty::BODY_1.line * 3;
         pub const SLIDER_Y: i32 = VALUE_Y + CONTROL;
-        pub const LEVEL_Y: i32 = SLIDER_Y + CONTROL + FOOTER_GAP;
+        pub const LEVEL_Y: i32 = SLIDER_Y + CONTROL + super::CARD_PADDING + FOOTER_GAP;
         pub const STATUS_Y: i32 = LEVEL_Y + CONTROL + sp::S;
-        pub const LEVEL_HEIGHT: i32 = STATUS_Y + CONTROL + sp::L;
+        pub const LEVEL_HEIGHT: i32 = STATUS_Y + sp::XXL + super::DOCK_Y;
         pub const GUIDE_W: i32 = 448;
         pub const GUIDE_Y: i32 = BODY_Y + ty::BODY_1.line * 8 + FOOTER_GAP;
-        pub const GUIDE_H: i32 = GUIDE_Y + CONTROL + sp::L;
+        pub const GUIDE_H: i32 = GUIDE_Y + CONTROL + super::DOCK_Y;
         pub const TAIL: i32 = sp::M;
     }
 
@@ -371,136 +355,109 @@ pub mod component {
     }
     impl ThemeTokens {
         pub fn card(self) -> Surface {
-            Surface::new(
-                self.neutral_background_2,
-                self.neutral_foreground_1,
-                self.neutral_stroke_2,
-            )
+            Surface::new(self.neutral_background_1, self.text, self.border)
         }
-        // 入力欄とコンボボックスの共通枠。キー入力待ちではアクセント色を使う。
-        pub fn input(self, active: bool) -> Surface {
-            Surface::new(
-                self.neutral_background_3,
-                self.neutral_foreground_1,
-                if active {
-                    self.brand.rest
-                } else {
-                    self.neutral_stroke_accessible
-                },
-            )
+        pub fn well(self) -> Surface {
+            Surface::new(self.neutral_background_3, self.text, self.border)
+        }
+        pub fn input(self, active: bool, hover: bool) -> Surface {
+            let border = if active {
+                self.accent
+            } else if hover {
+                self.strong_border
+            } else {
+                self.border
+            };
+            Surface {
+                border,
+                ..self.well()
+            }
         }
         pub fn tooltip(self) -> Surface {
-            self.input(false)
+            self.well()
         }
         pub fn banner(self, error: bool) -> Surface {
             if error { self.danger } else { self.warning }
         }
         pub fn hud(self) -> Surface {
-            self.card()
+            self.well()
         }
         pub fn header(self) -> Surface {
-            Surface::new(
-                self.neutral_background_3,
-                self.neutral_foreground_2,
-                self.neutral_stroke_2,
-            )
+            Surface::new(self.neutral_background_4, self.text, self.border)
         }
         pub fn row(self, selected: bool, hover: bool) -> Surface {
             if selected {
-                self.accent(self.neutral_fill.selected)
+                self.selected
+            } else if hover {
+                Surface::new(self.hover, self.text, self.strong_border)
             } else {
-                Surface::new(
-                    if hover {
-                        self.neutral_fill.hover
-                    } else {
-                        self.neutral_background_1
-                    },
-                    self.neutral_foreground_1,
-                    self.neutral_stroke_2,
-                )
+                self.well()
             }
         }
         pub fn tab(self, selected: bool, hover: bool) -> Surface {
             if selected {
-                Surface::new(
-                    self.neutral_background_2,
-                    self.brand.selected,
-                    self.brand.selected,
-                )
+                self.selected
+            } else if hover {
+                Surface::new(self.hover, self.text, self.strong_border)
             } else {
-                Surface::new(
-                    if hover {
-                        self.neutral_fill.hover
-                    } else {
-                        self.neutral_background_1
-                    },
-                    self.neutral_foreground_3,
-                    self.neutral_stroke_2,
-                )
+                Surface::new(self.neutral_background_4, self.muted, self.border)
             }
-        }
-        fn accent(self, bg: u32) -> Surface {
-            Surface::new(bg, self.on_brand, bg)
         }
         pub fn checkbox(self, on: bool, enabled: bool) -> Surface {
-            if !enabled && on {
-                Surface::new(self.disabled, self.neutral_background_1, self.disabled)
-            } else if on {
-                self.accent(self.brand.selected)
+            if on && enabled {
+                self.selected
             } else {
-                self.input(false)
+                Surface::new(
+                    self.neutral_background_3,
+                    if enabled { self.text } else { self.disabled },
+                    self.neutral_stroke_accessible,
+                )
             }
         }
-        pub fn slider(self, enabled: bool) -> u32 {
-            if enabled {
-                self.brand.rest
-            } else {
-                self.disabled
-            }
+        pub fn slider(self, enabled: bool) -> Surface {
+            // 背景はレール、前景は進捗とつまみ、縁はつまみの輪郭。
+            Surface::new(
+                self.slider_track,
+                if enabled { self.accent } else { self.disabled },
+                self.neutral_background_3,
+            )
         }
         pub fn button(self, kind: Button, enabled: bool, hover: bool, pressed: bool) -> Surface {
             if !enabled {
-                return Surface::new(
-                    self.neutral_background_2,
-                    self.disabled,
-                    self.neutral_stroke_2,
-                );
+                return Surface::new(self.neutral_background_1, self.disabled, self.border);
             }
-            let fill = self.neutral_fill.fill(hover, pressed, false);
             match kind {
-                Button::Primary => self.accent(self.brand.fill(hover, pressed, false)),
-                Button::Toggle(true) => self.accent(if hover || pressed {
-                    self.brand.fill(hover, pressed, false)
-                } else {
-                    self.brand.selected
-                }),
-                Button::Secondary | Button::Toggle(false) => {
-                    Surface::new(fill, self.neutral_foreground_1, self.neutral_stroke_1)
-                }
-                Button::Subtle => Surface::new(
-                    if hover || pressed {
-                        fill
-                    } else {
-                        self.neutral_background_2
-                    },
-                    self.neutral_foreground_2,
-                    self.neutral_stroke_2,
-                ),
-                Button::Danger => {
-                    if pressed {
-                        Surface::new(
-                            self.danger.foreground,
-                            self.danger.background,
-                            self.danger.border,
-                        )
+                Button::Primary | Button::Toggle(true) => {
+                    let background = if pressed {
+                        self.selected_pressed
                     } else if hover {
-                        Surface {
-                            background: fill,
-                            ..self.danger
-                        }
+                        self.selected_hover
                     } else {
-                        self.danger
+                        self.selected.background
+                    };
+                    Surface {
+                        background,
+                        ..self.selected
                     }
+                }
+                Button::Danger => {
+                    let background = if pressed {
+                        self.neutral_background_4
+                    } else if hover {
+                        self.hover
+                    } else {
+                        self.danger.background
+                    };
+                    Surface {
+                        background,
+                        ..self.danger
+                    }
+                }
+                _ if pressed => self.selected,
+                _ if hover => Surface::new(self.hover, self.text, self.strong_border),
+                Button::Subtle => self.card(),
+                Button::Secondary | Button::Toggle(false) => {
+                    Surface::new(self.neutral_background_4, self.text, self.border)
                 }
             }
         }
@@ -572,83 +529,151 @@ mod tests {
     }
 
     #[test]
+    fn rtnc_dark_palette_and_surfaces_are_exact() {
+        let t = ThemeTokens::dark();
+        let neutral = [
+            t.neutral_background_3,
+            t.neutral_background_2,
+            t.neutral_background_1,
+            t.neutral_background_4,
+            t.hover,
+            t.border,
+            t.strong_border,
+            t.muted,
+            t.text,
+        ];
+        assert_eq!(
+            neutral,
+            [20, 28, 36, 46, 58, 74, 104, 193, 245].map(|v| v * 0x010101)
+        );
+        assert_eq!(
+            [
+                t.accent,
+                t.selected.background,
+                t.success.foreground,
+                t.warning.foreground,
+                t.danger.foreground,
+                t.info.foreground
+            ],
+            [0x75caff, 0x1b4866, 0x64d697, 0xffd86a, 0xff7a83, 0x75caff].map(rgb)
+        );
+        assert_eq!(
+            t.card(),
+            Surface::new(rgb(0x242424), rgb(0xf5f5f5), rgb(0x4a4a4a))
+        );
+        assert_eq!(t.well(), Surface::new(rgb(0x141414), t.text, t.border));
+        assert_eq!(t.input(false, false), t.well());
+        assert_eq!(t.input(false, true).border, t.strong_border);
+        assert_eq!(t.row(false, false), t.well());
+        assert_eq!(
+            t.slider(true),
+            Surface::new(t.border, t.accent, t.neutral_background_3)
+        );
+        for badge in [t.success, t.warning, t.danger, t.info] {
+            assert_eq!(badge.background, t.neutral_background_3);
+        }
+        assert_eq!(
+            t.button(Button::Secondary, true, false, false),
+            Surface::new(rgb(0x2e2e2e), t.text, t.border)
+        );
+        assert_eq!(
+            t.button(Button::Secondary, true, true, false),
+            Surface::new(rgb(0x3a3a3a), t.text, t.strong_border)
+        );
+        for s in [
+            t.button(Button::Secondary, true, true, true),
+            t.button(Button::Primary, true, false, false),
+            t.button(Button::Toggle(true), true, false, false),
+            t.tab(true, false),
+            t.row(true, false),
+            t.checkbox(true, true),
+        ] {
+            assert_eq!(s, Surface::new(rgb(0x1b4866), rgb(0xf5f5f5), rgb(0x75caff)));
+        }
+        let hover = t.button(Button::Primary, true, true, false);
+        let pressed = t.button(Button::Primary, true, true, true);
+        assert_ne!(hover, pressed);
+        assert_ne!(t.selected, hover);
+        assert_ne!(t.selected, pressed);
+    }
+
+    #[test]
     fn wcag_aa_for_all_aliases_and_component_states() {
         for t in [
             ThemeTokens::dark(),
-            ThemeTokens::light(),
+            ThemeTokens::palette(false),
             ThemeTokens::high_contrast(BLACK, WHITE, rgb(0xffff00), BLACK),
             ThemeTokens::high_contrast(WHITE, BLACK, rgb(0x000080), WHITE),
             ThemeTokens::high_contrast(rgb(0x777777), rgb(0x787878), rgb(0x777777), BLACK),
             crate::accessibility::theme(),
         ] {
-            let canvas = t.neutral_background_1;
-            let card = t.neutral_background_2;
-            let well = t.neutral_background_3;
-            for bg in [
-                canvas,
-                card,
-                well,
-                t.neutral_fill.hover,
-                t.neutral_fill.pressed,
-            ] {
-                for fg in [
-                    t.neutral_foreground_1,
-                    t.neutral_foreground_2,
-                    t.neutral_foreground_3,
-                    t.neutral_foreground_4,
-                    t.disabled,
-                ] {
+            let canvas = t.neutral_background_2;
+            let card = t.card().background;
+            let well = t.well().background;
+            for bg in [canvas, card, well, t.neutral_background_4, t.hover] {
+                for fg in [t.text, t.muted, t.disabled, t.accent] {
                     minimum(fg, bg, 4.5);
                 }
-                for border in [
-                    t.neutral_stroke_1,
-                    t.neutral_stroke_2,
-                    t.neutral_stroke_accessible,
-                    t.focus_stroke_outer,
-                ] {
-                    minimum(border, bg, 3.);
+                for line in [t.neutral_stroke_accessible, t.focus_stroke_outer] {
+                    minimum(line, bg, 3.);
                 }
             }
             minimum(t.focus_stroke_outer, t.focus_stroke_inner, 3.);
-            for bg in [
-                t.brand.rest,
-                t.brand.hover,
-                t.brand.pressed,
-                t.brand.selected,
-            ] {
-                minimum(t.on_brand, bg, 4.5);
-                minimum(bg, card, 3.);
-                minimum(bg, t.focus_stroke_inner, 3.);
-            }
-            for s in [t.success, t.warning, t.danger, t.info] {
+            // RTNC の細い装飾枠と、操作や選択の識別に必要な線を区別する。
+            let check = |s: Surface| {
                 minimum(s.foreground, s.background, 4.5);
-                minimum(s.foreground, card, 4.5);
-                for bg in [s.background, canvas, card] {
-                    minimum(s.border, bg, 3.);
-                }
-            }
+                let focus = contrast(s.background, t.focus_stroke_outer)
+                    .max(contrast(s.background, t.focus_stroke_inner));
+                assert!(focus >= 3.);
+            };
             for s in [
                 t.card(),
+                t.well(),
                 t.header(),
                 t.hud(),
                 t.tooltip(),
-                t.input(true),
-                t.input(false),
+                t.input(false, false),
+                t.input(false, true),
+            ] {
+                check(s);
+            }
+            for s in [
+                t.success,
+                t.warning,
+                t.danger,
+                t.info,
                 t.banner(true),
                 t.banner(false),
             ] {
-                minimum(s.foreground, s.background, 4.5);
-                minimum(s.border, s.background, 3.);
-                minimum(s.border, canvas, 3.);
+                check(s);
+                minimum(s.foreground, card, 4.5);
+                for bg in [well, canvas, card] {
+                    minimum(s.border, bg, 3.);
+                }
             }
-            for a in [false, true] {
-                minimum(t.slider(a), card, 3.);
-                for b in [false, true] {
-                    for s in [t.tab(a, b), t.row(a, b), t.checkbox(a, b)] {
-                        minimum(s.foreground, s.background, 4.5);
-                        minimum(s.border, card, 3.);
-                    }
-                    for enabled in [false, true] {
+            minimum(t.input(true, false).border, well, 3.);
+            minimum(t.input(true, false).border, card, 3.);
+            minimum(t.strong_border, well, 3.);
+            for enabled in [false, true] {
+                let slider = t.slider(enabled);
+                minimum(slider.foreground, card, 3.);
+                minimum(slider.foreground, slider.background, 3.);
+                minimum(slider.foreground, slider.border, 3.);
+                for state in [false, true] {
+                    let checkbox = t.checkbox(state, enabled);
+                    check(checkbox);
+                    minimum(checkbox.border, card, 3.);
+                    for hover in [false, true] {
+                        for s in [t.tab(state, hover), t.row(state, hover)] {
+                            check(s);
+                            if state {
+                                minimum(s.border, well, 3.);
+                                minimum(s.border, card, 3.);
+                                if s.border != s.background {
+                                    minimum(s.border, s.background, 3.);
+                                }
+                            }
+                        }
                         for kind in [
                             Button::Primary,
                             Button::Secondary,
@@ -657,14 +682,18 @@ mod tests {
                             Button::Toggle(true),
                             Button::Toggle(false),
                         ] {
-                            let s = t.button(kind, enabled, a, b);
-                            minimum(s.foreground, s.background, 4.5);
-                            minimum(s.border, card, 3.);
-                            assert!(
-                                contrast(s.background, t.focus_stroke_inner)
-                                    .max(contrast(s.background, t.focus_stroke_outer))
-                                    >= 3.
-                            );
+                            let s = t.button(kind, enabled, hover, state);
+                            check(s);
+                            if enabled
+                                && (state
+                                    || matches!(
+                                        kind,
+                                        Button::Primary | Button::Toggle(true) | Button::Danger
+                                    ))
+                            {
+                                minimum(s.border, card, 3.);
+                                minimum(s.border, well, 3.);
+                            }
                         }
                     }
                 }

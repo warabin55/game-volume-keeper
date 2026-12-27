@@ -23,25 +23,25 @@ use crate::design_tokens::{
 
 const COMPACT_WIDTH: i32 = 944;
 const COMPACT_HEIGHT: i32 = 532;
-const EDGE: i32 = sp::L;
-const CONTENT: i32 = EDGE + sp::L;
-const SETTINGS_TOP: i32 = CONTROL + 2 * sp::M;
-const SETTINGS_HEADER: i32 = SETTINGS_TOP + sp::S;
+const EDGE: i32 = comp::DOCK_X;
+const CONTENT: i32 = EDGE + comp::CARD_PADDING;
+const SETTINGS_TOP: i32 = comp::DOCK_HEIGHT + comp::ITEM_GAP;
+const SETTINGS_HEADER: i32 = SETTINGS_TOP + comp::CARD_PADDING;
 const TARGET_Y: i32 = SETTINGS_HEADER + CONTROL;
 const SLIDER_Y: i32 = TARGET_Y + CONTROL;
 const SETTINGS_OPTIONS_Y: i32 = SLIDER_Y + CONTROL;
-const SETTINGS_BOTTOM: i32 = SETTINGS_OPTIONS_Y + CONTROL + sp::XXL + sp::S;
-const TAB_TOP: i32 = SETTINGS_BOTTOM + sp::XS;
-const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT;
+const SETTINGS_BOTTOM: i32 = SETTINGS_OPTIONS_Y + CONTROL + ty::CAPTION_1.line + comp::CARD_PADDING;
+const TAB_TOP: i32 = SETTINGS_BOTTOM + comp::ITEM_GAP + comp::DOCK_Y;
+const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT + comp::DOCK_Y;
 const RULE_HEADER: i32 = LIST_TOP + sp::S;
 const FIRST: i32 = RULE_HEADER + ROW;
 const RULE_FIRST: i32 = FIRST;
-const RULE_BUTTON_BOTTOM: i32 = EDGE + sp::XL + CONTROL;
-const RULE_BOTTOM_MARGIN: i32 = RULE_BUTTON_BOTTOM + sp::M;
+const RULE_BUTTON_BOTTOM: i32 = comp::DOCK_Y + CONTROL;
+const RULE_BOTTOM_MARGIN: i32 = comp::DOCK_HEIGHT + comp::ITEM_GAP;
 const ADD_RULE_WIDTH: i32 = 112;
-const VOLUME_BOTTOM: i32 = EDGE + sp::S + CONTROL;
-const ACTION_BOTTOM: i32 = VOLUME_BOTTOM + sp::S + CONTROL;
-const LIST_BOTTOM: i32 = ACTION_BOTTOM + sp::S;
+const VOLUME_BOTTOM: i32 = comp::DOCK_Y + CONTROL;
+const ACTION_BOTTOM: i32 = VOLUME_BOTTOM + comp::ITEM_GAP + CONTROL;
+const LIST_BOTTOM: i32 = ACTION_BOTTOM + comp::DOCK_Y + comp::ITEM_GAP;
 const SCROLL_WIDTH: i32 = sp::L;
 const HOTKEY_LABEL: i32 = 120;
 const HOTKEY_INPUT: i32 = 164;
@@ -53,7 +53,7 @@ const MUTE_WIDTH: i32 = 156;
 const ACTION_GAP: i32 = sp::S;
 const ADD_WIDTH: i32 = 92;
 const IGNORE_WIDTH: i32 = 56;
-const LIVE_MUTE_X: i32 = CONTENT + MEASURE_WIDTH + ADD_WIDTH + IGNORE_WIDTH + 3 * ACTION_GAP;
+const LIVE_MUTE_X: i32 = EDGE + MEASURE_WIDTH + ADD_WIDTH + IGNORE_WIDTH + 3 * ACTION_GAP;
 const APP_TITLE_WIDTH: i32 = 208;
 const STATUS_X: i32 = EDGE + APP_TITLE_WIDTH + sp::S;
 const SAMPLE_WIDTH: i32 = 104;
@@ -165,6 +165,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR,
             DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             DwmSetWindowAttribute,
         },
@@ -616,8 +617,23 @@ fn hud_opacity() -> u8 {
 }
 
 pub(crate) fn apply_window_theme(hwnd: HWND) {
-    let dark = i32::from(!crate::accessibility::high_contrast());
+    let theme = crate::accessibility::custom_theme();
+    let dark = i32::from(theme.is_some());
     unsafe {
+        // 非対応 OS では標準の非クライアント描画が残る。高コントラスト時は明示色を解除する。
+        for (attribute, value) in [
+            (DWMWA_CAPTION_COLOR, theme.map(|t| t.neutral_background_2)),
+            (DWMWA_BORDER_COLOR, theme.map(|t| t.border)),
+            (DWMWA_TEXT_COLOR, theme.map(|t| t.text)),
+        ] {
+            let color = value.unwrap_or(DWMWA_COLOR_DEFAULT);
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (&color as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -725,7 +741,8 @@ impl Canvas {
                 let old = SelectObject(self.dc, b);
                 let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
                 let d = scaled(2 * radius, self.dpi);
-                RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
+                // NULL_PEN の RoundRect では右端と下端にペンの 1 画素分が残る。
+                RoundRect(self.dc, r.left, r.top, r.right + 1, r.bottom + 1, d, d);
                 SelectObject(self.dc, pen);
                 SelectObject(self.dc, old);
             } else {
@@ -742,6 +759,40 @@ impl Canvas {
             (corner - stroke::THIN).max(0),
         );
     }
+    pub(crate) fn dock(&self, y: i32, height: i32) {
+        self.surface(
+            self.area(0, y, self.width, height),
+            self.theme.card(),
+            radius::NONE,
+        );
+    }
+    fn badge(&self, x: i32, y: i32, available: i32, label: &str, style: Surface) {
+        let mut measured = RECT::default();
+        unsafe {
+            let old = SelectObject(self.dc, self.caption);
+            DrawTextW(
+                self.dc,
+                wide(label).as_ptr(),
+                -1,
+                &mut measured,
+                DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+            );
+            SelectObject(self.dc, old);
+        }
+        let width =
+            ((measured.right * 96 + self.dpi - 1) / self.dpi + 2 * comp::BADGE_X).min(available);
+        let top = y + (CONTROL - comp::BADGE_HEIGHT) / 2;
+        let r = self.area(x, top, width, comp::BADGE_HEIGHT);
+        self.fill(r, style.background, comp::STATUS_RADIUS);
+        self.text_with(r, label, style.foreground, self.caption, true);
+    }
+    fn row(&self, r: RECT, selected: bool, hover: bool) -> Surface {
+        let style = self.theme.row(selected, hover);
+        if selected || hover {
+            self.surface(r, style, radius::NONE);
+        }
+        style
+    }
     pub(crate) fn focus(&self, r: RECT, corner: i32) {
         // 二重の枠をヒット領域の内側に描き、隣の項目を覆わない。
         let mut frame = r;
@@ -750,9 +801,12 @@ impl Canvas {
             let old_pen = SelectObject(self.dc, GetStockObject(DC_PEN));
             let old_brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
             let old_color = GetDCPenColor(self.dc);
-            for color in [self.theme.focus_stroke_outer, self.theme.focus_stroke_inner] {
+            for (color, width) in [
+                (self.theme.focus_stroke_outer, stroke::THICK),
+                (self.theme.focus_stroke_inner, stroke::THIN),
+            ] {
                 SetDCPenColor(self.dc, color);
-                for _ in 0..scaled(stroke::THIN, self.dpi).max(1) {
+                for _ in 0..scaled(width, self.dpi).max(1) {
                     if rad > 0 {
                         RoundRect(
                             self.dc,
@@ -805,16 +859,16 @@ impl Canvas {
         let track = comp::TRACK;
         let offset = (fraction.clamp(0., 1.) * f64::from(w - thumb)).round() as i32;
         let top = y + (CONTROL - track) / 2;
-        let accent = self.theme.slider(enabled);
+        let style = self.theme.slider(enabled);
         self.fill(
             self.area(x + thumb / 2, top, w - thumb, track),
-            self.theme.neutral_stroke_accessible,
+            style.background,
             radius::SMALL,
         );
         if offset > 0 {
             self.fill(
                 self.area(x + thumb / 2, top, offset, track),
-                accent,
+                style.foreground,
                 radius::SMALL,
             );
         }
@@ -822,9 +876,8 @@ impl Canvas {
         self.surface(
             r,
             Surface {
-                background: accent,
-                foreground: self.theme.on_brand,
-                border: self.theme.neutral_background_1,
+                background: style.foreground,
+                ..style
             },
             radius::pill(thumb),
         );
@@ -1080,7 +1133,7 @@ fn paint_layout(hwnd: HWND, compact: bool, draw: impl FnOnce(&Canvas)) {
             let bm = CreateCompatibleBitmap(target, w, h);
             let prev = SelectObject(dc, bm);
             with_canvas(dc, w, h, dpi, |c| {
-                c.fill(r, c.theme.neutral_background_1, radius::NONE);
+                c.fill(r, c.theme.neutral_background_2, radius::NONE);
                 draw(c);
             });
             BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
@@ -1185,7 +1238,7 @@ impl Screen<'_> {
             w - gap,
             s,
             if ok {
-                self.c.theme.neutral_foreground_1
+                self.c.theme.text
             } else {
                 self.c.theme.disabled
             },
@@ -2234,15 +2287,15 @@ impl Ui {
         self.scrollbar = None;
         let (w, h) = (c.width, c.height);
         let t = c.theme;
-        let fg = t.neutral_foreground_1;
-        let dim = t.neutral_foreground_3;
+        let fg = t.text;
+        let dim = t.muted;
         let k = w - HOTKEY_WIDTH - CONTENT;
         let slider_width = k - sp::XXL - CONTENT;
         let anchors = [
             rect(CONTENT, SLIDER_Y, slider_width, CONTROL),
-            rect(CONTENT, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
+            rect(EDGE, h - ACTION_BOTTOM, MEASURE_WIDTH, CONTROL),
             rect(LIVE_MUTE_X, h - ACTION_BOTTOM, MUTE_WIDTH, CONTROL),
-            rect(CONTENT, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
+            rect(EDGE, h - RULE_BUTTON_BOTTOM, ADD_RULE_WIDTH, CONTROL),
         ];
 
         let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
@@ -2264,8 +2317,9 @@ impl Ui {
                 .or(self.apply_all_pressed.then_some(All))
                 .or(self.volume_pressed.as_ref().map(|_| Set)),
         };
+        c.dock(0, comp::DOCK_HEIGHT);
         c.text_with(
-            c.area(EDGE, sp::M, APP_TITLE_WIDTH, CONTROL),
+            c.area(EDGE, comp::DOCK_Y, APP_TITLE_WIDTH, CONTROL),
             TITLE,
             fg,
             c.title,
@@ -2275,7 +2329,7 @@ impl Ui {
         let Some(v) = self.view.as_ref() else {
             d.text(
                 STATUS_X,
-                sp::M,
+                comp::DOCK_Y,
                 w - STATUS_X - EDGE,
                 "オーディオセッションを確認中…",
                 dim,
@@ -2304,7 +2358,13 @@ impl Ui {
         } else if !cfg.level_setup_completed {
             ("初期音量設定待ち".into(), t.warning)
         } else if v.bypass {
-            ("バイパス中".into(), t.card())
+            (
+                "バイパス中".into(),
+                Surface {
+                    foreground: t.muted,
+                    ..t.well()
+                },
+            )
         } else if !v.progress.is_empty() {
             (format!("計測中  {} 件", v.progress.len()), t.info)
         } else {
@@ -2320,28 +2380,34 @@ impl Ui {
         let guide_x = bypass_x - sp::S - GUIDE_WIDTH;
         let tips_x = guide_x - sp::S - TIPS_WIDTH;
         let x = tips_x - sp::S - SAMPLE_WIDTH;
-        let pill = c.area(
+        c.badge(
             STATUS_X,
-            sp::M,
-            (x - STATUS_X - sp::M).min(comp::STATUS_WIDTH),
-            CONTROL,
+            comp::DOCK_Y,
+            x - STATUS_X - sp::M,
+            &format!("●  {status}"),
+            color,
         );
-        c.surface(pill, color, comp::STATUS_RADIUS);
-        c.label(pill, &format!("●  {status}"), color.foreground, false, true);
-        d.btn(x, sp::M, SAMPLE_WIDTH, "初期音量設定", Sample, true);
+        d.btn(x, comp::DOCK_Y, SAMPLE_WIDTH, "初期音量設定", Sample, true);
         d.check(
             tips_x,
-            sp::M,
+            comp::DOCK_Y,
             TIPS_WIDTH,
             "ヒント表示",
             Tips,
             cfg.show_tooltips,
             true,
         );
-        d.btn(guide_x, sp::M, GUIDE_WIDTH, "チュートリアル", Guide, true);
+        d.btn(
+            guide_x,
+            comp::DOCK_Y,
+            GUIDE_WIDTH,
+            "チュートリアル",
+            Guide,
+            true,
+        );
         d.btn(
             bypass_x,
-            sp::M,
+            comp::DOCK_Y,
             BYPASS_WIDTH,
             if v.bypass {
                 "バイパス  ON"
@@ -2419,7 +2485,7 @@ impl Ui {
             TARGET_Y,
             96,
             &format!("{target:.1} LUFS"),
-            t.brand.rest,
+            t.accent,
         );
         d.slider(CONTENT, SLIDER_Y, slider_width, 0, target, true);
         let y = TARGET_Y + sp::L;
@@ -2427,11 +2493,15 @@ impl Ui {
         let active = self.capture.is_some();
         let input_x = k + HOTKEY_LABEL + sp::XS;
         let input = c.area(input_x, y, HOTKEY_INPUT, CONTROL);
-        c.surface(
-            input,
-            t.input(active || d.hover == Some(Bind(0))),
-            comp::CONTROL_RADIUS,
-        );
+        let field = t.input(active, d.hover == Some(Bind(0)));
+        c.surface(input, field, comp::CONTROL_RADIUS);
+        // 入力待ちの状態を示す下線は、装飾用の枠線と独立させる。
+        let underline = if active { t.accent } else { t.strong_border };
+        let mut line = input;
+        line.left += scaled(comp::CONTROL_RADIUS, c.dpi);
+        line.right -= scaled(comp::CONTROL_RADIUS, c.dpi);
+        line.top = line.bottom - stroke::THIN;
+        c.fill(line, underline, radius::NONE);
         d.text(
             input_x + comp::INPUT_PADDING,
             y,
@@ -2462,7 +2532,16 @@ impl Ui {
                 col,
             )
         };
-        d.text(k + HOTKEY_STATE, y, HOTKEY_WIDTH - HOTKEY_STATE, state, col);
+        c.badge(
+            k + HOTKEY_STATE,
+            y,
+            HOTKEY_WIDTH - HOTKEY_STATE,
+            state,
+            Surface {
+                foreground: col,
+                ..t.well()
+            },
+        );
         d.check(
             CONTENT,
             SETTINGS_OPTIONS_Y,
@@ -2483,13 +2562,7 @@ impl Ui {
             InitialDuration(false),
             step_initial_sample_count(count, false) != count,
         );
-        d.text(
-            368,
-            duration_y,
-            60,
-            &initial_duration_text(count),
-            t.brand.rest,
-        );
+        d.text(368, duration_y, 60, &initial_duration_text(count), t.accent);
         d.btn(
             432,
             duration_y,
@@ -2503,10 +2576,10 @@ impl Ui {
                 CONTENT,
                 SETTINGS_OPTIONS_Y + CONTROL,
                 w - 2 * CONTENT,
-                sp::XXL,
+                ty::CAPTION_1.line + sp::XS,
             ),
             "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
-            t.neutral_foreground_4,
+            t.muted,
             c.caption,
             false,
         );
@@ -2529,29 +2602,30 @@ impl Ui {
             All,
             armed,
         );
+        c.dock(TAB_TOP - comp::DOCK_Y, comp::DOCK_HEIGHT);
         let mut tab_x = EDGE + comp::TAB_INSET;
         for (i, width) in comp::TAB_WIDTHS.into_iter().enumerate() {
             let r = c.area(tab_x, TAB_TOP, width, TAB_HEIGHT);
             let selected = self.tab == i;
             let style = t.tab(selected, d.hover == Some(Tab(i)));
-            c.fill(r, style.background, radius::NONE);
+            c.surface(r, style, comp::CONTROL_RADIUS);
             c.label(
                 r,
                 crate::accessibility::label(i),
                 style.foreground,
-                selected,
+                false,
                 true,
             );
             if selected {
                 d.fill(
-                    tab_x + sp::M,
-                    LIST_TOP - stroke::THICK,
-                    width - 2 * sp::M,
+                    tab_x + sp::S,
+                    TAB_TOP + TAB_HEIGHT - stroke::THICK,
+                    width - 2 * sp::S,
                     stroke::THICK,
                     style.border,
                 );
             }
-            tab_x += width;
+            tab_x += width + comp::TAB_GAP;
             d.hits.push((r, Tab(i)));
             self.accessibility_tab_rects[i] = Some(r);
         }
@@ -2563,17 +2637,27 @@ impl Ui {
             OpenMixer,
             true,
         );
-        c.surface(
-            c.area(EDGE, LIST_TOP, w - 2 * EDGE, h - LIST_TOP - EDGE),
-            t.card(),
-            comp::CARD_RADIUS,
-        );
+        let footer = if self.tab == 2 {
+            comp::DOCK_HEIGHT
+        } else {
+            ACTION_BOTTOM + comp::DOCK_Y
+        };
+        c.dock(h - footer, footer);
         let mut details = Vec::new();
         self.rows = visible_rows(h);
         if self.tab == 2 {
             for (i, items) in [&cfg.game_dirs, &cfg.exclude_exes].into_iter().enumerate() {
-                let b = (w - 2 * CONTENT - sp::L) / 2;
-                let x = CONTENT + i as i32 * (b + sp::L);
+                let b = (w - 2 * EDGE - comp::ITEM_GAP) / 2;
+                let x = EDGE + i as i32 * (b + comp::ITEM_GAP);
+                c.surface(
+                    inset(
+                        c.area(x, RULE_HEADER, b, h - RULE_HEADER - RULE_BOTTOM_MARGIN),
+                        -stroke::THIN,
+                    ),
+                    t.well(),
+                    comp::CARD_RADIUS,
+                );
+                d.fill(x, RULE_HEADER, b, ROW, t.header().background);
                 d.text(
                     x + sp::S,
                     RULE_HEADER,
@@ -2585,13 +2669,6 @@ impl Ui {
                     },
                     fg,
                 );
-                d.fill(
-                    x,
-                    RULE_FIRST,
-                    b,
-                    h - RULE_FIRST - RULE_BOTTOM_MARGIN,
-                    t.neutral_background_1,
-                );
 
                 let n = rule_visible_rows(h);
                 self.rule_top[i] = self.rule_top[i].min(items.len().saturating_sub(n));
@@ -2599,11 +2676,11 @@ impl Ui {
                 for (j, s) in items.iter().enumerate().skip(self.rule_top[i]).take(n) {
                     let y = RULE_FIRST + (j - self.rule_top[i]) as i32 * ROW;
                     let r = c.area(x, y, b, ROW);
-                    let style = t.row(
+                    let style = c.row(
+                        r,
                         self.rule[i].as_ref() == Some(s),
                         d.hover == Some(Rule(i, j)),
                     );
-                    c.fill(r, style.background, radius::NONE);
                     if !c.draw_text(
                         c.area(x + sp::S, y, b - 2 * sp::S, ROW),
                         s,
@@ -2683,30 +2760,30 @@ impl Ui {
             let data =
                 self.painted_rows_cache[self.tab].get_or_insert_with(|| entries(v, self.tab));
             self.top = self.top.min(data.len().saturating_sub(self.rows));
-            let b = w - 2 * CONTENT - SCROLL_WIDTH;
+            let b = w - 2 * EDGE - SCROLL_WIDTH;
             let header = t.header();
-            d.fill(CONTENT, FIRST - ROW, b, ROW, header.background);
-            d.fill(
-                CONTENT,
-                FIRST,
-                b,
-                h - FIRST - LIST_BOTTOM,
-                t.neutral_background_1,
+            let list = c.area(
+                EDGE,
+                FIRST - ROW,
+                b + SCROLL_WIDTH,
+                h - LIST_BOTTOM - (FIRST - ROW),
             );
+            c.surface(inset(list, -stroke::THIN), t.well(), comp::CARD_RADIUS);
+            d.fill(EDGE, FIRST - ROW, b, ROW, header.background);
 
             for (idx, row) in data.iter().enumerate().skip(self.top).take(self.rows) {
                 self.displayed_rows.push((idx, row.key.clone()));
                 let y = FIRST + ROW * (idx - self.top) as i32;
-                let r = c.area(CONTENT, y, b, ROW);
-                let style = t.row(
+                let r = c.area(EDGE, y, b, ROW);
+                c.row(
+                    r,
                     selection.contains(row.key.as_str()),
                     d.hover == Some(Row(idx)),
                 );
-                c.fill(r, style.background, radius::NONE);
 
                 d.hits.push((r, Row(idx)));
             }
-            let mut x = CONTENT;
+            let mut x = EDGE;
             for (i, (label, width)) in cols.iter().enumerate() {
                 let width = b * width / total;
                 c.text_with(
@@ -2721,7 +2798,7 @@ impl Ui {
                         c.area(x + sp::XS, FIRST + j as i32 * ROW, width - 2 * sp::XS, ROW),
                         &row.cells[i],
                         if selection.contains(row.key.as_str()) {
-                            t.on_brand
+                            t.selected.foreground
                         } else {
                             fg
                         },
@@ -2756,12 +2833,12 @@ impl Ui {
                         Some((200, "起動中の音声アプリへ", JumpToLive)),
                     )
                 };
-                let area = c.area(CONTENT, FIRST, b, ROW);
+                let area = c.area(EDGE, FIRST, b, ROW);
                 c.label(area, message, dim, false, true);
 
                 if let Some((width, label, action)) = next {
                     d.btn(
-                        CONTENT + (b - width) / 2,
+                        EDGE + (b - width) / 2,
                         FIRST + ROW,
                         width,
                         label,
@@ -2770,10 +2847,9 @@ impl Ui {
                     );
                 }
             }
-            let sx = CONTENT + b;
+            let sx = EDGE + b;
             let sy = FIRST - ROW;
             let sh = h - LIST_BOTTOM - sy;
-            d.fill(sx, sy, SCROLL_WIDTH, sh, t.neutral_background_1);
             let track = sh - 2 * SCROLL_WIDTH;
             let span = data.len().max(self.rows) as i32;
             let thumb = (track * self.rows as i32 / span).max(SCROLL_WIDTH);
@@ -2794,7 +2870,7 @@ impl Ui {
                 c.text_with(r, l, dim, c.arrow, true);
                 d.hits.push((r, a));
             }
-            let mut x = CONTENT;
+            let mut x = EDGE;
 
             let ok = armed && !self.selected.is_empty();
             let selected = data.iter().filter(|row| {
@@ -2856,7 +2932,7 @@ impl Ui {
                     true,
                 )
             } else {
-                d.btn(w - CONTENT - 64, h - ACTION_BOTTOM, 64, "削除", Remove, ok);
+                d.btn(w - EDGE - 64, h - ACTION_BOTTOM, 64, "削除", Remove, ok);
             }
             if let Some(label) = selection_label(&self.selected, &self.displayed_rows) {
                 d.text(
@@ -2877,7 +2953,7 @@ impl Ui {
                     None => "ミュート",
                 };
                 d.btn(
-                    CONTENT,
+                    EDGE,
                     h - VOLUME_BOTTOM,
                     128,
                     label,
@@ -2888,24 +2964,28 @@ impl Ui {
             } else {
                 0
             };
-            d.text(CONTENT + offset, h - VOLUME_BOTTOM, 72, "手動音量", fg);
+            d.text(EDGE + offset, h - VOLUME_BOTTOM, 72, "手動音量", fg);
             let current = slider_value(1, f64::from(self.current)) as i32;
             let (set_count, set_total) = selection_eligibility(v, live, Set, selected.clone());
             let can_set = ok && set_count > 0;
             let set_label = if live { "固定" } else { "保存" };
             let set_label = partial_label(set_label, set_count, set_total);
+            let undo_x = w - EDGE - 108;
+            let set_x = undo_x - ACTION_GAP - 80;
+            let value_x = set_x - ACTION_GAP - 52;
+            let volume_x = EDGE + offset + 72;
             d.slider(
-                104 + offset,
+                volume_x,
                 h - VOLUME_BOTTOM,
-                w - 400 - offset,
+                value_x - ACTION_GAP - volume_x,
                 1,
                 f64::from(current),
                 can_set,
             );
-            d.text(w - 288, h - VOLUME_BOTTOM, 52, &format!("{current}%"), fg);
-            d.btn(w - 228, h - VOLUME_BOTTOM, 80, &set_label, Set, can_set);
+            d.text(value_x, h - VOLUME_BOTTOM, 52, &format!("{current}%"), fg);
+            d.btn(set_x, h - VOLUME_BOTTOM, 80, &set_label, Set, can_set);
             d.btn(
-                w - 140,
+                undo_x,
                 h - VOLUME_BOTTOM,
                 108,
                 "音量を戻す",
@@ -3060,7 +3140,7 @@ impl Ui {
                     .find(|(_, a)| Some(*a) == self.visible_focus())
             {
                 let corner = match action {
-                    Action::Tab(_) | Action::Row(_) | Action::Rule(..) => radius::NONE,
+                    Action::Row(_) | Action::Rule(..) => radius::NONE,
                     _ => comp::CONTROL_RADIUS,
                 };
                 c.focus(*r, corner);
@@ -4972,13 +5052,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                         )
                                     };
                                     c.label(line(0), first, style.foreground, true, true);
-                                    c.label(
-                                        line(1),
-                                        second,
-                                        c.theme.neutral_foreground_2,
-                                        false,
-                                        true,
-                                    );
+                                    c.label(line(1), second, c.theme.muted, false, true);
                                 }
                             });
                             Some(0)
@@ -5827,6 +5901,85 @@ mod tests {
         }
     }
     #[test]
+    fn rtnc_gdi_dock_tab_well_and_selection_pixels_follow_tokens() {
+        let (_, rx) = crate::view_mailbox::mailbox();
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut view = View::default();
+        view.settings.game_dirs = vec!["ゲーム".into()];
+        let mut ui = test_ui(null_mut(), Action::DelDir, rx, tx, view);
+        ui.rule[0] = Some("ゲーム".into());
+        for dpi in [96, 120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                let t = c.theme;
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    t.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let pixel = |x, y| unsafe { GetPixel(c.dc, scaled(x, dpi), scaled(y, dpi)) };
+                assert_eq!(pixel(sp::XS, sp::XS), t.card().background);
+                assert_eq!(pixel(sp::XS, SETTINGS_HEADER), t.neutral_background_2);
+                assert_eq!(pixel(EDGE, SETTINGS_HEADER), t.border);
+                assert_eq!(pixel(EDGE + sp::XS, SETTINGS_HEADER), t.card().background);
+                let track = c.area(
+                    CONTENT + sp::XXL,
+                    SLIDER_Y + (CONTROL - comp::TRACK) / 2,
+                    sp::XS,
+                    comp::TRACK,
+                );
+                for y in track.top - 1..=track.bottom {
+                    let expected = if (track.top..track.bottom).contains(&y) {
+                        t.accent
+                    } else {
+                        t.card().background
+                    };
+                    assert_eq!(
+                        unsafe { GetPixel(c.dc, track.left, y) },
+                        expected,
+                        "{dpi} dpi のレール y={y}"
+                    );
+                }
+                assert_eq!(pixel(EDGE + sp::S, TAB_TOP + sp::S), t.neutral_background_4);
+                let active = ui.accessibility_tab_rects[2].unwrap();
+                assert_eq!(
+                    unsafe {
+                        GetPixel(
+                            c.dc,
+                            active.left + scaled(sp::S, dpi),
+                            active.top + scaled(sp::XS, dpi),
+                        )
+                    },
+                    t.selected.background
+                );
+                assert_eq!(pixel(EDGE, RULE_FIRST + sp::S), t.selected.border);
+                assert_eq!(
+                    pixel(EDGE + sp::XS, RULE_FIRST + sp::S),
+                    t.selected.background
+                );
+                assert_eq!(
+                    pixel(EDGE + sp::XS, RULE_FIRST + ROW + sp::S),
+                    t.well().background
+                );
+                assert_eq!(pixel(sp::XS, c.height - comp::DOCK_HEIGHT), t.border);
+                assert_eq!(pixel(sp::XS, c.height - sp::XS), t.card().background);
+                let primary = ui
+                    .hits
+                    .iter()
+                    .find(|(_, a)| *a == Action::Sample)
+                    .unwrap()
+                    .0;
+                let center = (primary.left + primary.right) / 2;
+                let sample = |y| unsafe { GetPixel(c.dc, center, primary.top + y) };
+                assert_eq!(sample(0), t.selected.border);
+                assert_eq!(sample(stroke::THIN), t.selected.background);
+                c.focus(primary, comp::CONTROL_RADIUS);
+                assert_eq!(sample(0), t.focus_stroke_outer);
+                assert_eq!(sample(scaled(stroke::THICK, dpi)), t.focus_stroke_inner);
+            });
+        }
+    }
+    #[test]
     fn fluent_layout_keeps_tabs_and_hit_targets_aligned_at_each_dpi() {
         let (_, rx) = crate::view_mailbox::mailbox();
         let (tx, _) = std::sync::mpsc::channel();
@@ -5867,7 +6020,7 @@ mod tests {
                     ));
                     c.fill(
                         c.area(0, 0, c.width, c.height),
-                        c.theme.neutral_background_1,
+                        c.theme.neutral_background_2,
                         radius::NONE,
                     );
                     ui.draw(c);

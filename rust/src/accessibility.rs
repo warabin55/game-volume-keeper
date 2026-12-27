@@ -27,21 +27,22 @@ pub(crate) fn high_contrast() -> bool {
     }
 }
 
+// 非クライアント領域とクライアント領域のどちらも、同じ条件でシステム色に戻す。
+pub(crate) fn custom_theme() -> Option<crate::design_tokens::ThemeTokens> {
+    (!high_contrast()).then(crate::design_tokens::ThemeTokens::dark)
+}
+
 pub(crate) fn theme() -> crate::design_tokens::ThemeTokens {
     use crate::design_tokens::ThemeTokens;
     use windows_sys::Win32::Graphics::Gdi::*;
-    if high_contrast() {
-        unsafe {
-            ThemeTokens::high_contrast(
-                GetSysColor(COLOR_WINDOW),
-                GetSysColor(COLOR_WINDOWTEXT),
-                GetSysColor(COLOR_HIGHLIGHT),
-                GetSysColor(COLOR_HIGHLIGHTTEXT),
-            )
-        }
-    } else {
-        ThemeTokens::dark()
-    }
+    custom_theme().unwrap_or_else(|| unsafe {
+        ThemeTokens::high_contrast(
+            GetSysColor(COLOR_WINDOW),
+            GetSysColor(COLOR_WINDOWTEXT),
+            GetSysColor(COLOR_HIGHLIGHT),
+            GetSysColor(COLOR_HIGHLIGHTTEXT),
+        )
+    })
 }
 
 const LABELS: [&str; 3] = [
