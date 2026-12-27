@@ -32,6 +32,7 @@ pub struct View {
     pub calibration_total: BTreeMap<String, usize>,
     pub measurement_session_keys: BTreeMap<String, String>,
     pub sessions: Vec<SessionView>,
+    pub audible_sessions: Vec<String>,
     pub game_remeasure_block: BTreeMap<String, &'static str>,
     pub armed: bool,
     pub bypass: bool,
@@ -618,7 +619,44 @@ impl GameCaptureChoice {
 }
 
 #[derive(Default)]
+struct AudibleRecency {
+    order: Vec<String>,
+    audible: HashSet<String>,
+}
+
+impl AudibleRecency {
+    fn observe(&mut self, sessions: &[AudioSession]) {
+        let mut live = HashSet::new();
+        let mut audible = HashSet::new();
+        for s in sessions.iter().filter(|s| controllable(s)) {
+            live.insert(s.key.as_str());
+            if s.audible && s.active && !s.muted && s.volume > 0. {
+                audible.insert(s.key.clone());
+            }
+        }
+        self.order.retain(|key| live.contains(key.as_str()));
+        let known: HashSet<_> = self.order.iter().cloned().collect();
+        self.order.extend(
+            sessions
+                .iter()
+                .filter(|s| audible.contains(&s.key) && !known.contains(&s.key))
+                .map(|s| s.key.clone()),
+        );
+        // 同じ列挙周期内で鳴り続けるセッションの順序を保ち、新たに鳴ったものを優先する。
+        self.order.sort_by_key(
+            |key| match (audible.contains(key), self.audible.contains(key)) {
+                (true, false) => 0,
+                (true, true) => 1,
+                (false, _) => 2,
+            },
+        );
+        self.audible = audible;
+    }
+}
+
+#[derive(Default)]
 struct Controller {
+    audible_recency: AudibleRecency,
     launchers: config::LauncherInventory,
     last_touch: HashMap<String, Instant>,
     slider_revision: u64,
@@ -2102,6 +2140,7 @@ impl Controller {
         complete: &HashSet<String>,
         fresh_catalog: bool,
     ) {
+        self.audible_recency.observe(ss);
         if !self.armed {
             return;
         }
@@ -3333,6 +3372,7 @@ impl Controller {
         let mut game_blocks = HashMap::new();
         let mut v = View {
             settings: self.cfg.clone(),
+            audible_sessions: self.audible_recency.order.clone(),
             foreground_feedback: self.foreground_feedback.clone(),
             can_undo_sessions: ss
                 .iter()
@@ -4205,6 +4245,7 @@ mod tests {
             volume: 0.8,
             muted,
             active: true,
+            audible: false,
         }
     }
     fn state() -> Controller {
@@ -4222,6 +4263,55 @@ mod tests {
             },
         );
         c
+    }
+
+    #[test]
+    fn audible_recency_tracks_onsets_and_falls_back_after_sessions_exit() {
+        let mut c = Controller::default();
+        let mut a = session("a", false);
+        let mut b = session("b", false);
+        b.exe_path = r"C:\GVKTest\Other.exe".into();
+        let mut sibling = session("sibling", false);
+        let snapshot = |c: &mut Controller, sessions: &[AudioSession]| {
+            c.scanned(sessions);
+            c.view(sessions, &fg()).audible_sessions
+        };
+
+        assert!(snapshot(&mut c, &[a.clone(), b.clone()]).is_empty());
+        a.audible = true;
+        assert_eq!(snapshot(&mut c, &[a.clone(), b.clone()]), ["a"]);
+        b.audible = true;
+        assert_eq!(snapshot(&mut c, &[a.clone(), b.clone()]), ["b", "a"]);
+        assert_eq!(snapshot(&mut c, &[b.clone(), a.clone()]), ["b", "a"]);
+        sibling.audible = true;
+        b.audible = false;
+        assert_eq!(
+            snapshot(&mut c, &[a.clone(), b.clone(), sibling]),
+            ["sibling", "a", "b"]
+        );
+        a.audible = false;
+        assert_eq!(snapshot(&mut c, &[a.clone(), b.clone()]), ["a", "b"]);
+        assert_eq!(snapshot(&mut c, &[b]), ["b"]);
+        assert!(snapshot(&mut c, &[]).is_empty());
+    }
+
+    #[test]
+    fn audible_recency_ignores_muted_inactive_and_unverified_sessions() {
+        let mut rows = [
+            session("mute", true),
+            session("inactive", false),
+            session("unverified", false),
+            session("zero", false),
+        ];
+        for row in &mut rows {
+            row.audible = true;
+        }
+        rows[1].active = false;
+        rows[2].instance_id.clear();
+        rows[3].volume = 0.;
+        let mut tracker = AudibleRecency::default();
+        tracker.observe(&rows);
+        assert!(tracker.order.is_empty());
     }
     #[test]
     fn audio_scope_respects_exclusions_control_and_explicit_registration() {

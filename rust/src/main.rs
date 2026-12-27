@@ -373,6 +373,7 @@ mod app {
                 volume: 1.,
                 muted: false,
                 active: true,
+                audible: false,
             };
             assert_eq!(
                 probe_report(&[row("instance"), row("")], Some(&endpoint), &endpoint).unwrap(),

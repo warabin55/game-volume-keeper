@@ -360,6 +360,7 @@ struct Ui {
     preview_sent: Option<(Instant, i32)>,
     row_pressed: Option<RowPress>,
     selected: Vec<String>,
+    auto_selected: bool,
     anchor: Option<String>,
     tab: usize,
     rule: [Option<String>; 2],
@@ -3286,8 +3287,44 @@ impl Ui {
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
+            self.select_recent_audio(true);
             self.invalidate();
         }
+    }
+
+    fn select_recent_audio(&mut self, opening: bool) {
+        let can_replace_selection = self.selected.is_empty() || (opening && self.auto_selected);
+        if self.tab != 0
+            || !can_replace_selection
+            || self.pointer_drag_active()
+            || dialogs::active()
+            || ROW_MENU_MODAL.get()
+            || self.capture.is_some()
+        {
+            return;
+        }
+        let Some(view) = self.view.as_ref().filter(|v| v.healthy && v.activated) else {
+            return;
+        };
+        if view.audible_sessions.is_empty() {
+            return;
+        }
+        let rows = self.painted_rows_cache[0].get_or_insert_with(|| entries(view, 0));
+        let Some((index, row)) = view.audible_sessions.iter().find_map(|key| {
+            rows.iter()
+                .enumerate()
+                .find(|(_, row)| row.actionable && row.key == *key)
+        }) else {
+            return;
+        };
+        self.current = row.volume;
+        self.selected = vec![row.key.clone()];
+        self.anchor = Some(row.key.clone());
+        self.auto_selected = true;
+        self.top = self
+            .top
+            .clamp(index.saturating_sub(self.rows.saturating_sub(1)), index);
+        self.invalidate();
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<(RECT, Action)> {
@@ -3645,6 +3682,7 @@ impl Ui {
                     if self.volume_drag.is_none() {
                         return;
                     }
+                    self.auto_selected = false;
                 }
                 let value = drag_value(i, r, x);
                 self.drag = Some((i, r, value));
@@ -3820,6 +3858,9 @@ impl Ui {
                     self.set_slider(value);
                 } else {
                     self.volume_drag = self.volume_targets();
+                    if self.volume_drag.is_some() {
+                        self.auto_selected = false;
+                    }
                     self.send_volume(value as i32, true);
                 }
             }
@@ -3894,10 +3935,12 @@ impl Ui {
                     );
                     self.anchor = Some(data[j].key.clone());
                     self.selected = data[span].iter().map(|r| r.key.clone()).collect();
+                    self.auto_selected = false;
                     self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 } else if !pressed(VK_CONTROL) {
                     self.anchor = Some(row.key.clone());
                     self.selected = vec![row.key.clone()];
+                    self.auto_selected = false;
                     self.current = keyboard_selection_volume(&data, &self.selected, row, self.tab);
                 }
             }
@@ -4167,6 +4210,7 @@ impl Ui {
             return;
         };
         self.selected = selected;
+        self.auto_selected = false;
         if let Some(volume) = volume {
             self.current = volume;
         }
@@ -4323,6 +4367,7 @@ impl Ui {
                 self.displayed_rules.iter_mut().for_each(Vec::clear);
                 self.tab = i;
                 self.selected.clear();
+                self.auto_selected = false;
                 self.top = 0;
                 self.anchor = None;
                 let focus = tab_focus_after_switch(self.focus, i);
@@ -4391,6 +4436,7 @@ impl Ui {
                 let data = entries(v, self.tab);
                 if let Some(i) = rendered_row(&self.displayed_rows, &data, i) {
                     let row = &data[i];
+                    self.auto_selected = false;
                     if pressed(VK_SHIFT)
                         && let Some(j) = data
                             .iter()
@@ -4568,6 +4614,7 @@ impl Ui {
                 self.invalidate();
             }
             self.set_focus(Some(a));
+            self.auto_selected = false;
             if !self.selected.contains(&rows[index].key) {
                 self.selected.clear();
                 self.anchor = None;
@@ -4970,6 +5017,9 @@ impl Ui {
         {
             self.first = false;
             self.open_setup(next);
+        }
+        if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
+            self.select_recent_audio(false);
         }
         self.meter();
     }
@@ -5887,6 +5937,7 @@ pub fn run(
             preview_sent: None,
             row_pressed: None,
             selected: vec![],
+            auto_selected: false,
             anchor: None,
             tab: 0,
             rule: [None, None],
@@ -6046,6 +6097,7 @@ mod tests {
             preview_sent: None,
             row_pressed: None,
             selected: vec!["session".into()],
+            auto_selected: false,
             anchor: None,
             tab: if rule { 2 } else { 0 },
             rule: [None, None],
@@ -6088,6 +6140,83 @@ mod tests {
             popup_trace: None,
         }
     }
+    #[test]
+    fn audible_selection_syncs_the_slider_scrolls_and_refreshes_on_open() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        ui.view.as_mut().unwrap().audible_sessions = vec!["orbit".into(), "night".into()];
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["orbit"]);
+        assert_eq!(ui.current, 58);
+        assert_eq!(ui.top, 2);
+        assert!(ui.auto_selected);
+        assert!(rx.try_recv().is_err());
+
+        ui.view.as_mut().unwrap().audible_sessions.swap(0, 1);
+        ui.select_recent_audio(false);
+        assert_eq!(ui.selected, ["orbit"]);
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["night"]);
+        assert_eq!(ui.current, 65);
+        ui.focus = Some(Action::Slider(1));
+        ui.key_arrow(VK_RIGHT);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SlideVolume { live: true, targets, volume, commit: Some(_) })
+                if targets[0].0 == "night" && percentage(volume) == 66
+        ));
+    }
+
+    #[test]
+    fn audible_selection_skips_exited_and_hidden_rows() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        let v = ui.view.as_mut().unwrap();
+        v.settings.hide_ignored = true;
+        v.settings.exclude_exes.push("orbit rally.exe".into());
+        v.audible_sessions = vec!["exited".into(), "orbit".into(), "night".into()];
+        ui.select_recent_audio(false);
+        assert_eq!(ui.selected, ["night"]);
+        assert_eq!(ui.current, 65);
+
+        ui.selected.clear();
+        ui.current = manual_default(0);
+        ui.view.as_mut().unwrap().audible_sessions.pop();
+        ui.select_recent_audio(false);
+        assert!(ui.selected.is_empty());
+        assert_eq!(ui.current, manual_default(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn audible_selection_preserves_manual_selection_and_slider_drag() {
+        let (mut ui, rx) = sample_ui();
+        ui.selected.clear();
+        ui.view.as_mut().unwrap().audible_sessions = vec!["session".into(), "night".into()];
+        ui.select_recent_audio(false);
+        ui.view.as_mut().unwrap().audible_sessions.swap(0, 1);
+        ui.drag = Some((1, RECT::default(), 27.));
+        ui.select_recent_audio(true);
+        assert_eq!(ui.selected, ["session"]);
+        assert_eq!(ui.current, 42);
+        assert_eq!(ui.drag.unwrap().2, 27.);
+        ui.drag = None;
+
+        ui.displayed_rows = vec![(2, "orbit".into())];
+        ui.action(Action::Row(2));
+        assert!(!ui.auto_selected);
+        for opening in [false, true] {
+            ui.select_recent_audio(opening);
+            assert_eq!(ui.selected, ["orbit"]);
+            assert_eq!(ui.current, 58);
+        }
+        ui.selected.clear();
+        ui.drag = Some((1, RECT::default(), 35.));
+        ui.select_recent_audio(false);
+        assert!(ui.selected.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn branding_and_interactive_scope_gating() {
         assert_eq!(TITLE, "SoundKeeper");

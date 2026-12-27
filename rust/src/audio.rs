@@ -14,8 +14,8 @@ use windows::{
         Foundation::{CloseHandle, S_OK},
         Media::Audio::{
             AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
-            IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-            ISimpleAudioVolume, MMDeviceEnumerator, eRender,
+            Endpoints::IAudioMeterInformation, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender,
         },
         System::{
             Com::{
@@ -45,6 +45,14 @@ pub struct AudioSession {
     pub volume: f32,
     pub muted: bool,
     pub active: bool,
+    pub audible: bool,
+}
+
+// フルスケールを 1 としたときのピークしきい値（約 -60 dBFS）。
+const AUDIBLE_PEAK: f32 = 0.001;
+
+fn audible_peak(peak: f32) -> bool {
+    peak.is_finite() && peak >= AUDIBLE_PEAK
 }
 
 impl AudioSession {
@@ -316,6 +324,17 @@ impl Device {
             } else {
                 String::new()
             };
+            // 音声ワーカーの列挙中に、セッションの直近ピークだけを読む。
+            // メーターの非対応や消失は、列挙範囲と音量操作の可否に影響させない。
+            let audible = state == AudioSessionStateActive
+                && !muted
+                && volume > 0.
+                && !instance_id.is_empty()
+                && !session_id.is_empty()
+                && ctl
+                    .cast::<IAudioMeterInformation>()
+                    .and_then(|meter| meter.GetPeakValue())
+                    .is_ok_and(audible_peak);
             Ok(Some((
                 AudioSession {
                     key: format!(
@@ -334,6 +353,7 @@ impl Device {
                     volume,
                     muted,
                     active: state == AudioSessionStateActive,
+                    audible,
                 },
                 owner,
                 mixer,
@@ -891,7 +911,17 @@ mod tests {
             volume: 0.5,
             muted: false,
             active: true,
+            audible: false,
         }
+    }
+
+    #[test]
+    fn audible_peak_requires_a_finite_signal_at_the_threshold() {
+        for peak in [0., AUDIBLE_PEAK / 2., f32::NAN, f32::INFINITY] {
+            assert!(!audible_peak(peak));
+        }
+        assert!(audible_peak(AUDIBLE_PEAK));
+        assert!(audible_peak(0.5));
     }
 
     #[test]
