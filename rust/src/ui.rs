@@ -744,6 +744,115 @@ fn inset(mut r: RECT, amount: i32) -> RECT {
     r
 }
 
+// チュートリアル専用。上から下へ並ぶ乗算済み BGRA の描画面。
+pub(crate) struct GuideBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u32,
+    size: SIZE,
+}
+
+impl GuideBitmap {
+    const BLEND: BLENDFUNCTION = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+
+    pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let previous = SelectObject(dc, bitmap);
+            if previous.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                previous,
+                bits: bits.cast(),
+                size: SIZE {
+                    cx: width,
+                    cy: height,
+                },
+            })
+        }
+    }
+
+    pub(crate) fn pixels(&mut self) -> &mut [u32] {
+        // 32 bpp の各行にはパディングがなく、DIB の寿命は self が管理する。
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, self.size.cx as usize * self.size.cy as usize)
+        }
+    }
+
+    pub(crate) fn draw(&mut self, dpi: i32, draw: impl FnOnce(&Canvas)) {
+        with_canvas(self.dc, self.size.cx, self.size.cy, dpi, draw);
+    }
+
+    pub(crate) fn composite(&self, c: &Canvas, x: i32, y: i32) {
+        let SIZE { cx, cy } = self.size;
+        unsafe {
+            GdiAlphaBlend(c.dc, x, y, cx, cy, self.dc, 0, 0, cx, cy, Self::BLEND);
+        }
+    }
+
+    pub(crate) fn present(&self, hwnd: HWND) -> bool {
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                null(),
+                &self.size,
+                self.dc,
+                &POINT::default(),
+                0,
+                &Self::BLEND,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
+}
+
+impl Drop for GuideBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
 pub(crate) struct Canvas {
     pub(crate) dc: HDC,
     pub(crate) dpi: i32,
@@ -1219,13 +1328,18 @@ fn with_canvas(dc: HDC, w: i32, h: i32, dpi: i32, draw: impl FnOnce(&Canvas)) {
 
 #[cfg(test)]
 pub(crate) fn save_preview(c: &Canvas, name: &str) {
-    use windows_sys::Win32::Graphics::GdiPlus::*;
     if std::env::var_os("SOUNDKEEPER_PREVIEW").is_none() {
         return;
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/soundkeeper-preview");
     std::fs::create_dir_all(&dir).unwrap();
-    let filename = wide(dir.join(format!("{name}.png")).to_str().unwrap());
+    save_png(c, &dir.join(format!("{name}.png")));
+}
+
+#[cfg(test)]
+fn save_png(c: &Canvas, path: &std::path::Path) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let filename = wide(path.to_str().unwrap());
     let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
     unsafe {
         GdiFlush();
@@ -2347,15 +2461,15 @@ fn apps_list_area(w: i32, h: i32) -> RECT {
     rect(EDGE, top, w - 2 * EDGE, h - LIST_BOTTOM - top)
 }
 
-pub(crate) fn apps_list_anchor(width: i32, height: i32, monitor_dpi: i32) -> (RECT, i32) {
+pub(crate) fn guide_anchor(step: usize, width: i32, height: i32, monitor_dpi: i32) -> (RECT, i32) {
     let dpi = canvas_dpi(monitor_dpi, width, height);
-    let list = apps_list_area(width * 96 / dpi, height * 96 / dpi);
+    let target = guide_targets(width * 96 / dpi, height * 96 / dpi)[step];
     (
         RECT {
-            left: scaled(list.left, dpi),
-            top: scaled(list.top, dpi),
-            right: scaled(list.right, dpi),
-            bottom: scaled(list.bottom, dpi),
+            left: scaled(target.left, dpi),
+            top: scaled(target.top, dpi),
+            right: scaled(target.right, dpi),
+            bottom: scaled(target.bottom, dpi),
         },
         dpi,
     )
@@ -2402,13 +2516,7 @@ impl Ui {
         let k = w - HOTKEY_WIDTH - CONTENT;
         let slider_width = k - sp::XXL - CONTENT;
         let anchors = guide_targets(w, h);
-        let monitor_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
-        dialogs::anchors(&anchors.map(|r| RECT {
-            left: r.left * c.dpi / monitor_dpi,
-            right: r.right * c.dpi / monitor_dpi,
-            top: r.top * c.dpi / monitor_dpi,
-            bottom: r.bottom * c.dpi / monitor_dpi,
-        }));
+        dialogs::follow_guide();
         let mut d = Screen {
             c,
             hits: &mut self.hits,
@@ -6043,6 +6151,10 @@ mod tests {
         assert_eq!(step_initial_sample_count(601, true), 750);
         assert_eq!(step_initial_sample_count(150, false), 150);
         assert_eq!(step_initial_sample_count(3000, true), 3000);
+        assert_eq!(
+            initial_duration_text(crate::config::DEFAULT_INITIAL_SAMPLE_COUNT),
+            "30 秒"
+        );
         assert_eq!(initial_duration_text(600), "60 秒");
         assert_eq!(initial_duration_text(601), "60.1 秒");
         assert_eq!(audible_progress(600, 3000), "有音 60 / 300 秒");
@@ -6424,6 +6536,30 @@ mod tests {
             });
         }
         dialogs::preview_scope();
+    }
+
+    #[test]
+    fn step_two_highlights_both_controls_at_each_dpi() {
+        let (mut ui, _rx) = sample_ui();
+        // 96 DPI は soundkeeper_previews_and_guide_targets で描画する。
+        for dpi in [120, 144, 192] {
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                c.fill(
+                    c.area(0, 0, c.width, c.height),
+                    c.theme.neutral_background_2,
+                    radius::NONE,
+                );
+                ui.draw(c);
+                let primary = guide_targets(c.width, c.height)[1];
+                let extra = guide_extra_target(1, c.width).unwrap();
+                dialogs::preview_guide(c, 1, primary, Some(extra));
+                if dpi == 192
+                    && let Some(path) = std::env::var_os("SOUNDKEEPER_TUTORIAL_PNG")
+                {
+                    save_png(c, std::path::Path::new(&path));
+                }
+            });
+        }
     }
 
     #[test]

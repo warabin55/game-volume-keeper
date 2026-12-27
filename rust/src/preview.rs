@@ -13,7 +13,11 @@ use std::{
 pub const MAX_AUDITION_LUFS: f32 = -15.;
 
 const RATE: usize = 48_000;
-const FRAMES: usize = RATE * 32 / 5;
+const BPM: f64 = 148.;
+const BEAT: f64 = 60. / BPM;
+const BAR: f64 = BEAT * 4.;
+const DROP: f64 = BAR * 4.;
+const FRAMES: usize = (BAR * 8. * RATE as f64) as usize;
 const BLOCK: usize = RATE / 50;
 type Pcm = [i16; BLOCK * 2];
 
@@ -32,23 +36,242 @@ fn smooth_unit(x: f64) -> f64 {
     x * x * (3. - 2. * x)
 }
 
-// Deterministic band-limited texture, not an audio asset. Two low-pass
-// stages remove hiss; subtracting a slow follower removes the rumble.
-fn ground_noise() -> Vec<f64> {
-    let mut state = 0x6d2b_79f5u32;
-    let (mut fast, mut rounded, mut slow) = (0., 0., 0.);
-    (0..FRAMES)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let raw = f64::from(state) / 2147483648. - 1.;
-            fast += 0.12 * (raw - fast);
-            rounded += 0.12 * (fast - rounded);
-            slow += 0.018 * (rounded - slow);
-            rounded - slow
-        })
-        .collect()
+const CHORDS: [(i32, [i32; 4]); 4] = [
+    (43, [55, 59, 62, 66]),
+    (45, [57, 61, 64, 69]),
+    (42, [54, 57, 61, 64]),
+    (47, [59, 62, 66, 69]),
+];
+
+// 各セクションの先頭からの拍、拍長、MIDI ノート番号。
+type Note = (f64, f64, i32);
+const TEASER: [Note; 16] = [
+    (0., 1., 66),
+    (1., 1., 69),
+    (2., 1.5, 71),
+    (3.5, 0.5, 69),
+    (4., 1., 68),
+    (5., 1., 73),
+    (6., 1.5, 76),
+    (7.5, 0.5, 74),
+    (8., 0.75, 73),
+    (8.75, 0.75, 74),
+    (9.5, 0.5, 76),
+    (10., 2., 78),
+    (12., 0.75, 74),
+    (12.75, 0.75, 76),
+    (13.5, 0.75, 78),
+    (14.25, 0.75, 81),
+];
+const LEAD: [Note; 23] = [
+    (0., 0.5, 74),
+    (0.5, 0.5, 78),
+    (1., 1., 81),
+    (2., 0.5, 79),
+    (2.5, 0.5, 78),
+    (3., 1., 74),
+    (4., 0.5, 73),
+    (4.5, 0.5, 76),
+    (5., 1., 81),
+    (6., 0.5, 83),
+    (6.5, 0.5, 81),
+    (7., 1., 76),
+    (8., 0.5, 78),
+    (8.5, 0.5, 81),
+    (9., 1., 85),
+    (10., 0.5, 83),
+    (10.5, 0.5, 81),
+    (11., 1., 78),
+    (12., 0.75, 79),
+    (12.75, 0.25, 81),
+    (13., 1., 83),
+    (14., 1., 81),
+    (15., 0.95, 78),
+];
+
+fn envelope(t: f64, length: f64, attack: f64, release: f64) -> f64 {
+    smooth_unit(t / attack) * smooth_unit((length - t) / release)
+}
+
+// 位相の折り返しを前後 1 サンプルで丸めて鋸歯状波の折り返し雑音を抑える。
+fn saw(cycles: f64, step: f64) -> f64 {
+    let x = cycles.fract();
+    let edge = if x < step {
+        (1. - x / step).powi(2)
+    } else if x > 1. - step {
+        -(1. - (1. - x) / step).powi(2)
+    } else {
+        0.
+    };
+    2. * x - 1. + edge
+}
+
+struct Mix(Vec<[f64; 2]>);
+impl Mix {
+    fn add(&mut self, start: f64, duration: f64, pan: f64, mut signal: impl FnMut(f64) -> f64) {
+        let l = ((1. - pan) * 0.5).sqrt();
+        let r = ((1. + pan) * 0.5).sqrt();
+        let index = |t: f64| ((t * RATE as f64).round() as usize).min(FRAMES);
+        for (i, frame) in self.0[index(start)..index(start + duration)]
+            .iter_mut()
+            .enumerate()
+        {
+            let value = signal(i as f64 / RATE as f64);
+            frame[0] += l * value;
+            frame[1] += r * value;
+        }
+    }
+
+    fn harmony(&mut self, bar: usize, root: i32, chord: [i32; 4]) {
+        let start = bar as f64 * BAR;
+        let chorus = bar >= 4;
+        for (j, note) in chord.into_iter().enumerate() {
+            let w = phase(note);
+            if chorus {
+                for side in [-1., 1.] {
+                    let hz = w / TAU * (1. + side * 0.003);
+                    self.add(start, BAR, side * 0.82, |t| {
+                        let duck = 0.56 + 0.44 * (t % BEAT / (0.65 * BEAT)).min(1.);
+                        let p = hz * t + j as f64 * 0.23;
+                        0.075
+                            * envelope(t, BAR, 0.025, 0.05)
+                            * duck
+                            * (0.65 * saw(p, hz / RATE as f64) - 0.35 * (TAU * p).sin())
+                    });
+                }
+            } else {
+                self.add(start, BAR, (j as f64 - 1.5) * 0.42, |t| {
+                    let x = (start + t) / DROP;
+                    let amp = 0.09 + 0.12 * x;
+                    let bright = 0.35 + 0.24 * x;
+                    let p = w * t;
+                    amp * 0.5
+                        * envelope(t, BAR, 0.11, 0.18)
+                        * (p.sin() + bright * (0.6 * (2. * p).sin() + 0.4 * (p * 1.004).sin()))
+                });
+            }
+        }
+        let arp: &[usize] = match bar {
+            0..=2 => &[0, 1, 2, 3, 2, 3, 1, 2],
+            3 => &[0, 1, 2, 3, 2, 3],
+            _ => &[0, 2, 1, 3, 2, 3, 1, 2, 0, 1, 3, 2, 3, 2, 1, 3],
+        };
+        let spacing = if chorus { BEAT / 4. } else { BEAT / 2. };
+        for (i, &j) in arp.iter().enumerate() {
+            let w = phase(chord[j] + 12);
+            let pan = if i % 2 == 0 { -0.67 } else { 0.67 };
+            self.add(start + i as f64 * spacing, 0.42, pan, |t| {
+                let p = w * t;
+                let bell = p.sin() + 0.31 * (2.01 * p).sin() + 0.16 * (4.08 * p).sin();
+                0.08 * envelope(t, 0.42, 0.003, 0.06) * (-t / spacing).exp() * bell
+            });
+        }
+        if bar > 0 {
+            let length = if chorus { BEAT * 0.47 } else { BEAT };
+            for i in 0..if chorus { 8 } else { 4 } {
+                let w = phase(root + if chorus && i % 2 == 1 { 12 } else { 0 });
+                let amp = if chorus { 0.21 } else { 0.065 };
+                self.add(
+                    start + i as f64 * BAR / if chorus { 8. } else { 4. },
+                    length,
+                    0.,
+                    |t| {
+                        let p = w * t;
+                        amp * envelope(t, length, 0.009, 0.055) * (p.sin() + 0.35 * (2. * p).sin())
+                    },
+                );
+            }
+        }
+    }
+
+    fn rhythm(&mut self) {
+        // 固定シードで毎回同じ波形を作り、試聴時の基準音量を安定させる。
+        let mut seed = 0x6d2b_79f5u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed) / 2147483648. - 1.
+        };
+        let riser = 1.82 * BAR;
+        let mut phase = 0.;
+        self.add(2. * BAR, riser, 0., |t| {
+            let x = t / riser;
+            phase += TAU * 220. * (3.2 * x).exp2() / RATE as f64;
+            x * x * smooth_unit((riser - t) / 0.08) * (0.09 * noise() + 0.045 * phase.sin())
+        });
+        for bar in 2..8 {
+            let chorus = bar >= 4;
+            for beat in 0..if bar == 3 { 3 } else { 4 } {
+                let start = bar as f64 * BAR + beat as f64 * BEAT;
+                self.add(start, 0.31, 0., |t| {
+                    // 瞬時周波数 48 + 115 exp(-t/0.029) を積分する。
+                    let p = TAU * (48. * t + 115. * 0.029 * (1. - (-t / 0.029).exp()));
+                    let amp = if chorus { 0.64 } else { 0.19 };
+                    amp * envelope(t, 0.31, 0.001, 0.05) * (-t / 0.105).exp() * p.sin()
+                });
+                if bar != 3 {
+                    let mut last = 0.;
+                    self.add(start + BEAT * 0.5, 0.19, 0.4, |t| {
+                        let high = noise() - last;
+                        last += high;
+                        let amp = if chorus { 0.085 } else { 0.038 };
+                        amp * envelope(t, 0.19, 0.002, 0.04) * (-t / 0.062).exp() * high
+                    });
+                }
+            }
+            let hits = match bar {
+                2 => 0,
+                3 => 14,
+                _ => 2,
+            };
+            for i in 0..hits {
+                let (beat, amp) = if chorus {
+                    (1. + 2. * i as f64, 0.31)
+                } else {
+                    (i as f64 / 4., 0.04 + 0.014 * i as f64)
+                };
+                self.add(bar as f64 * BAR + beat * BEAT, 0.22, 0., |t| {
+                    amp * envelope(t, 0.22, 0.001, 0.045)
+                        * (-t / 0.065).exp()
+                        * (noise() + 0.58 * (TAU * 195. * t).sin())
+                });
+            }
+        }
+        let mut last = 0.;
+        self.add(DROP, 1.4, -0.32, |t| {
+            let high = noise() - last;
+            last += high;
+            0.19 * envelope(t, 1.4, 0.002, 0.25) * (-t / 0.34).exp() * high
+        });
+    }
+
+    fn melody(&mut self) {
+        for (beat, beats, note) in TEASER {
+            let w = phase(note);
+            let len = beats * BEAT;
+            self.add(beat * BEAT, len, 0., |t| {
+                0.075 * envelope(t, len, 0.022, 0.065) * ((w * t).sin() + 0.2 * (2. * w * t).sin())
+            });
+        }
+        for (beat, beats, note) in LEAD {
+            let w = phase(note);
+            let len = beats * BEAT;
+            for (echo, pan, level) in [(0., 0., 1.), (0.75, -0.72, 0.24), (1.5, 0.72, 0.13)] {
+                self.add(DROP + (beat + echo) * BEAT, len, pan, |t| {
+                    let p = w * t + 0.24 * (TAU * 5.2 * t).sin();
+                    let voices = [0.996, 1., 1.004]
+                        .into_iter()
+                        .map(|detune| {
+                            let a = p * detune;
+                            a.sin() + 0.31 * (2. * a).sin() + 0.18 * (3. * a).sin()
+                        })
+                        .sum::<f64>();
+                    0.086 * level * envelope(t, len, 0.008, 0.036) * voices
+                });
+            }
+        }
+    }
 }
 
 // Meter one complete cycle without giving the beginning of the repeating
@@ -71,118 +294,25 @@ impl Scene {
     }
 
     fn synthesize() -> Self {
-        let mut mix = vec![[0f64; 2]; FRAMES];
-        let mut add = |start: f64, duration: f64, pan: f64, signal: &dyn Fn(f64, usize) -> f64| {
-            let l = ((1. - pan) * 0.5).sqrt();
-            let r = ((1. + pan) * 0.5).sqrt();
-            let from = (start * RATE as f64).round() as usize;
-            let end = (((start + duration) * RATE as f64).ceil() as usize).min(FRAMES);
-            for (offset, frame) in mix[from..end].iter_mut().enumerate() {
-                let i = from + offset;
-                let value = signal((i as f64 / RATE as f64 - start).max(0.), i);
-                frame[0] += l * value;
-                frame[1] += r * value;
-            }
-        };
-        // Low mids carry the weight when the sub-bass can't be reproduced.
-        // Gently overlapping voices, with fundamentals about 110-294 Hz.
-        let chords = [
-            [45, 52, 57, 60],
-            [41, 53, 57, 60],
-            [48, 55, 60, 64],
-            [43, 55, 59, 62],
-        ];
-        for (i, chord) in chords.into_iter().enumerate() {
-            let start = 1.6 * i as f64;
-            let bass = phase(chord[0]);
-            let body = |a: f64| smooth_unit(a / 0.24) * smooth_unit((1.95 - a) / 0.53);
-            add(start, 1.95, 0., &|a, _| {
-                let p = bass * a;
-                body(a) * (0.10 * p.sin() + 0.18 * (2. * p).sin() + 0.06 * (3. * p).sin())
-            });
-            for (j, note) in chord[1..].iter().enumerate() {
-                let j = j as f64;
-                let w = phase(*note);
-                add(start, 1.95, (j - 1.) * 0.52, &|a, _| {
-                    let p = w * a + 0.28 * (TAU * (0.36 + j * 0.09) * a + j).sin();
-                    let chorus = (w * 1.0025 * a + j).sin();
-                    body(a) * (0.10 * p.sin() + 0.042 * chorus + 0.021 * (2. * p).sin())
-                });
-            }
+        let mut mix = Mix(vec![[0.; 2]; FRAMES]);
+        for bar in 0..8 {
+            let (root, chord) = CHORDS[bar % CHORDS.len()];
+            mix.harmony(bar, root, chord);
         }
-
-        // Short, rounded action cues: downward resonance plus a softer,
-        // wider pair of reflections. Bright details are lower in the mix.
-        let ground = ground_noise();
-        for (start, pan, strength) in [
-            (0.58, -0.22, 0.80),
-            (1.55, 0.36, 1.0),
-            (3.22, -0.35, 0.78),
-            (4.46, 0.22, 1.15),
-        ] {
-            add(start, 0.78, pan, &|a, i| {
-                let hit =
-                    smooth_unit(a / 0.019) * (-a / 0.15).exp() * smooth_unit((0.78 - a) / 0.15);
-                let p = TAU * (104. * a + 4.4 * (1. - (-a / 0.052).exp()));
-                strength
-                    * hit
-                    * (0.26 * p.sin()
-                        + 0.14 * (1.84 * p).sin()
-                        + 0.9 * ground[i] * (-a / 0.095).exp())
-            });
-            for (delay, side) in [(0.056, -0.65), (0.091, 0.65)] {
-                add(start + delay, 0.73, side, &|a, i| {
-                    let air =
-                        smooth_unit(a / 0.055) * (-a / 0.21).exp() * smooth_unit((0.73 - a) / 0.19);
-                    // A short, soft upper-mid reflection gives small speakers
-                    // an audible edge without making the low-mid bed brighter.
-                    let edge = smooth_unit(a / 0.010) * (-a / 0.078).exp();
-                    let detail =
-                        (TAU * (1880. * a + side)).sin() + 0.57 * (TAU * (2710. * a - side)).sin();
-                    strength
-                        * (air * (0.045 * (TAU * 177. * a).sin() + 0.27 * ground[i])
-                            + 0.14 * edge * detail)
-                });
-            }
-        }
-        for (start, note, pan) in [
-            (0.32, 60, 0.24),
-            (1.99, 64, -0.26),
-            (3.72, 62, 0.34),
-            (4.67, 67, -0.24),
-            (5.37, 60, 0.28),
-        ] {
-            let w = phase(note);
-            add(start, 0.83, pan, &|a, _| {
-                let env =
-                    smooth_unit(a / 0.055) * (-a / 0.25).exp() * smooth_unit((0.83 - a) / 0.22);
-                let p = w * a;
-                env * (0.12 * p.sin() + 0.044 * (2. * p).sin() + 0.014 * (3. * p).sin())
-            });
-        }
-        let shape = [
-            (0., 0.60),
-            (1.1, 1.08),
-            (2., 0.87),
-            (2.65, 0.30),
-            (3.55, 0.85),
-            (4.6, 1.24),
-            (5.15, 0.77),
-            (6.4, 0.55),
-        ];
-        let mut k = 0;
+        mix.rhythm();
+        mix.melody();
         let mut pcm = Vec::with_capacity(2 * FRAMES);
-        for (i, frame) in mix.into_iter().enumerate() {
+        for (i, frame) in mix.0.into_iter().enumerate() {
             let t = i as f64 / RATE as f64;
-            while t > shape[k + 1].0 {
-                k += 1;
-            }
-            let (t0, v0) = shape[k];
-            let (t1, v1) = shape[k + 1];
-            let phrase = v0 + (v1 - v0) * (t - t0) / (t1 - t0);
-            let fade =
-                smooth_unit((FRAMES - 1 - i) as f64 / (0.38 * RATE as f64)) * smooth_unit(t / 0.10);
-            pcm.extend(frame.map(|x| ((2.4 * x * phrase).tanh() * fade) as f32));
+            // スネアの最後の打音を残し、サビ直前は全パートを休ませる。
+            let gain = if i < FRAMES / 2 {
+                0.746 * smooth_unit((DROP - t - 0.095) / 0.065)
+            } else {
+                1.030
+            };
+            let fade = smooth_unit(t / 0.004)
+                * smooth_unit((FRAMES - 1 - i) as f64 / (0.012 * RATE as f64));
+            pcm.extend(frame.map(|x| ((gain * x).tanh() * fade) as f32));
         }
         let peak = pcm.iter().map(|s| s.abs()).fold(0f32, f32::max) as f64;
         let reference_lufs = loop_reference(&pcm).expect("non-silent reference");
@@ -520,43 +650,36 @@ mod tests {
     }
 
     #[test]
-    fn scene_has_low_mid_body_dynamic_contrast_and_safe_level() {
+    fn scene_has_eight_bars_dynamic_chorus_and_safe_level() {
         let scene = Scene::reference();
+        assert_eq!(FRAMES, 622_702);
         assert_eq!(scene.pcm.len(), 2 * FRAMES);
+        assert!(scene.pcm.iter().all(|s| s.is_finite() && s.abs() < 1.));
+        assert!(scene.pcm.as_chunks::<2>().0.iter().any(|x| x[0] != x[1]));
         assert_eq!(&scene.pcm[..2], &[0.; 2]);
         assert_eq!(&scene.pcm[2 * FRAMES - 2..], &[0.; 2]);
-        let rms = |start: usize, end: usize| {
-            let section = &scene.pcm[2 * start..2 * end];
-            (section.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / section.len() as f64)
-                .sqrt()
-        };
-        let quiet = rms(RATE * 26 / 10, RATE * 29 / 10);
-        let loud = rms(RATE * 45 / 10, RATE * 48 / 10);
         assert!(
-            quiet > 0.025 && (1.7..7.).contains(&(loud / quiet)),
-            "{quiet} {loud}"
+            scene.pcm[FRAMES - RATE / 10..FRAMES]
+                .iter()
+                .all(|&s| s == 0.)
         );
-
-        // Spectral check on a settled 0.25-s bed section with three 100-320 Hz voices.
-        let n = RATE / 4;
-        let frames = &scene.pcm[RATE * 2..2 * (RATE + n)];
-        let (pairs, _) = frames.as_chunks::<2>();
-        let power = |hz: usize| {
-            let (re, im) = pairs.iter().enumerate().fold((0., 0.), |(re, im), (i, x)| {
-                let a = TAU * i as f64 / n as f64;
-                let y = 0.25 * (1. - a.cos()) * f64::from(x[0] + x[1]);
-                let (sin, cos) = (TAU * i as f64 * hz as f64 / RATE as f64).sin_cos();
-                (re + y * cos, im + y * sin)
-            });
-            re * re + im * im
+        let rms_db = |samples: &[f32]| {
+            10. * (samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>()
+                / samples.len() as f64)
+                .log10()
         };
-        let body = (100..=320).step_by(4).map(power).sum::<f64>();
-        let other = (20..100)
-            .step_by(4)
-            .chain((324..=1996).step_by(4))
-            .map(power)
-            .sum::<f64>();
-        assert!(body > 2. * other, "low-mid/body ratio {}", body / other);
+        let (pre, chorus) = scene.pcm.split_at(FRAMES);
+        let (pre, chorus) = (rms_db(pre), rms_db(chorus));
+        let delta = chorus - pre;
+        println!(
+            "frames={FRAMES} duration={:.9}s pre={pre:.9}dB chorus={chorus:.9}dB delta={delta:.9}dB peak={:.9} reference={:.9}LUFS",
+            FRAMES as f64 / RATE as f64,
+            scene.peak,
+            scene.reference_lufs
+        );
+        assert!((pre + 22.4).abs() < 0.5);
+        assert!((chorus + 14.7).abs() < 0.5);
+        assert!(delta >= 5.);
         assert_eq!(scene.gain(0.), scene.gain(-15.));
         assert_eq!(scene.gain(-80.), scene.gain(-60.));
         assert_eq!(scene.gain(f32::NAN), scene.gain(-34.5));
@@ -569,15 +692,16 @@ mod tests {
         let mut pcm = Vec::with_capacity(2 * FRAMES);
         let mut block = [0; BLOCK * 2];
         let mut render = Renderer::default();
-        for _ in 0..FRAMES / BLOCK {
+        for _ in 0..FRAMES.div_ceil(BLOCK) {
             render.render(scene, -50., &mut block);
             pcm.extend(block.map(|x| x as f32 / 32767.));
         }
+        pcm.truncate(2 * FRAMES);
         let reference = loop_reference(&pcm).unwrap();
         assert!((reference + 50.).abs() < 0.51, "{reference}");
 
         let mut render = Renderer::default();
-        for _ in 0..FRAMES / BLOCK {
+        for _ in 0..FRAMES.div_ceil(BLOCK) {
             render.render(scene, MAX_AUDITION_LUFS, &mut block);
             // Half-scale rounded to the nearest representable PCM sample.
             assert!(block.iter().all(|x| x.unsigned_abs() <= 16_384));
@@ -590,15 +714,20 @@ mod tests {
         let mut render = Renderer::default();
         let mut block = [0; BLOCK * 2];
         let mut pcm = Vec::with_capacity(2 * FRAMES);
-        for _ in 0..FRAMES / BLOCK {
+        for _ in 0..FRAMES.div_ceil(BLOCK) {
             render.render(scene, -34.5, &mut block);
             pcm.extend(block.map(|x| x as f32 / 32767.));
         }
         // The 0.5 LU histogram bins can reround the percentile after a
         // gain change; allow that quantization in addition to PCM rounding.
+        pcm.truncate(2 * FRAMES);
         let reference = loop_reference(&pcm).unwrap();
         assert!((reference + 34.5).abs() < 0.51, "{reference}");
-        assert_eq!(render.cursor, 0);
+        let wrapped = FRAMES.next_multiple_of(BLOCK) - FRAMES;
+        assert_eq!(render.cursor, 2 * wrapped);
+        let mut first = [0; BLOCK * 2];
+        Renderer::default().render(scene, -34.5, &mut first);
+        assert_eq!(block[2 * (BLOCK - wrapped)..], first[..2 * wrapped]);
         render.render(scene, -34.5, &mut block);
         let mut unchanged = Renderer {
             cursor: render.cursor,
@@ -608,7 +737,7 @@ mod tests {
         unchanged.render(scene, -34.5, &mut reference);
         render.render(scene, -15., &mut block);
         assert_eq!(block[..2], reference[..2]);
-        assert_eq!(render.cursor, 4 * BLOCK);
+        assert_eq!(render.cursor, 2 * wrapped + 4 * BLOCK);
         assert_ne!(block[2 * BLOCK - 2..], reference[2 * BLOCK - 2..]);
     }
 }

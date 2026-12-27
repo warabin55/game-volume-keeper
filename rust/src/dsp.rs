@@ -464,19 +464,19 @@ mod minute_tests {
     }
 
     #[test]
-    fn minute_freezes_only_after_600_audible_hops_and_limits_single_peak() {
+    fn default_measurement_freezes_after_30_audible_seconds_and_limits_single_peak() {
         let mut e = MinuteEstimator::default();
         for _ in 0..3 {
             e.push(hop(None, true));
         }
-        for _ in 3..599 {
+        for _ in 3..299 {
             e.push(hop(Some(-30.), true));
         }
         for _ in 0..600 {
             e.push(hop(None, false));
         }
         assert!(!e.complete());
-        assert_eq!(e.sample_count(), 599);
+        assert_eq!(e.sample_count(), 299);
         e.push(hop(Some(-1.), true));
         assert!(e.complete());
         assert_eq!(e.reference_lufs(), Some(-24.));
