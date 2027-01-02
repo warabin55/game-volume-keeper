@@ -83,9 +83,17 @@ impl Activation {
         let handles = [self.event.as_raw_handle(), self.helper.as_raw_handle()];
         let result = match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0) } {
             WAIT_OBJECT_0 => Ok(()),
-            x if x == WAIT_OBJECT_0 + 1 => Err("Update helper exited without committing".into()),
+            x if x == WAIT_OBJECT_0 + 1 => Err(crate::i18n::tr(
+                "更新確定前に補助プロセスが終了しました",
+                "Update helper exited without committing",
+            )
+            .into()),
             WAIT_TIMEOUT if Instant::now() < self.deadline => return Ok(false),
-            WAIT_TIMEOUT => Err("Update activation timed out".into()),
+            WAIT_TIMEOUT => Err(crate::i18n::tr(
+                "更新の有効化がタイムアウトしました",
+                "Update activation timed out",
+            )
+            .into()),
             _ => Err(io::Error::last_os_error().to_string()),
         };
         self.outcome = Some(result.clone());
@@ -143,7 +151,10 @@ fn regular(path: &Path) -> io::Result<()> {
     let md = fs::symlink_metadata(path)?;
     ensure(
         md.is_file() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "Refusing redirected or non-file update path",
+        crate::i18n::tr(
+            "転送先や通常ファイル以外のパスは更新できません",
+            "Refusing redirected or non-file update path",
+        ),
     )
 }
 
@@ -152,14 +163,20 @@ fn local_file(path: &Path) -> io::Result<PathBuf> {
     ensure(
         path.is_absolute()
             && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_) | Prefix::VerbatimDisk(_))),
-        "Updater requires a local drive",
+        crate::i18n::tr(
+            "更新にはローカルドライブが必要です",
+            "Updater requires a local drive",
+        ),
     )?;
     regular(path)?;
     for dir in path.ancestors().skip(1) {
         let md = fs::symlink_metadata(dir)?;
         ensure(
             md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Updater rejects reparse directories",
+            crate::i18n::tr(
+                "再解析ポイントを含むフォルダーでは更新できません",
+                "Updater rejects reparse directories",
+            ),
         )?;
     }
     path.canonicalize()
@@ -180,7 +197,10 @@ fn hash_file(path: &Path) -> io::Result<String> {
 fn verify(path: &Path, digest: &str) -> io::Result<()> {
     ensure(
         hash_file(path)?.eq_ignore_ascii_case(digest),
-        "Installer SHA-256 mismatch",
+        crate::i18n::tr(
+            "更新ファイルの SHA-256 が一致しません",
+            "Installer SHA-256 mismatch",
+        ),
     )
 }
 
@@ -209,7 +229,10 @@ impl Paths {
     fn new(target: PathBuf, token: &str) -> io::Result<Self> {
         ensure(
             rust_name(&target) && valid_hex(token, 32),
-            "Invalid SoundKeeper installation identity",
+            crate::i18n::tr(
+                "SoundKeeper の配置を確認できません",
+                "Invalid SoundKeeper installation identity",
+            ),
         )?;
         let sibling = |ext: &str| target.with_file_name(format!(".gvk-rust-{token}.{ext}"));
         Ok(Self {
@@ -241,7 +264,7 @@ impl Paths {
                 ensure(
                     (from == self.next || from == self.old)
                         && local_file(&self.target)? == self.target,
-                    "Install target changed",
+                    crate::i18n::tr("更新対象が変更されました", "Install target changed"),
                 )?;
                 verify(&self.target, expected)?;
                 verify(from, incoming)
@@ -289,7 +312,10 @@ fn actual_parent() -> io::Result<u32> {
             found = Process32NextW(snapshot.as_raw_handle(), &mut entry);
         }
     }
-    Err(io::Error::other("Could not identify updater parent"))
+    Err(io::Error::other(crate::i18n::tr(
+        "更新元プロセスを識別できません",
+        "Could not identify updater parent",
+    )))
 }
 
 fn parent() -> io::Result<(OwnedHandle, PathBuf)> {
@@ -311,7 +337,10 @@ fn parent() -> io::Result<(OwnedHandle, PathBuf)> {
 }
 
 fn event_name(token: &str) -> io::Result<Vec<u16>> {
-    ensure(valid_hex(token, 32), "Invalid handshake token")?;
+    ensure(
+        valid_hex(token, 32),
+        crate::i18n::tr("確認トークンが無効です", "Invalid handshake token"),
+    )?;
     Ok(format!(r"Local\GameVolumeKeeperRust.update.{token}")
         .encode_utf16()
         .chain([0])
@@ -322,7 +351,13 @@ fn event_name(token: &str) -> io::Result<Vec<u16>> {
 // name or the per-process acknowledgement nonce.
 fn reservation_name(path: &Path) -> io::Result<Vec<u16>> {
     let path = local_file(path)?;
-    ensure(rust_name(&path), "Invalid update reservation path")?;
+    ensure(
+        rust_name(&path),
+        crate::i18n::tr(
+            "更新予約のパスが無効です",
+            "Invalid update reservation path",
+        ),
+    )?;
     let digest = Sha256::digest(path.to_string_lossy().to_uppercase().as_bytes());
     Ok(
         format!(r"Local\GameVolumeKeeperRust.update.install.{digest:x}")
@@ -354,7 +389,7 @@ pub fn is_validated_restart() -> bool {
 }
 
 pub fn competing_launch() -> io::Result<bool> {
-    if is_validated_restart() {
+    if crate::update::is_packaged_msix() || is_validated_restart() {
         return Ok(false);
     }
     let exe = env::current_exe()?;
@@ -377,7 +412,13 @@ fn create_named_event(name: &[u16]) -> io::Result<OwnedHandle> {
         let handle = CreateEventW(ptr::null(), 1, 0, name.as_ptr());
         let collision = GetLastError() == ERROR_ALREADY_EXISTS;
         let handle = owned(handle)?;
-        ensure(!collision, "Update event already exists")?;
+        ensure(
+            !collision,
+            crate::i18n::tr(
+                "更新イベントがすでに存在します",
+                "Update event already exists",
+            ),
+        )?;
         Ok(handle)
     }
 }
@@ -413,12 +454,13 @@ fn await_ready(child: &Child, ev: &OwnedHandle, timeout: Duration) -> io::Result
     let wait_ms = timeout.as_millis().min((u32::MAX - 1).into()) as u32;
     match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) } {
         WAIT_OBJECT_0 => Ok(()),
-        x if x == WAIT_OBJECT_0 + 1 => {
-            Err(io::Error::other("Process exited before acknowledgement"))
-        }
+        x if x == WAIT_OBJECT_0 + 1 => Err(io::Error::other(crate::i18n::tr(
+            "応答前にプロセスが終了しました",
+            "Process exited before acknowledgement",
+        ))),
         WAIT_TIMEOUT => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Acknowledgement timed out",
+            crate::i18n::tr("応答がタイムアウトしました", "Acknowledgement timed out"),
         )),
         _ => Err(io::Error::last_os_error()),
     }
@@ -427,7 +469,11 @@ fn await_ready(child: &Child, ev: &OwnedHandle, timeout: Duration) -> io::Result
 fn command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     #[cfg(test)]
-    cmd.args(["--exact", &fixture_test_name(), "--ignored", "--nocapture"]);
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(["--exact", &fixture_test_name(), "--ignored", "--nocapture"]);
+    }
     cmd.current_dir(path.parent().expect("absolute path"))
         .env_remove(PLAN)
         .env_remove(READY)
@@ -446,6 +492,7 @@ pub fn install(
     armed: bool,
     background: bool,
 ) -> Result<PendingExit, String> {
+    crate::update::require_standalone()?;
     stage(bytes, sha256_hex, armed, background).map_err(|e| e.to_string())
 }
 
@@ -463,13 +510,19 @@ impl PendingExit {
         let result = (|| {
             ensure(
                 self.child.try_wait()?.is_none(),
-                "Update helper already stopped",
+                crate::i18n::tr(
+                    "更新補助プロセスは停止済みです",
+                    "Update helper already stopped",
+                ),
             )?;
             signal(&self.quit)?;
             await_ready(&self.child, &self.ack, Duration::from_secs(1))?;
             ensure(
                 self.child.try_wait()?.is_none(),
-                "Update helper already stopped",
+                crate::i18n::tr(
+                    "更新補助プロセスは停止済みです",
+                    "Update helper already stopped",
+                ),
             )?;
             if unsafe { SetEvent(self.authorize.as_raw_handle()) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -488,7 +541,10 @@ fn stage(mut bytes: &[u8], digest: &str, armed: bool, background: bool) -> io::R
         !bytes.is_empty()
             && valid_hex(digest, 64)
             && format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(digest),
-        "Invalid update bytes or digest",
+        crate::i18n::tr(
+            "更新データまたはハッシュ値が無効です",
+            "Invalid update bytes or digest",
+        ),
     )?;
     let plan = Plan {
         pid: process::id(),
@@ -570,13 +626,18 @@ fn restart_command(
 }
 
 fn await_startup(child: &Child, ready: &OwnedHandle) -> io::Result<()> {
-    await_ready(child, ready, Duration::from_secs(30))
-        .map_err(|e| io::Error::new(e.kind(), format!("Startup readiness: {e}")))?;
+    await_ready(child, ready, Duration::from_secs(30)).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            crate::i18n::tf!("起動確認：{e}", "Startup readiness: {e}"),
+        )
+    })?;
     match unsafe { WaitForSingleObject(child.as_raw_handle(), 1500) } {
         WAIT_TIMEOUT => Ok(()),
         WAIT_OBJECT_0 => match wait_for_exit(child.as_raw_handle(), 0)? {
             0 => Ok(()),
-            code => Err(io::Error::other(format!(
+            code => Err(io::Error::other(crate::i18n::tf!(
+                "起動直後にプロセスが終了しました（終了コード: {code}）",
                 "Process exited immediately after startup (exit code: {code})"
             ))),
         },
@@ -595,7 +656,10 @@ fn confirm(paths: &Paths, plan: &Plan) -> io::Result<()> {
     let result = await_startup(&child, &ev).and_then(|()| {
         ensure(
             child.try_wait()?.is_none(),
-            "Candidate stopped before commit",
+            crate::i18n::tr(
+                "更新確定前に新版が終了しました",
+                "Candidate stopped before commit",
+            ),
         )?;
         if unsafe { SetEvent(commit.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
@@ -617,7 +681,7 @@ fn wait_for_exit(handle: HANDLE, timeout_ms: u32) -> io::Result<u32> {
         WAIT_TIMEOUT => {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Original process is still running",
+                crate::i18n::tr("旧版はまだ起動中です", "Original process is still running"),
             ));
         }
         _ => return Err(io::Error::last_os_error()),
@@ -650,16 +714,22 @@ fn resume_old(
         )?
         .spawn()?;
         await_ready(&child, &cleanup_ack, Duration::from_secs(10)).map_err(|e| {
-            io::Error::new(e.kind(), format!("Updater cleanup acknowledgement: {e}"))
+            io::Error::new(
+                e.kind(),
+                crate::i18n::tf!(
+                    "更新後の処理の確認：{e}",
+                    "Updater cleanup acknowledgement: {e}"
+                ),
+            )
         })?;
         // The recovered child is the only copy of the old app. Do not kill it
         // if slow; leave the restored executable on disk and report uncertainty.
         await_startup(&child, &startup_ack)
     };
     restart().map_err(|e| {
-        io::Error::other(format!(
-            "{notice}
-旧版の起動を確認できませんでした: {e}"
+        io::Error::other(crate::i18n::tf!(
+            "{notice}\n旧版の起動を確認できませんでした: {e}",
+            "{notice}\nCould not confirm that the previous version started: {e}"
         ))
     })?;
     *relayed = true;
@@ -678,7 +748,10 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
     let plan: Plan = serde_json::from_str(&env::var(PLAN).map_err(io::Error::other)?)?;
     ensure(
         actual_parent()? == plan.pid && valid_hex(&plan.digest, 64),
-        "Invalid updater parent or digest",
+        crate::i18n::tr(
+            "更新元プロセスまたはハッシュ値が無効です",
+            "Invalid updater parent or digest",
+        ),
     )?;
     let (parent, target) = parent()?;
     let handle = parent.as_raw_handle();
@@ -687,7 +760,10 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
         created(handle)? == plan.created
             && local_file(&env::current_exe()?)? == paths.helper
             && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT,
-        "Updater does not match original process",
+        crate::i18n::tr(
+            "更新補助プロセスが元のアプリと一致しません",
+            "Updater does not match original process",
+        ),
     )?;
     let _reservation = reserve(&paths.target)?;
     let old_digest = hash_file(&paths.target)?;
@@ -710,7 +786,10 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
         ensure(
             unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, approval_timeout()) }
                 == WAIT_OBJECT_0 + 1,
-            "Original app did not request update shutdown in time",
+            crate::i18n::tr(
+                "旧版からの更新終了要求がタイムアウトしました",
+                "Original app did not request update shutdown in time",
+            ),
         )?;
         let authorize = owned(unsafe {
             OpenEventW(
@@ -734,9 +813,10 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
     if unsafe { WaitForSingleObject(authorize.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
         let _ = fs::remove_file(&paths.old);
         let _ = fs::remove_file(&paths.next);
-        return Err(io::Error::other(
+        return Err(io::Error::other(crate::i18n::tr(
+            "旧版が更新のための終了を許可しませんでした",
             "Original app did not authorize update shutdown",
-        ));
+        )));
     }
     *handoff = true;
     drop(parent);
@@ -744,8 +824,9 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
         Ok(0) => {}
         Ok(code) => {
             // The exact original process has exited. Its EXE was never replaced.
-            let notice = format!(
-                "更新を中止しました。旧版の終了処理が正常に完了しませんでした（終了コード: {code}）。EXE は変更していません。"
+            let notice = crate::i18n::tf!(
+                "更新を中止しました。旧版の終了処理が正常に完了しませんでした（終了コード: {code}）。EXE は変更していません。",
+                "Update canceled. The previous version did not exit cleanly (exit code: {code}). The EXE is unchanged."
             );
             let _ = fs::remove_file(&paths.next);
             resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
@@ -761,8 +842,9 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
     }
     if let Err(e) = paths.replace(&paths.next, &old_digest, &plan.digest) {
         // Relaunch only if the original, unmodified executable is still there.
-        let notice = format!(
+        let notice = crate::i18n::tf!(
             "更新できませんでした。置換候補とバックアップを残しました: {e}\nバックアップ: {}",
+            "Update failed. The replacement and backup were kept: {e}\nBackup: {}",
             paths.old.display()
         );
         // Changed or unverifiable inputs are not a safe basis for relaunch.
@@ -776,7 +858,8 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
             // The update succeeded even if Windows temporarily locks the backup.
             *relayed = true;
             fs::remove_file(&paths.old).map_err(|e| {
-                io::Error::other(format!(
+                io::Error::other(crate::i18n::tf!(
+                    "更新済み。バックアップを保持しました {}：{e}",
                     "Updated; retained backup {}: {e}",
                     paths.old.display()
                 ))
@@ -786,14 +869,19 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
             paths
                 .replace(&paths.old, &plan.digest, &old_digest)
                 .map_err(|e| {
-                    io::Error::other(format!(
+                    io::Error::other(crate::i18n::tf!(
+                        "起動失敗：{failure}。復元失敗：{e}。バックアップ：{}",
                         "Startup: {failure}; rollback failed: {e}; backup: {}",
                         paths.old.display()
                     ))
                 })?;
-            let notice = format!("新版を起動できなかったため、旧版に戻しました: {failure}");
+            let notice = crate::i18n::tf!(
+                "新版を起動できなかったため、旧版に戻しました: {failure}",
+                "The new version could not start. Restored the previous version: {failure}"
+            );
             resume_old(&paths, &plan, &old_digest, &notice, relayed)?;
-            Err(io::Error::other(format!(
+            Err(io::Error::other(crate::i18n::tf!(
+                "以前の SoundKeeper に戻しました：{failure}",
                 "Restored previous SoundKeeper executable: {failure}"
             )))
         }
@@ -805,7 +893,10 @@ fn helper(handoff: &mut bool, relayed: &mut bool) -> io::Result<()> {
 fn cleanup_after_restart(token: &str) -> io::Result<()> {
     let paths = Paths::new(local_file(&env::current_exe()?)?, token)?;
     let (handle, image) = parent()?;
-    ensure(image == paths.helper, "Unrelated updater process")?;
+    ensure(
+        image == paths.helper,
+        crate::i18n::tr("別の更新補助プロセスです", "Unrelated updater process"),
+    )?;
     let digest = hash_file(&image)?;
     thread::Builder::new()
         .name("gvk-update-cleanup".into())
@@ -843,7 +934,11 @@ fn start_context(args: &[OsString], vars: u8) -> Result<StartContext, String> {
         return Ok(StartContext::Helper);
     }
     if vars == 0b000110 && !helper && !provisional {
-        return Err("Updater does not support provisional activation; install manually".into());
+        return Err(crate::i18n::tr(
+            "仮起動に対応していません。手動で更新してください",
+            "Updater does not support provisional activation; install manually",
+        )
+        .into());
     }
     let count = |flag: &str| {
         args.iter()
@@ -860,7 +955,11 @@ fn start_context(args: &[OsString], vars: u8) -> Result<StartContext, String> {
             _ => {}
         }
     }
-    Err("Invalid updater startup context".into())
+    Err(crate::i18n::tr(
+        "更新時の起動条件が無効です",
+        "Invalid updater startup context",
+    )
+    .into())
 }
 
 static VALIDATED_READY: Mutex<Option<OwnedHandle>> = Mutex::new(None);
@@ -871,10 +970,16 @@ fn prepare_restart(context: StartContext) -> io::Result<()> {
     let ready = unsafe { owned(OpenEventW(EVENT_MODIFY_STATE, 0, ready.as_ptr()))? };
     let (helper, image) = parent()?;
     let paths = Paths::new(local_file(&env::current_exe()?)?, &token)?;
-    ensure(image == paths.helper, "Unrelated updater process")?;
+    ensure(
+        image == paths.helper,
+        crate::i18n::tr("別の更新補助プロセスです", "Unrelated updater process"),
+    )?;
     ensure(
         unsafe { WaitForSingleObject(helper.as_raw_handle(), 0) } == WAIT_TIMEOUT,
-        "Updater parent is not running",
+        crate::i18n::tr(
+            "更新元プロセスが起動していません",
+            "Updater parent is not running",
+        ),
     )?;
 
     match context {
@@ -892,7 +997,13 @@ fn prepare_restart(context: StartContext) -> io::Result<()> {
         StartContext::Recovery => {
             let ack = env::var(CLEAN_ACK).map_err(io::Error::other)?;
             let notice = env::var(RECOVERY_NOTICE).map_err(io::Error::other)?;
-            ensure(!notice.is_empty(), "Missing updater recovery notice")?;
+            ensure(
+                !notice.is_empty(),
+                crate::i18n::tr(
+                    "更新の復旧通知がありません",
+                    "Missing updater recovery notice",
+                ),
+            )?;
             // Open before scheduling cleanup, then signal only once preparation succeeded.
             let name = event_name(&ack)?;
             let ack = unsafe { owned(OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()))? };
@@ -923,6 +1034,9 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<(), String>> {
         Ok(context) => context,
         Err(e) => return Some(Err(e)),
     };
+    if let Err(e) = crate::update::require_standalone() {
+        return Some(Err(e));
+    }
     if context == StartContext::Helper {
         let mut handoff = false;
         let mut relayed = false;
@@ -932,9 +1046,9 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<(), String>> {
             && handoff
             && !relayed
         {
-            crate::app::warning(&format!(
-                "SoundKeeper の更新を完了できませんでした。
-{e}"
+            crate::app::warning(&crate::i18n::tf!(
+                "SoundKeeper の更新を完了できませんでした。\n{e}",
+                "Could not complete the SoundKeeper update.\n{e}"
             ));
         }
         return Some(result.map_err(|e| e.to_string()));
@@ -1197,7 +1311,7 @@ mod tests {
                 dispatch(&["--armed".into()])
                     .unwrap()
                     .unwrap_err()
-                    .contains("Updater does not support provisional activation")
+                    .contains("仮起動に対応していません")
             );
             assert!(!is_validated_restart());
             assert!(!is_provisional());
@@ -1219,7 +1333,7 @@ mod tests {
                 let err = helper(&mut handoff, &mut relayed).unwrap_err().to_string();
                 assert!(handoff && !relayed, "{err}");
                 assert!(
-                    err.contains("Startup readiness: Process exited before acknowledgement"),
+                    err.contains("起動確認：応答前にプロセスが終了しました"),
                     "{err}"
                 );
                 fs::write(dir.join("helper-verified"), []).unwrap();
@@ -1227,9 +1341,13 @@ mod tests {
                 return;
             }
             let result = dispatch(&[HELPER.into()]).unwrap();
+            if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_some() {
+                assert!(result.unwrap_err().contains("更新終了要求がタイムアウト"));
+                process::exit(1);
+            }
             if env::var_os("GVK_RUST_TEST_LATE_ACK").is_some() {
                 if let Err(e) = result {
-                    assert!(e.contains("did not authorize"), "{e}");
+                    assert!(e.contains("終了を許可しませんでした"), "{e}");
                     publish_fixture_done(&dir, "unchanged");
                 }
                 return;
@@ -1240,14 +1358,12 @@ mod tests {
                 assert!(
                     result
                         .unwrap_err()
-                        .starts_with("Restored previous SoundKeeper executable:")
+                        .starts_with("以前の SoundKeeper に戻しました：")
                 );
             } else {
                 result.unwrap();
             }
-            if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_none() {
-                fs::write(dir.join("helper-verified"), []).unwrap();
-            }
+            fs::write(dir.join("helper-verified"), []).unwrap();
         } else if env::var_os("GVK_RUST_TEST_COMPETITOR").is_some() {
             // Even a nonce matching the active reservation's parent does not
             // authenticate a restart from the wrong parent process.
@@ -1315,7 +1431,7 @@ mod tests {
             )
             .unwrap();
             if env::var_os("GVK_RUST_TEST_DELAY_EXIT").is_some() {
-                assert!(!pending.child.wait().unwrap().success());
+                assert_eq!(pending.child.wait().unwrap().code(), Some(1));
                 assert!(pending.request().is_err());
                 assert!(!competing_launch().unwrap());
                 publish_fixture_done(&dir, "remained running");
@@ -1443,8 +1559,8 @@ mod tests {
         fs::copy(env::current_exe().unwrap(), &target).unwrap();
         for (signals, code, expected_error) in [
             (true, 0, None),
-            (true, 23, Some("exit code: 23")),
-            (false, 0, Some("before acknowledgement")),
+            (true, 23, Some("終了コード: 23")),
+            (false, 0, Some("応答前にプロセスが終了")),
         ] {
             let token = nonce().unwrap();
             let ready = event(&token).unwrap();

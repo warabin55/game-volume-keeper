@@ -28,6 +28,8 @@ Open PowerShell in that folder. Check that the following command returns `True`.
 
 ## Using the app
 
+Language defaults to Auto (Windows). A Japanese Windows display language selects Japanese. All other display languages select English. Choose 日本語 or English to switch immediately and save your preference.
+
 **To control mixer volume**, launch the app from PowerShell as shown below. For repeated manual launches, you can also append a space and `--armed` after the executable path in a Windows shortcut's Target field.
 
 ```powershell
@@ -45,7 +47,7 @@ Open PowerShell in that folder. Check that the following command returns `True`.
 
 ## Updates and development
 
-The app checks GitHub Releases at startup. Choosing Update downloads the Rust executable and verifies its SHA-256 before replacement. Stable builds skip prereleases. v0.3.0 is the first public Rust release. See the [technical notes in Japanese](rust/README.md) for details.
+The Microsoft Store manages updates for MSIX packages. Standalone copies from GitHub and BOOTH check GitHub Releases at startup. Choosing Update downloads the Rust executable and verifies its SHA-256 before replacement. Stable builds skip prereleases. v0.3.0 is the first public Rust release. See the [technical notes in Japanese](rust/README.md) for details.
 
 To build from source, use Rust 1.88 or later (Windows x64 MSVC) and Microsoft C++ Build Tools. Run these commands at the repository root.
 
@@ -56,7 +58,7 @@ cargo build --release --locked --manifest-path rust/Cargo.toml
 
 ## Code signing and privacy
 
-Settings and logs stay local. Checking a checksum is different from verifying a Windows code signature. See the [code signing and privacy policy](CODE_SIGNING.md).
+Settings and logs stay local. Checking a checksum is different from verifying a Windows code signature. See the [code signing policy](CODE_SIGNING.md) and [Privacy Policy](PRIVACY_POLICY.md).
 
 **Free code signing provided by SignPath.io, certificate by SignPath Foundation**
 

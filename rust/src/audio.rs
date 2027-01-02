@@ -451,7 +451,7 @@ fn volume_target(value: f32) -> Result<f32, String> {
     if value.is_finite() {
         Ok(value.clamp(0., 1.0))
     } else {
-        Err("Non-finite volume".into())
+        Err(crate::i18n::tr("音量の値が無効です", "Non-finite volume").into())
     }
 }
 
@@ -618,9 +618,13 @@ impl AudioBackend {
     }
 
     fn mixer(&self, key: &str) -> Result<&ISimpleAudioVolume, String> {
-        self.handles
-            .get(key)
-            .ok_or_else(|| "Audio session no longer available".into())
+        self.handles.get(key).ok_or_else(|| {
+            crate::i18n::tr(
+                "音声セッションが終了しました",
+                "Audio session no longer available",
+            )
+            .into()
+        })
     }
 
     // The inventory may be up to one scan old. Check the exact retained

@@ -38,6 +38,8 @@ fn is_default_min_volume(value: &f32) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub language: crate::i18n::LanguagePreference,
     pub target_lufs: f64,
     pub sample_count: usize,
     pub initial_sample_count: usize,
@@ -72,6 +74,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: crate::i18n::LanguagePreference::Auto,
             target_lufs: -34.5,
             // 旧形式の互換用。初回計測と再計測には initial_sample_count を使う。
             sample_count: 60,
@@ -237,6 +240,20 @@ pub fn normalize_path(path: &str) -> String {
     result
 }
 
+// ワーカーの初期化前に出す起動エラーにも設定言語を使う。検出・復旧・保存は行わない。
+#[cfg(windows)]
+pub fn startup_language() -> crate::i18n::LanguagePreference {
+    #[derive(Deserialize)]
+    struct Preference {
+        language: crate::i18n::LanguagePreference,
+    }
+    fs::read_to_string(default_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Preference>(s.trim_start_matches('\u{feff}')).ok())
+        .map(|p| p.language)
+        .unwrap_or_default()
+}
+
 pub fn default_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -253,9 +270,10 @@ pub fn default_path() -> PathBuf {
 #[cfg(windows)]
 pub fn lock_directory(settings_path: &Path) -> Result<fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = settings_path
-        .parent()
-        .ok_or("Missing configuration directory")?;
+    let dir = settings_path.parent().ok_or(crate::i18n::tr(
+        "設定フォルダーがありません",
+        "Missing configuration directory",
+    ))?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Leave the sentinel in place; the OS releases the handle even on a crash.
     // Denying delete sharing also prevents replacement of the held sentinel.
@@ -265,12 +283,17 @@ pub fn lock_directory(settings_path: &Path) -> Result<fs::File, String> {
         .truncate(false)
         .share_mode(0)
         .open(dir.join(".settings.lock"))
-        .map_err(|e| format!("Could not lock the settings directory: {e}"))
+        .map_err(|e| {
+            crate::i18n::tf!(
+                "設定フォルダーをロックできません：{e}",
+                "Could not lock the settings directory: {e}"
+            )
+        })
 }
 
 fn validate(mut s: Settings) -> Result<Settings, String> {
     if !s.target_lufs.is_finite() || !s.chat_factor.is_finite() || !s.min_volume.is_finite() {
-        return Err("Invalid level".into());
+        return Err(crate::i18n::tr("音量設定が無効です", "Invalid level").into());
     }
     s.target_lufs = s.target_lufs.clamp(-60., -1.);
     s.chat_factor = s.chat_factor.clamp(0., 1.);
@@ -286,16 +309,20 @@ fn validate(mut s: Settings) -> Result<Settings, String> {
     for (key, mut g) in games {
         let key = normalize_path(&key);
         if key.is_empty() {
-            return Err("Invalid game path".into());
+            return Err(crate::i18n::tr("ゲームのパスが無効です", "Invalid game path").into());
         }
         for v in [g.fixed_volume, g.manual_volume].into_iter().flatten() {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                return Err("Invalid game volume".into());
+                return Err(
+                    crate::i18n::tr("ゲームの音量が無効です", "Invalid game volume").into(),
+                );
             }
         }
         if let Some(target) = &mut g.target_lufs {
             if !target.is_finite() {
-                return Err("Invalid game target".into());
+                return Err(
+                    crate::i18n::tr("ゲームの目標音量が無効です", "Invalid game target").into(),
+                );
             }
             *target = target.clamp(-60., -1.);
         }
@@ -306,7 +333,9 @@ fn validate(mut s: Settings) -> Result<Settings, String> {
             g.display_name = key.rsplit('\\').next().unwrap_or_default().into();
         }
         if s.games.insert(key, g).is_some() {
-            return Err("Duplicate game path".into());
+            return Err(
+                crate::i18n::tr("ゲームのパスが重複しています", "Duplicate game path").into(),
+            );
         }
     }
     Ok(s)
@@ -341,7 +370,11 @@ fn parse(data: &str) -> Result<Settings, String> {
         .trim_start()
         .starts_with('{')
     {
-        return Err("Expected settings object".into());
+        return Err(crate::i18n::tr(
+            "設定に JSON オブジェクトが必要です",
+            "Expected settings object",
+        )
+        .into());
     }
     let raw = parse_unique_json(data)?;
     if ["ignore_exes", "measure_samples", "chat_mode_duck_db"]
@@ -358,7 +391,11 @@ fn parse(data: &str) -> Result<Settings, String> {
                 })
             })
     {
-        return Err("Unsupported settings format; existing settings are not overwritten".into());
+        return Err(crate::i18n::tr(
+            "未対応の設定形式です。既存の設定は上書きしません",
+            "Unsupported settings format; existing settings are not overwritten",
+        )
+        .into());
     }
     let s = decode_settings(raw)?;
     validate(s)
@@ -416,21 +453,33 @@ fn read_settings(path: &Path, recover: bool) -> Result<Settings, String> {
     {
         return Err(original);
     }
-    let previous = fs::read_to_string(backup_path(path))
-        .map_err(|e| format!("{original}; cannot read settings backup: {e}"))?;
+    let previous = fs::read_to_string(backup_path(path)).map_err(|e| {
+        crate::i18n::tf!(
+            "{original}。設定のバックアップを読めません：{e}",
+            "{original}; cannot read settings backup: {e}"
+        )
+    })?;
     let raw = parse_unique_json(&previous)?;
     if !raw.get("target_lufs").is_some_and(Value::is_number)
         || !raw.get("games").is_some_and(Value::is_object)
         || !raw.get("exclude_exes").is_some_and(Value::is_array)
         || !raw.get("game_dirs").is_some_and(Value::is_array)
     {
-        return Err(format!("{original}; incomplete settings backup"));
+        return Err(crate::i18n::tf!(
+            "{original}。設定のバックアップが不完全です",
+            "{original}; incomplete settings backup"
+        ));
     }
     let recovered = parse(&previous)?;
     restore_settings(path, &data, previous.as_bytes(), |tmp, path| {
         fs::rename(tmp, path)
     })
-    .map_err(|e| format!("{original}; cannot safely restore settings: {e}"))?;
+    .map_err(|e| {
+        crate::i18n::tf!(
+            "{original}。設定を安全に復元できません：{e}",
+            "{original}; cannot safely restore settings: {e}"
+        )
+    })?;
     Ok(recovered)
 }
 
@@ -449,7 +498,12 @@ fn restore_settings(
         &NEXT,
         || {
             let verify = || {
-                let changed = || std::io::Error::other("Settings changed during recovery");
+                let changed = || {
+                    std::io::Error::other(crate::i18n::tr(
+                        "復元中に設定が変更されました",
+                        "Settings changed during recovery",
+                    ))
+                };
                 if fs::read(path)? != original {
                     return Err(changed());
                 }
@@ -480,9 +534,10 @@ fn restore_settings(
                     Err(e) => return Err(e),
                 }
                 if n == 999 {
-                    return Err(std::io::Error::other(
+                    return Err(std::io::Error::other(crate::i18n::tr(
+                        "復元用の設定ファイルが多すぎます",
                         "Too many settings recovery snapshots",
-                    ));
+                    )));
                 }
             }
             verify()?;
@@ -571,7 +626,10 @@ fn publish_checked(
     before_commit: impl FnOnce() -> std::io::Result<()>,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let parent = path.parent().ok_or("Missing configuration directory")?;
+    let parent = path.parent().ok_or(crate::i18n::tr(
+        "設定フォルダーがありません",
+        "Missing configuration directory",
+    ))?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let (tmp, mut f) = open_settings_temp(parent, next).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -670,7 +728,10 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 let mut values = serde_json::Map::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if values.contains_key(&key) {
-                        return Err(serde::de::Error::custom("duplicate JSON property"));
+                        return Err(serde::de::Error::custom(crate::i18n::tr(
+                            "JSON のプロパティが重複しています",
+                            "duplicate JSON property",
+                        )));
                     }
                     let UniqueJson(value) = map.next_value()?;
                     values.insert(key, value);
@@ -1027,11 +1088,10 @@ mod tests {
             r#"{"games":{"a.exe":{"enabled":true,"enabled":false}}}"#,
             r#"{"future":[{"x":true,"\u0078":null}]}"#,
         ] {
-            assert!(
-                parse(invalid)
-                    .unwrap_err()
-                    .contains("duplicate JSON property")
-            );
+            assert!(parse(invalid).unwrap_err().contains(crate::i18n::tr(
+                "JSON のプロパティが重複しています",
+                "duplicate JSON property"
+            )));
         }
         let value =
             serde_json::json!({"objects": [{"x":true}, {"x":null}], "items": ["text", -1, 3, 2.5]});
@@ -1050,26 +1110,23 @@ mod tests {
             r#"{"measure_samples":60,"games":{}}"#,
         ] {
             fs::write(&dest, unsupported).unwrap();
-            assert!(
-                load(&dest)
-                    .unwrap_err()
-                    .contains("Unsupported settings format")
-            );
-            assert!(
-                save(&dest, &s)
-                    .unwrap_err()
-                    .contains("Unsupported settings format")
-            );
+            assert!(load(&dest).unwrap_err().contains(crate::i18n::tr(
+                "未対応の設定形式",
+                "Unsupported settings format"
+            )));
+            assert!(save(&dest, &s).unwrap_err().contains(crate::i18n::tr(
+                "未対応の設定形式",
+                "Unsupported settings format"
+            )));
             assert_eq!(fs::read_to_string(&dest).unwrap(), unsupported);
             assert!(!backup_path(&dest).exists());
         }
         let duplicate_rust = r#"{"bypass":true,"bypass":false}"#;
         fs::write(&dest, duplicate_rust).unwrap();
-        assert!(
-            save(&dest, &s)
-                .unwrap_err()
-                .contains("duplicate JSON property")
-        );
+        assert!(save(&dest, &s).unwrap_err().contains(crate::i18n::tr(
+            "JSON のプロパティが重複しています",
+            "duplicate JSON property"
+        )));
         assert_eq!(fs::read(&dest).unwrap(), duplicate_rust.as_bytes());
         fs::write(&dest, "[").unwrap();
         assert!(load(&dest).is_err());

@@ -132,7 +132,11 @@ fn best_across_pages(
     for page in 1..=MAX_RELEASE_PAGES {
         let entries = fetch(page)?;
         if entries.len() > RELEASE_PAGE_SIZE {
-            return Err("GitHub returned too many releases on one page".into());
+            return Err(crate::i18n::tr(
+                "GitHub のリリース件数が多すぎます",
+                "GitHub returned too many releases on one page",
+            )
+            .into());
         }
         if let Some(release) = best(&entries, current) {
             let version = Version::parse(release.version()).map_err(|e| e.to_string())?;
@@ -147,10 +151,15 @@ fn best_across_pages(
             return Ok(selected.map(|(_, release)| release));
         }
     }
-    Err("GitHub release search exceeded its page limit".into())
+    Err(crate::i18n::tr(
+        "GitHub リリースの検索がページ上限を超えました",
+        "GitHub release search exceeded its page limit",
+    )
+    .into())
 }
 
 pub fn check() -> Result<Option<Release>> {
+    crate::update::require_standalone()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     // /latest excludes prereleases and may point to another channel. Request numbered
     // pages on the fixed origin, never following server-provided pagination URLs.
@@ -163,44 +172,68 @@ pub fn check() -> Result<Option<Release>> {
             false,
             deadline,
         )?;
-        serde_json::from_slice(&data).map_err(|e| format!("GitHub metadata: {e}"))
+        serde_json::from_slice(&data)
+            .map_err(|e| crate::i18n::tf!("GitHub のリリース情報：{e}", "GitHub metadata: {e}"))
     })
 }
 fn valid_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn checksum_for(bytes: &[u8], exe_name: &str) -> Result<String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid checksum encoding")?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        crate::i18n::tr(
+            "チェックサムの文字コードが無効です",
+            "Invalid checksum encoding",
+        )
+    })?;
     let line = text.trim_end_matches(['\r', '\n']);
-    let (hash, rest) = line.split_at_checked(64).ok_or("Short SHA-256")?;
+    let (hash, rest) = line
+        .split_at_checked(64)
+        .ok_or(crate::i18n::tr("SHA-256 が短すぎます", "Short SHA-256"))?;
     if !valid_hex(hash)
         || !(rest.is_empty() || rest == format!("  {exe_name}") || rest == format!(" *{exe_name}"))
     {
-        return Err("Invalid SHA-256 or wrong filename".into());
+        return Err(crate::i18n::tr(
+            "SHA-256 またはファイル名が無効です",
+            "Invalid SHA-256 or wrong filename",
+        )
+        .into());
     }
     Ok(hash.to_ascii_lowercase())
 }
 
 fn verify(bytes: &[u8], size: usize, expected: &str) -> Result<()> {
     if bytes.len() != size || !(1024..=MAX_EXE).contains(&size) || !bytes.starts_with(b"MZ") {
-        return Err("Invalid executable size or signature".into());
+        return Err(crate::i18n::tr(
+            "実行ファイルのサイズまたは形式が無効です",
+            "Invalid executable size or signature",
+        )
+        .into());
     }
     if format!("{:x}", Sha256::digest(bytes)) != expected {
-        return Err("SHA-256 mismatch".into());
+        return Err(crate::i18n::tr("SHA-256 が一致しません", "SHA-256 mismatch").into());
     }
     let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
     let pe = bytes
         .get(offset..)
         .filter(|p| offset >= 64 && p.len() >= 264 && p.starts_with(b"PE\0\0\x64\x86"))
-        .ok_or("Invalid x64 executable")?;
+        .ok_or(crate::i18n::tr(
+            "x64 実行ファイルが無効です",
+            "Invalid x64 executable",
+        ))?;
     if pe[24..26] != [0x0b, 0x02] || u16::from_le_bytes([pe[22], pe[23]]) & 0x2002 != 2 {
-        return Err("Expected a PE32+ executable, not a DLL".into());
+        return Err(crate::i18n::tr(
+            "PE32+ の実行ファイルが必要です",
+            "Expected a PE32+ executable, not a DLL",
+        )
+        .into());
     }
     Ok(())
 }
 
 /// Called only after the user requests installation. The installer rechecks the staged copy.
 pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
+    crate::update::require_standalone()?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let fetch = |name: &str, size: usize| -> Result<Vec<u8>> {
         let data = get(
@@ -211,7 +244,11 @@ pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
             deadline,
         )?;
         if data.len() != size {
-            return Err("Incomplete GitHub asset".into());
+            return Err(crate::i18n::tr(
+                "GitHub の配布ファイルが不完全です",
+                "Incomplete GitHub asset",
+            )
+            .into());
         }
         Ok(data)
     };
@@ -220,7 +257,11 @@ pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
         release.exe_name,
     )?;
     if release.digest.as_ref().is_some_and(|d| d != &hash) {
-        return Err("GitHub digest mismatch".into());
+        return Err(crate::i18n::tr(
+            "GitHub のハッシュ値が一致しません",
+            "GitHub digest mismatch",
+        )
+        .into());
     }
     let bytes = fetch(release.exe_name, release.size())?;
     verify(&bytes, release.size(), &hash)?;
@@ -228,8 +269,13 @@ pub fn download(release: &Release) -> Result<(Vec<u8>, String)> {
 }
 
 fn redirect(url: &str) -> Result<(&str, &str)> {
-    let rest = url.strip_prefix("https://").ok_or("Expected HTTPS")?;
-    let (host, path) = rest.split_at(rest.find('/').ok_or("Missing path")?);
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(crate::i18n::tr("HTTPS が必要です", "Expected HTTPS"))?;
+    let (host, path) = rest.split_at(
+        rest.find('/')
+            .ok_or(crate::i18n::tr("パスがありません", "Missing path"))?,
+    );
     if !matches!(
         host,
         "release-assets.githubusercontent.com" | "objects.githubusercontent.com"
@@ -239,7 +285,11 @@ fn redirect(url: &str) -> Result<(&str, &str)> {
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#'))
     {
-        return Err("Unexpected release redirect".into());
+        return Err(crate::i18n::tr(
+            "配布ファイルの転送先が想定外です",
+            "Unexpected release redirect",
+        )
+        .into());
     }
     Ok((host, path))
 }
@@ -281,7 +331,9 @@ fn get(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     if Instant::now() >= deadline {
-        return Err("GitHub timeout".into());
+        return Err(
+            crate::i18n::tr("GitHub との通信がタイムアウトしました", "GitHub timeout").into(),
+        );
     }
     unsafe {
         let session = Handle::new(WinHttpOpen(
@@ -294,7 +346,10 @@ fn get(
         let remaining_ms = || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                Err("GitHub timeout".to_string())
+                Err(
+                    crate::i18n::tr("GitHub との通信がタイムアウトしました", "GitHub timeout")
+                        .to_string(),
+                )
             } else {
                 Ok(remaining.as_millis().clamp(1, i32::MAX as u128) as i32)
             }
@@ -356,8 +411,9 @@ fn get(
                 &mut len,
                 null_mut(),
             ))?;
-            let url = String::from_utf16(&location[..len as usize / 2])
-                .map_err(|_| "Invalid GitHub redirect")?;
+            let url = String::from_utf16(&location[..len as usize / 2]).map_err(|_| {
+                crate::i18n::tr("GitHub の転送先が無効です", "Invalid GitHub redirect")
+            })?;
             let (host, path) = redirect(&url)?;
             return get(host, path, limit, false, deadline);
         }
@@ -387,12 +443,16 @@ fn get(
                 break;
             }
             if body.len() + count as usize > limit {
-                return Err("GitHub response too large".into());
+                return Err(crate::i18n::tr(
+                    "GitHub の応答が大きすぎます",
+                    "GitHub response too large",
+                )
+                .into());
             }
             body.extend_from_slice(&chunk[..count as usize]);
         }
         if body.is_empty() {
-            return Err("Empty GitHub response".into());
+            return Err(crate::i18n::tr("GitHub の応答が空です", "Empty GitHub response").into());
         }
         Ok(body)
     }
@@ -473,7 +533,11 @@ mod tests {
             count += 1;
             Ok(vec![entry("v0.2.5"); RELEASE_PAGE_SIZE])
         });
-        assert!(failure.unwrap_err().contains("page limit"));
+        assert!(
+            failure
+                .unwrap_err()
+                .contains(crate::i18n::tr("ページ上限", "page limit"))
+        );
         assert_eq!(count, MAX_RELEASE_PAGES);
         assert!(
             best_across_pages(&current, |page| {

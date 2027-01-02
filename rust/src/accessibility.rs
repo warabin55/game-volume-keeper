@@ -51,7 +51,10 @@ const LABELS: [&str; 3] = [
     "対象フォルダ・除外設定",
 ];
 pub(crate) fn label(tab: usize) -> &'static str {
-    LABELS[tab]
+    crate::i18n::tr(
+        LABELS[tab],
+        ["Audio apps", "Saved games", "Folders & exclusions"][tab],
+    )
 }
 const IDS: [&str; 5] = [
     "SettingsWindow",
@@ -467,8 +470,8 @@ impl Node {
         let value = match p {
             UIA_NamePropertyId => VARIANT::from(match self.id {
                 0 => crate::ui::TITLE,
-                1 => "設定タブ",
-                i => LABELS[i - 2],
+                1 => crate::i18n::tr("設定タブ", "Settings tabs"),
+                i => label(i - 2),
             }),
             UIA_AutomationIdPropertyId => VARIANT::from(IDS[self.id]),
             UIA_ControlTypePropertyId => VARIANT::from(match self.id {

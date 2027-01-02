@@ -422,9 +422,14 @@ impl Preview {
     }
     pub fn play(&mut self, volume: f32) -> Result<(), String> {
         if self.playback() != Playback::Idle {
-            return Err("Preview worker is still active".into());
+            return Err(
+                crate::i18n::tr("試聴処理が動作中です", "Preview worker is still active").into(),
+            );
         }
-        let slot = PlaybackSlot::reserve().ok_or("Previous preview is still stopping")?;
+        let slot = PlaybackSlot::reserve().ok_or(crate::i18n::tr(
+            "前の試聴を停止中です",
+            "Previous preview is still stopping",
+        ))?;
         let control = Arc::new(Control::default());
         control.target.store(volume.to_bits(), Ordering::Relaxed);
         self.control = control.clone();
@@ -556,7 +561,11 @@ mod winmm {
                     };
                     if code == STILL_PLAYING {
                         if last.elapsed() > Duration::from_secs(2) {
-                            return Err("WinMM output timed out".into());
+                            return Err(crate::i18n::tr(
+                                "WinMM の出力がタイムアウトしました",
+                                "WinMM output timed out",
+                            )
+                            .into());
                         }
                         thread::park_timeout(Duration::from_millis(5));
                         continue;

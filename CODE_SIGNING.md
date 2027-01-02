@@ -28,6 +28,8 @@ All team members use multi-factor authentication for both GitHub and SignPath ac
 
 ## Privacy policy
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it, except for checking GitHub Releases (github.com / api.github.com) for application updates at startup or when manually triggered by the user. Settings and logs are stored locally only; no telemetry, analytics, or personal data is collected or transmitted.
+See the [SoundKeeper Privacy Policy (日本語 / English)](PRIVACY_POLICY.md) for storage, removal, network and contact details.
 
-The Rust version stores `config.json` and diagnostic logs in `%LOCALAPPDATA%\GameVolumeKeeper-Rust`. To uninstall it, turn off Windows startup in the app, exit from the tray and remove the executable. Keep the settings directory for future use or back it up before removing it.
+This program will not transfer information to other networked systems unless specifically requested by the user or the person installing or operating it, except for the standalone version's automatic GitHub Releases update check at startup. Users can also request a check or approve a download from GitHub. The Microsoft Store manages MSIX updates. Settings and diagnostic logs stay local. SoundKeeper collects no personal information, telemetry or usage analytics and never transmits audio. Ko-fi and privacy links open in the default browser only on request.
+
+The standalone executable and its release signing policy above are separate from Microsoft Store package signing.

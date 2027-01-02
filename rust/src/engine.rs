@@ -4,6 +4,7 @@ mod remeasure_queue;
 #[path = "worker_io.rs"]
 mod worker_io;
 
+use crate::i18n::{tf, tr};
 use crate::{
     audio::{AudioBackend, AudioSession, VolumeWriteError, same_mixer_volume},
     capture::Capture,
@@ -73,6 +74,7 @@ pub struct OverlayView {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    SetLanguage(crate::i18n::LanguagePreference),
     SetGlobalTarget(f64, u64),
     SetRemeasureHotkey(String),
     StepInitialSampleCount(bool),
@@ -1171,6 +1173,7 @@ impl Controller {
             Command::SetRemeasureHotkey(measure) => {
                 self.cfg.remeasure_hotkey = measure.trim().into();
             }
+            Command::SetLanguage(pref) => self.cfg.language = *pref,
             Command::ToggleTooltips => self.cfg.show_tooltips = !self.cfg.show_tooltips,
             Command::TogglePreferMixerVolume => {
                 self.cfg.prefer_existing_mixer_volume = !self.cfg.prefer_existing_mixer_volume;
@@ -2789,17 +2792,25 @@ impl Controller {
             self.applied.insert(key, c.volume);
             ss[i].volume = c.volume;
             let scope = if c.session_only {
-                "この再生セッションのみ"
+                tr("この再生セッションのみ", "session only")
             } else {
-                "ゲームの記憶音量に保存"
+                tr("ゲームの記憶音量に保存", "saved for game")
             };
-            self.reasons
-                .insert(c.path.clone(), format!("再計測完了（{scope}）"));
+            self.reasons.insert(
+                c.path.clone(),
+                if c.session_only {
+                    "再計測完了（この再生セッションのみ）"
+                } else {
+                    "再計測完了（ゲームの記憶音量に保存）"
+                }
+                .into(),
+            );
             self.result_feedback(
                 c.pid,
                 c.hotkey,
-                format!(
+                tf!(
                     "再計測完了（{scope}）：基準 {:.0}%（{:.1} LUFS）",
+                    "Remeasured ({scope}) · {:.0}% ({:.1} LUFS)",
                     c.volume * 100.,
                     c.lufs
                 ),
@@ -3825,7 +3836,11 @@ fn restore_on_exit<M: Mixer>(
                     return Ok(());
                 }
                 error = if state.status.is_empty() {
-                    "復元対象の音声デバイスを確認できませんでした".into()
+                    tr(
+                        "復元対象の音声デバイスを確認できませんでした",
+                        "Could not identify the audio device to restore",
+                    )
+                    .into()
                 } else {
                     state.status.clone()
                 };
@@ -3834,7 +3849,10 @@ fn restore_on_exit<M: Mixer>(
             Err(e) => error = e,
         }
     }
-    Err(format!("終了時にミキサーを復元できませんでした: {error}"))
+    Err(tf!(
+        "終了時にミキサーを復元できませんでした: {error}",
+        "Could not restore the mixer on exit: {error}"
+    ))
 }
 
 struct LauncherDiscovery {
@@ -3946,6 +3964,7 @@ pub fn run(
         armed: armed && !provisional,
         ..Default::default()
     };
+    crate::i18n::apply(state.cfg.language);
     let mut audio = AudioBackend::new()?;
     let mut saver = worker_io::ConfigWriter::start(path.clone())?;
     let mut launchers = LauncherDiscovery::default();
@@ -4069,7 +4088,7 @@ pub fn run(
                     scan_at = Instant::now();
                 }
                 _ => {
-                    if matches!(c, Command::SetAudioScope(_)) {
+                    if matches!(c, Command::SetAudioScope(_) | Command::SetLanguage(_)) {
                         save_at = now;
                     }
                     if matches!(c, Command::ToggleAutoDetect) && !state.cfg.auto_detect_dirs {
@@ -4159,6 +4178,33 @@ fn finish_shutdown(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn language_round_trip_preserves_legacy_settings() {
+        use crate::i18n::LanguagePreference::*;
+        let path = config::fixture_dir("language").join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"target_lufs":-28.0,"game_dirs":[],"custom_value":7}"#,
+        )
+        .unwrap();
+        let mut state = Controller {
+            cfg: config::load(&path).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(state.cfg.language, Auto);
+        for pref in [En, Ja, Auto] {
+            state.change(Command::SetLanguage(pref), &[]);
+            assert!(state.dirty);
+            config::save(&path, &state.cfg).unwrap();
+            state.dirty = false;
+            let saved = config::load_read_only(&path).unwrap();
+            assert_eq!(saved.language, pref);
+            assert_eq!(saved.target_lufs, -28.0);
+            assert_eq!(saved.extra["custom_value"], 7);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn distinguishes_unicode_space_in_windows_names() {
         let mut state = Controller::default();

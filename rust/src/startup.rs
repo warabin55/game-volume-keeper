@@ -14,8 +14,12 @@ const REG_SZ: u32 = 1;
 const RRF_RT_REG_SZ: u32 = 2;
 const MAX_COMMAND: usize = 260;
 const ACTION: &str = "\" --armed --background";
-const OTHER_INSTALLATION: &str =
-    "SoundKeeper is set to start from a different location. Disable automatic startup there first.";
+fn other_installation() -> &'static str {
+    crate::i18n::tr(
+        "別の場所で SoundKeeper が自動起動に登録されています。先にそちらで解除してください。",
+        "SoundKeeper is set to start from a different location. Disable automatic startup there first.",
+    )
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -55,22 +59,29 @@ fn command(exe: &Path) -> Result<Vec<u16>, String> {
         || path.iter().any(|&ch| matches!(ch, 0 | 34 | 10 | 13))
         || matches!(path.last(), Some(92 | 47))
     {
-        return Err("Invalid SoundKeeper executable path".into());
+        return Err(crate::i18n::tr(
+            "SoundKeeper のパスが無効です",
+            "Invalid SoundKeeper executable path",
+        )
+        .into());
     }
     let mut cmd = vec![34];
     cmd.extend(path);
     cmd.extend(wide(ACTION));
     // Keep the full command, including quotes and terminator, within Run's limit.
     if cmd.len() > MAX_COMMAND {
-        return Err(
-            "Windows startup command is too long. Move SoundKeeper to a shorter path.".into(),
-        );
+        return Err(crate::i18n::tr(
+            "自動起動のコマンドが長すぎます。短いパスに移動してください。",
+            "Windows startup command is too long. Move SoundKeeper to a shorter path.",
+        )
+        .into());
     }
     Ok(cmd)
 }
 
 fn error(code: i32) -> String {
-    format!(
+    crate::i18n::tf!(
+        "Windows 自動起動（{NAME}）：{}",
         "Windows startup ({NAME}): {}",
         io::Error::from_raw_os_error(code)
     )
@@ -151,7 +162,7 @@ pub fn enabled() -> Result<bool, String> {
     match read()? {
         None => Ok(false),
         Some(cmd) if same_registration(&cmd, &current_command()?) => Ok(true),
-        Some(_) => Err(OTHER_INSTALLATION.into()),
+        Some(_) => Err(other_installation().into()),
     }
 }
 
@@ -160,6 +171,7 @@ pub enum Status {
     Off,
     ThisInstallation,
     OtherInstallation,
+    Packaged,
     Unavailable,
 }
 
@@ -183,14 +195,27 @@ impl Status {
 
     pub fn unavailable_label(self) -> Option<&'static str> {
         match self {
-            Self::OtherInstallation => Some("自動起動：別の配置で登録済み"),
-            Self::Unavailable => Some("自動起動：状態を確認できません"),
+            Self::Packaged => Some(crate::i18n::tr(
+                "自動起動：Store 版は非対応",
+                "Start at sign-in unavailable",
+            )),
+            Self::OtherInstallation => Some(crate::i18n::tr(
+                "自動起動：別の配置で登録済み",
+                "Startup set elsewhere",
+            )),
+            Self::Unavailable => Some(crate::i18n::tr(
+                "自動起動：状態を確認できません",
+                "Startup status unknown",
+            )),
             _ => None,
         }
     }
 }
 
 pub fn status() -> Status {
+    if crate::update::is_packaged_msix() {
+        return Status::Packaged;
+    }
     Status::from_registration(read().and_then(|value| {
         let current = current_command()?;
         Ok(value.map(|cmd| same_registration(&cmd, &current)))
@@ -198,12 +223,19 @@ pub fn status() -> Status {
 }
 
 pub fn no_registration() -> bool {
-    matches!(read(), Ok(None))
+    !crate::update::is_packaged_msix() && matches!(read(), Ok(None))
 }
 
 pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
+    if crate::update::is_packaged_msix() {
+        return Err(Status::Packaged.unavailable_label().unwrap().into());
+    }
     if !armed {
-        return Err("Preview cannot change Windows startup. Launch with --armed first.".into());
+        return Err(crate::i18n::tr(
+            "プレビューでは自動起動を変更できません。--armed で起動してください。",
+            "Preview cannot change Windows startup. Launch with --armed first.",
+        )
+        .into());
     }
     let previous = read()?;
     let data = current_command()?;
@@ -211,13 +243,17 @@ pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
         .as_deref()
         .is_some_and(|cmd| same_registration(cmd, &data));
     if !current && previous.is_some() {
-        return Err(OTHER_INSTALLATION.into());
+        return Err(other_installation().into());
     }
     if (on && current) || (!on && previous.is_none()) {
         return Ok(on);
     }
     if read()? != previous {
-        return Err("Windows startup changed while checking it. Try again.".into());
+        return Err(crate::i18n::tr(
+            "確認中に自動起動設定が変更されました。やり直してください。",
+            "Windows startup changed while checking it. Try again.",
+        )
+        .into());
     }
     let key = wide(RUN);
     let name = wide(NAME);
@@ -243,7 +279,11 @@ pub fn set_enabled(on: bool, armed: bool) -> Result<bool, String> {
     }
     let actual = enabled()?;
     if actual != on {
-        return Err("Could not verify Windows startup change".into());
+        return Err(crate::i18n::tr(
+            "自動起動設定の変更を確認できませんでした",
+            "Could not verify Windows startup change",
+        )
+        .into());
     }
     Ok(actual)
 }
@@ -302,7 +342,11 @@ mod tests {
     #[test]
     fn preview_cannot_modify_registration() {
         for on in [false, true] {
-            assert!(set_enabled(on, false).unwrap_err().contains("Preview"));
+            assert!(
+                set_enabled(on, false)
+                    .unwrap_err()
+                    .contains(crate::i18n::tr("プレビュー", "Preview"))
+            );
         }
     }
 

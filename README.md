@@ -28,6 +28,8 @@ SoundKeeper は、ゲームごとに Windows 音量ミキサーの音量を調�
 
 ## 使い方
 
+表示言語の「自動 (Windows)」では Windows の表示言語が日本語なら日本語、それ以外は英語になります。「日本語」「English」を選ぶとすぐに切り替わり、設定を保存します。
+
 **音量を調整するには**、PowerShell で次のように起動します。毎回手動で起動する場合は、ショートカットのリンク先でも EXE のパスの後ろに半角スペースと `--armed` を追加できます。
 
 ```powershell
@@ -46,7 +48,7 @@ SoundKeeper は、ゲームごとに Windows 音量ミキサーの音量を調�
 
 ## 更新と開発
 
-起動時に GitHub Releases を確認します。「更新」を選ぶと Rust 版の EXE をダウンロードし、SHA-256 を照合してから差し替えます。正式版はプレリリースに更新しません。公開 Rust 版は v0.3.0 からです。[更新手順と動作の詳細](rust/README.md) も参照してください。
+GitHub / BOOTH 版は起動時に GitHub Releases を確認します。MSIX 版の更新は Microsoft Store が管理します。「更新」を選ぶと Rust 版の EXE をダウンロードし、SHA-256 を照合してから差し替えます。正式版はプレリリースに更新しません。公開 Rust 版は v0.3.0 からです。[更新手順と動作の詳細](rust/README.md) も参照してください。
 
 ソースからビルドするには Windows x64 の Rust 1.88 以上（MSVC）と Microsoft C++ Build Tools を用意し、リポジトリ直下で実行します。
 
@@ -57,7 +59,7 @@ cargo build --release --locked --manifest-path rust/Cargo.toml
 
 ## コード署名とプライバシー
 
-設定とログはローカルに保存します。配布ファイルのハッシュ照合は Windows のコード署名とは異なります。[コード署名方針とプライバシーポリシー](CODE_SIGNING.md) を参照してください。
+設定とログはローカルに保存します。配布ファイルのハッシュ照合は Windows のコード署名とは異なります。[コード署名方針](CODE_SIGNING.md)と[プライバシーポリシー](PRIVACY_POLICY.md) を参照してください。
 
 **Free code signing provided by SignPath.io, certificate by SignPath Foundation**
 

@@ -56,9 +56,13 @@ impl ConfigWriter {
         if self.busy {
             return Ok(false);
         }
-        self.input
-            .send((settings.clone(), false))
-            .map_err(|_| "設定の保存処理が停止しました".to_owned())?;
+        self.input.send((settings.clone(), false)).map_err(|_| {
+            crate::i18n::tr(
+                "設定の保存処理が停止しました",
+                "The settings writer stopped",
+            )
+            .to_owned()
+        })?;
         self.busy = true;
         Ok(true)
     }
@@ -70,7 +74,11 @@ impl ConfigWriter {
         let result = match self.output.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("設定の保存処理が停止しました".into()),
+            Err(TryRecvError::Disconnected) => Err(crate::i18n::tr(
+                "設定の保存処理が停止しました",
+                "The settings writer stopped",
+            )
+            .into()),
         };
         self.busy = false;
         Some(result)
@@ -90,7 +98,13 @@ impl ConfigWriter {
             input
                 .send((settings.clone(), !dirty))
                 .map(|()| responses += 1)
-                .map_err(|_| "設定の保存処理が停止しました".to_owned())
+                .map_err(|_| {
+                    crate::i18n::tr(
+                        "設定の保存処理が停止しました",
+                        "The settings writer stopped",
+                    )
+                    .to_owned()
+                })
         } else {
             Ok(())
         };
@@ -112,11 +126,19 @@ impl ConfigWriter {
             busy,
         } = self;
         drop(input);
-        worker.join().map_err(|_| "設定の保存処理が停止しました")?;
+        worker.join().map_err(|_| {
+            crate::i18n::tr(
+                "設定の保存処理が停止しました",
+                "The settings writer stopped",
+            )
+        })?;
         if busy {
-            output
-                .recv()
-                .map_err(|_| "設定の保存結果を取得できませんでした")?
+            output.recv().map_err(|_| {
+                crate::i18n::tr(
+                    "設定の保存結果を取得できませんでした",
+                    "Could not confirm that settings were saved",
+                )
+            })?
         } else {
             Ok(())
         }
@@ -140,19 +162,32 @@ impl FinalWrite {
                 .input
                 .send((settings.clone(), false))
                 .map(|()| self.responses += 1)
-                .map_err(|_| "設定の保存処理が停止しました".to_owned());
+                .map_err(|_| {
+                    crate::i18n::tr(
+                        "設定の保存処理が停止しました",
+                        "The settings writer stopped",
+                    )
+                    .to_owned()
+                });
         }
         drop(self.input);
-        self.worker
-            .join()
-            .map_err(|_| "設定の保存処理が停止しました".to_owned())?;
+        self.worker.join().map_err(|_| {
+            crate::i18n::tr(
+                "設定の保存処理が停止しました",
+                "The settings writer stopped",
+            )
+            .to_owned()
+        })?;
         self.submission?;
         let mut result = Ok(());
         for _ in 0..self.responses {
-            result = self
-                .output
-                .recv()
-                .map_err(|_| "設定の保存結果を取得できませんでした".to_owned())?;
+            result = self.output.recv().map_err(|_| {
+                crate::i18n::tr(
+                    "設定の保存結果を取得できませんでした",
+                    "Could not confirm that settings were saved",
+                )
+                .to_owned()
+            })?;
         }
         result
     }

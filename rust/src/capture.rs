@@ -132,7 +132,9 @@ impl Capture {
     /// Opening a stream is asynchronous; activation failures surface through read().
     pub fn new(pid: u32) -> Result<Option<Self>> {
         if pid == 0 || pid == std::process::id() {
-            return Err("Invalid game PID".into());
+            return Err(
+                crate::i18n::tr("ゲームのプロセス ID が無効です", "Invalid game PID").into(),
+            );
         }
         let mut resources = None;
         let Some(worker) = WORKERS.spawn(pid, || {
@@ -164,11 +166,17 @@ impl Capture {
         pcm.clear();
         if self.worker.as_ref().is_none_or(|w| w.is_finished()) {
             if let Some(worker) = self.worker.take() {
-                worker.join().map_err(|_| "WASAPI worker panicked")??;
+                worker.join().map_err(|_| {
+                    crate::i18n::tr("WASAPI 処理が異常終了しました", "WASAPI worker panicked")
+                })??;
             }
-            return Err("WASAPI worker stopped".into());
+            return Err(
+                crate::i18n::tr("WASAPI 処理が停止しました", "WASAPI worker stopped").into(),
+            );
         }
-        let mut queue = self.queue.lock().map_err(|_| "WASAPI queue unavailable")?;
+        let mut queue = self.queue.lock().map_err(|_| {
+            crate::i18n::tr("WASAPI キューを使用できません", "WASAPI queue unavailable")
+        })?;
         let (mask, gap) = queue.swap_pending(pcm);
         self.mask = mask;
         self.gap |= gap;
@@ -250,15 +258,24 @@ fn activate(pid: u32) -> Result<IAudioClient> {
             &handler,
         )
         .map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "WASAPI process loopback activation timed out")?;
+        rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+            crate::i18n::tr(
+                "WASAPI ループバックの起動がタイムアウトしました",
+                "WASAPI process loopback activation timed out",
+            )
+        })?;
         let mut status = HRESULT(0);
         let mut client = None;
         op.GetActivateResult(&mut status, &mut client)
             .map_err(|e| e.to_string())?;
-        status.ok().map_err(|e| format!("WASAPI activation: {e}"))?;
+        status
+            .ok()
+            .map_err(|e| crate::i18n::tf!("WASAPI 起動：{e}", "WASAPI activation: {e}"))?;
         client
-            .ok_or("WASAPI returned no audio client")?
+            .ok_or(crate::i18n::tr(
+                "WASAPI 音声クライアントを取得できません",
+                "WASAPI returned no audio client",
+            ))?
             .cast()
             .map_err(|e| e.to_string())
     }
@@ -353,7 +370,10 @@ impl Stream {
                 let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
                 // Shared WASAPI float frames remain valid until ReleaseBuffer.
                 let result = if !silent && (data.is_null() || !data.cast::<f32>().is_aligned()) {
-                    Err("Invalid WASAPI PCM buffer")
+                    Err(crate::i18n::tr(
+                        "WASAPI PCM バッファが無効です",
+                        "Invalid WASAPI PCM buffer",
+                    ))
                 } else {
                     let pcm = if silent {
                         None
@@ -362,7 +382,12 @@ impl Stream {
                     };
                     queue
                         .lock()
-                        .map_err(|_| "WASAPI queue unavailable")
+                        .map_err(|_| {
+                            crate::i18n::tr(
+                                "WASAPI キューを使用できません",
+                                "WASAPI queue unavailable",
+                            )
+                        })
                         .map(|mut q| {
                             q.append(samples, pcm, gap);
                             q.received = Some(received);
@@ -417,7 +442,13 @@ fn open_stream<C, S>(
         match result {
             Ok(stream) => return Ok(Some((stream, mask))),
             Err(e) if mask == SURROUND => first = Some(e),
-            Err(e) => return Err(format!("7.1: {}; stereo: {e}", first.unwrap())),
+            Err(e) => {
+                return Err(crate::i18n::tf!(
+                    "7.1：{}、ステレオ：{e}",
+                    "7.1: {}; stereo: {e}",
+                    first.unwrap()
+                ));
+            }
         }
     }
     unreachable!()
@@ -444,7 +475,9 @@ fn run(pid: u32, stop: &OwnedHandle, queue: &Mutex<Queue>) -> Result<()> {
     if mask == STEREO {
         queue
             .lock()
-            .map_err(|_| "WASAPI queue unavailable")?
+            .map_err(|_| {
+                crate::i18n::tr("WASAPI キューを使用できません", "WASAPI queue unavailable")
+            })?
             .set_mask(STEREO);
     }
     loop {
@@ -459,7 +492,10 @@ fn run(pid: u32, stop: &OwnedHandle, queue: &Mutex<Queue>) -> Result<()> {
             continue;
         }
         if ready.0 != WAIT_OBJECT_0.0 + 1 {
-            return Err(format!("WASAPI event wait failed ({ready:?})"));
+            return Err(crate::i18n::tf!(
+                "WASAPI イベントの待機に失敗しました（{ready:?}）",
+                "WASAPI event wait failed ({ready:?})"
+            ));
         }
         stream.drain(queue)?;
     }

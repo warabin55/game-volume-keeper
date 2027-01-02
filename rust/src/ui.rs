@@ -22,7 +22,8 @@ use crate::design_tokens::{
 };
 
 const COMPACT_WIDTH: i32 = 944;
-const COMPACT_HEIGHT: i32 = 532;
+const LANGUAGE_ROW: i32 = CONTROL + sp::S;
+const COMPACT_HEIGHT: i32 = 532 + LANGUAGE_ROW;
 const EDGE: i32 = comp::DOCK_X;
 const CONTENT: i32 = EDGE + comp::CARD_PADDING;
 const SETTINGS_TOP: i32 = comp::DOCK_HEIGHT + comp::ITEM_GAP;
@@ -30,7 +31,8 @@ const SETTINGS_HEADER: i32 = SETTINGS_TOP + comp::CARD_PADDING;
 const TARGET_Y: i32 = SETTINGS_HEADER + CONTROL;
 const SLIDER_Y: i32 = TARGET_Y + CONTROL;
 const SETTINGS_OPTIONS_Y: i32 = SLIDER_Y + CONTROL;
-const SETTINGS_BOTTOM: i32 = SETTINGS_OPTIONS_Y + CONTROL + ty::CAPTION_1.line + comp::CARD_PADDING;
+const LANGUAGE_Y: i32 = SETTINGS_OPTIONS_Y + CONTROL + ty::CAPTION_1.line + sp::S;
+const SETTINGS_BOTTOM: i32 = LANGUAGE_Y + CONTROL + comp::CARD_PADDING;
 const TAB_TOP: i32 = SETTINGS_BOTTOM + comp::ITEM_GAP + comp::DOCK_Y;
 const LIST_TOP: i32 = TAB_TOP + TAB_HEIGHT + comp::DOCK_Y;
 const RULE_HEADER: i32 = LIST_TOP + sp::S;
@@ -48,14 +50,18 @@ const HOTKEY_INPUT: i32 = 164;
 const HOTKEY_RESET: i32 = HOTKEY_LABEL + sp::XS + HOTKEY_INPUT + sp::S;
 const HOTKEY_STATE: i32 = HOTKEY_RESET + CONTROL + sp::S;
 const HOTKEY_WIDTH: i32 = HOTKEY_STATE + 72;
-const MEASURE_WIDTH: i32 = 88;
+const MEASURE_WIDTH: i32 = 128;
 const MUTE_WIDTH: i32 = 156;
 const ACTION_GAP: i32 = sp::S;
 const ADD_WIDTH: i32 = 92;
-const IGNORE_WIDTH: i32 = 56;
+const IGNORE_WIDTH: i32 = 72;
 const LIVE_MUTE_X: i32 = EDGE + MEASURE_WIDTH + ADD_WIDTH + IGNORE_WIDTH + 3 * ACTION_GAP;
-const REFERENCE_LABEL: &str = "目標基準に設定";
-const SCOPE_LABEL: &str = "すべての音声アプリにも適用";
+fn reference_label() -> &'static str {
+    tr("目標基準に設定", "Set as target")
+}
+fn scope_label() -> &'static str {
+    tr("すべての音声アプリにも適用", "Include all audio apps")
+}
 const SCOPE_X: i32 = EDGE + ADD_RULE_WIDTH + 60 + 2 * ACTION_GAP;
 const SCOPE_WIDTH: i32 = 248;
 const APP_TITLE_WIDTH: i32 = 208;
@@ -65,6 +71,8 @@ const TIPS_WIDTH: i32 = 100;
 const GUIDE_WIDTH: i32 = 116;
 const BYPASS_WIDTH: i32 = 116;
 
+use crate::i18n::{LanguagePreference, message};
+use crate::i18n::{tf, tr};
 use crate::{
     config::{normalize_path, step_initial_sample_count},
     dialogs, startup, update,
@@ -142,6 +150,8 @@ enum Action {
     Sample,
     Guide,
     OpenMixer,
+    Language(LanguagePreference),
+    Link(WebLink),
     Tips,
     PreferMixerVolume,
     InitialDuration(bool),
@@ -213,6 +223,7 @@ thread_local! {
     static SESSION_END: RefCell<Option<SessionEnd>> = const { RefCell::new(None) };
     static UPDATE_CONFIRM: RefCell<Option<UpdateConfirm>> = const { RefCell::new(None) };
     static UPDATE_MODAL: Cell<bool> = const { Cell::new(false) };
+    static OPEN_LINK: Cell<Option<(HWND,WebLink)>> = const { Cell::new(None) };
     static OPEN_MIXER: Cell<Option<HWND>> = const { Cell::new(None) };
     static APPLY_ALL: Cell<Option<HWND>> = const { Cell::new(None) };
     static REMOVAL: RefCell<Option<Removal>> = const { RefCell::new(None) };
@@ -312,7 +323,12 @@ fn present_removal(present: impl FnOnce(&Removal) -> bool, resolve: impl FnOnce(
 }
 
 const APPLY_ALL_WARNING: u32 = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-const APPLY_ALL_QUESTION: &str = "除外されていない記憶済みゲームすべての音量固定を解除し、目標音量に合わせて調整し直します。\n\nゲームごとの目標音量は残ります。ゲーム単位で0%に固定している場合も固定が解除され、音が出ることがあります。再生セッションだけを0%に固定している場合はその固定を保持します。\n\n続けますか？";
+fn apply_all_question() -> &'static str {
+    tr(
+        "除外されていない記憶済みゲームすべての音量固定を解除し、目標音量に合わせて調整し直します。\n\nゲームごとの目標音量は残ります。ゲーム単位で0%に固定している場合も固定が解除され、音が出ることがあります。再生セッションだけを0%に固定している場合はその固定を保持します。\n\n続けますか？",
+        "Clear volume locks and adjust all saved games to their targets? Excluded games will be skipped.\n\nIndividual targets will be kept. Games locked at 0% may become audible. Session-only locks at 0% will stay in place.\n\nContinue?",
+    )
+}
 
 fn present_apply_all(present: impl FnOnce(HWND) -> bool, resolve: impl FnOnce(HWND)) {
     struct Reset;
@@ -481,22 +497,53 @@ fn sample_seconds(count: usize) -> String {
 }
 
 fn initial_duration_text(count: usize) -> String {
-    format!("{} 秒", sample_seconds(count))
+    tf!("{} 秒", "{} s", sample_seconds(count))
 }
 
 fn audible_progress(samples: usize, total: usize) -> String {
-    format!(
+    tf!(
         "有音 {} / {}",
+        "Audio {} / {}",
         sample_seconds(samples),
         initial_duration_text(total)
     )
 }
 
+fn draw_hud(c: &Canvas, message: &str) {
+    let (first, second) = message.split_once('\n').unwrap_or((message, ""));
+    let style = c.theme.hud();
+    c.surface(c.area(0, 0, c.width, c.height), style, comp::HUD_RADIUS);
+    let line = |i| {
+        c.area(
+            comp::HUD_PAD,
+            sp::S + i * comp::HUD_LINE,
+            c.width - 2 * comp::HUD_PAD,
+            comp::HUD_LINE,
+        )
+    };
+    c.label(line(0), first, style.foreground, true, true);
+    c.label(line(1), second, c.theme.muted, false, true);
+}
+fn hud_message(m: &crate::engine::OverlayView) -> String {
+    let title = if m.remeasuring {
+        tr("ゲーム音量を再計測中", "Remeasuring")
+    } else {
+        tr("ゲーム音量を計測中", "Measuring")
+    };
+    let progress = measurement_progress(m);
+    tf!(
+        "SoundKeeper  |  {title}  |  {}\n{progress}    目標 {:.1} LUFS",
+        "SoundKeeper  |  {title}  |  {}\n{progress}    Target {:.1} LUFS",
+        m.name.replace(['\r', '\n'], " "),
+        m.target_lufs
+    )
+}
+
 fn measurement_progress(m: &crate::engine::OverlayView) -> String {
     match m.waiting {
-        Some("capture_retry") => "音声待ち（再試行中）".into(),
-        Some(_) if m.remeasuring => "再計測待ち".into(),
-        Some(_) => "音声待ち".into(),
+        Some("capture_retry") => tr("音声待ち（再試行中）", "Waiting for audio (retrying)").into(),
+        Some(_) if m.remeasuring => tr("再計測待ち", "Remeasure queued").into(),
+        Some(_) => tr("音声待ち", "Waiting for audio").into(),
         None => audible_progress(m.samples, m.total),
     }
 }
@@ -1399,7 +1446,9 @@ impl Screen<'_> {
             Action::Remove | Action::DelDir | Action::DelIgnore => Button::Danger,
             Action::Sample | Action::JumpToLive => Button::Primary,
             Action::Bypass => Button::Toggle(self.bypass),
-            Action::Reset(_) | Action::Guide | Action::OpenMixer => Button::Subtle,
+            Action::Reset(_) | Action::Guide | Action::OpenMixer | Action::Link(_) => {
+                Button::Subtle
+            }
             _ => Button::Secondary,
         };
         let hover = self.hover == Some(a);
@@ -1452,69 +1501,137 @@ fn range(id: usize) -> (f64, f64) {
 fn tip(a: Action, live: bool) -> &'static str {
     use Action::*;
     match a {
-        Reset(_) => "再計測ホットキーを初期値（Ctrl+Alt+F11）に戻します。",
-        Bind(_) => {
-            "枠を選び、設定するキーの組み合わせを押します。Backspace または Esc で解除できます。"
-        }
-        Slider(0) => "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。",
-        Sample => "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
-        OpenMixer => "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
-        InitialDuration(_) => {
-            "初回の自動計測と手動の再計測に使う有音時間を変更します。変更は次の計測から適用します。"
-        }
-        Guide => "使い方ガイドをもう一度表示します。",
-        Bypass => {
-            "自動調整を一時停止します。一時的に下がっていた音量がすぐ戻ることがあります。もう一度押すと再開します。"
-        }
-        Row(_) => "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
-        All => {
-            "除外中のゲームと再生セッションの0%固定はそのままに、対象ゲームの手動固定を解除して音量を再計算します。ゲーム別の目標音量があればそちらを優先します。"
-        }
-        SessionMute(true) => {
-            "現在はミュート解除中です。選択した再生セッションだけをミュートします。非アクティブ消音の設定は変えません。"
-        }
-        SessionMute(false) => {
-            "選択した出力だけミュートを解除します。非アクティブ消音は、ゲームに戻って再び離れたときに再開します。"
-        }
-        Mute => "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
-        Undo => "自動調整や手動操作の直前の音量に、再生セッション単位で戻します。",
-        Measure => {
-            "選択したアプリの音量を少しずつ調整しながら測り直します。完了までは記憶音量を変えません。"
-        }
-        Reference if live => {
-            "「目標基準に設定」は、選んだ再生セッションの計測値と現在音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
-        }
-        Reference => {
-            "「目標基準に設定」は、選んだゲームの計測値と記憶音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。"
-        }
-        Check => "GitHub の最新版を確認します。",
-        Install => "更新内容を確認し、同意した場合のみ更新します。",
-        Tips => "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
-        PreferMixerVolume => {
-            "次に開いた再生セッションの音量が100%未満なら、自動の音量調整を見送ります。手動固定、再計測、非アクティブ時の消音は使えます。"
-        }
-        HideIgnored => "状態が「除外」のアプリを一覧に表示しません。",
-        Remove => {
-            "選択したゲームの記憶を削除します。一覧で選択した行にフォーカスがあれば Delete キーでも操作できます。"
-        }
-        Enable if live => "選択したアプリを音量管理の対象に追加し、有効にします。",
-        Enable => "選択したゲームの音量管理を有効/無効に切り替えます。",
-        AddDir => "自動検出するゲームフォルダを追加します。",
-        AddIgnore => {
-            "選んだ実行ファイルと同じ名前を除外します。一時的に下がっていた音量がすぐ戻ることがあります。"
-        }
-        AllAudio => "ゲーム以外の音声アプリも対象にします。除外設定が優先されます。",
-        AutoDirs => {
-            "対象フォルダや Steam などのゲームを自動検出します。オフからオンにすると再検索します。"
-        }
-        Ignore => {
-            "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。一時的に下がっていた音量がすぐ戻ることがあります。"
-        }
-        Unlock => "手動固定を解除し、現在の目標音量で自動計算に戻します。",
-        Slider(1) if live => "操作中も音量を反映し、選んだ再生セッションだけに固定します。",
-        Slider(1) => {
-            "操作中も音量を反映し、離すとゲームごとに保存します。キー操作はその都度保存します。"
-        }
+        Language(pref) => language_name(pref),
+        Link(link) => link.url(),
+        Reset(_) => tr(
+            "再計測ホットキーを初期値（Ctrl+Alt+F11）に戻します。",
+            "Reset the remeasure shortcut to Ctrl+Alt+F11.",
+        ),
+        Bind(_) => tr(
+            "枠を選び、設定するキーの組み合わせを押します。Backspace または Esc で解除できます。",
+            "Select the box and press a key combination. Press Backspace or Esc to clear it.",
+        ),
+        Slider(0) => tr(
+            "ゲーム音量をそろえる目標ラウドネスです。変更は自動保存されます。",
+            "Set the target loudness for games. Changes are saved automatically.",
+        ),
+        Sample => tr(
+            "サンプル音を試聴して、基準にする目標音量（LUFS）を決めます。",
+            "Play a sample to choose your target loudness in LUFS.",
+        ),
+        OpenMixer => tr(
+            "Windows の音量ミキサーを開きます。アプリごとの音量や出力先を確認できます。",
+            "Open the Windows volume mixer to check volume and output devices for each app.",
+        ),
+        InitialDuration(_) => tr(
+            "初回の自動計測と手動の再計測に使う有音時間を変更します。変更は次の計測から適用します。",
+            "Set how much audible time to use for initial measurements and remeasurement. Takes effect next time.",
+        ),
+        Guide => tr(
+            "使い方ガイドをもう一度表示します。",
+            "Show the tutorial again.",
+        ),
+        Bypass => tr(
+            "自動調整を一時停止します。一時的に下がっていた音量がすぐ戻ることがあります。もう一度押すと再開します。",
+            "Pause automatic adjustments. Temporarily lowered volumes may return immediately. Press again to resume.",
+        ),
+        Row(_) => tr(
+            "Shift / Ctrl + クリックで複数選択、Ctrl+A で全選択できます。",
+            "Shift-click or Ctrl-click to select multiple rows. Press Ctrl+A to select all.",
+        ),
+        All => tr(
+            "除外中のゲームと再生セッションの0%固定はそのままに、対象ゲームの手動固定を解除して音量を再計算します。ゲーム別の目標音量があればそちらを優先します。",
+            "Unlock and recalculate game volumes using individual targets where available. Excluded games and session locks at 0% stay unchanged.",
+        ),
+        SessionMute(true) => tr(
+            "現在はミュート解除中です。選択した再生セッションだけをミュートします。非アクティブ消音の設定は変えません。",
+            "Mute only the selected audio session. This leaves the background mute setting unchanged.",
+        ),
+        SessionMute(false) => tr(
+            "選択した出力だけミュートを解除します。非アクティブ消音は、ゲームに戻って再び離れたときに再開します。",
+            "Unmute only the selected output. Background muting resumes when you return to the game and switch away again.",
+        ),
+        Mute => tr(
+            "選択したゲームが背面にある間だけ自動ミュートする設定を切り替えます。",
+            "Mute the selected games automatically while they are in the background.",
+        ),
+        Undo => tr(
+            "自動調整や手動操作の直前の音量に、再生セッション単位で戻します。",
+            "Restore each session's volume to its level before adjustment.",
+        ),
+        Measure => tr(
+            "選択したアプリの音量を少しずつ調整しながら測り直します。完了までは記憶音量を変えません。",
+            "Measure the selected apps again while gradually adjusting volume. Saved levels stay unchanged until this finishes.",
+        ),
+        Reference if live => tr(
+            "「目標基準に設定」は、選んだ再生セッションの計測値と現在音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。",
+            "Use the session's measured loudness and current volume as the target. For multiple selections, use the focused row if eligible, or the first eligible row.",
+        ),
+        Reference => tr(
+            "「目標基準に設定」は、選んだゲームの計測値と記憶音量を使います。複数選択時は操作可能なフォーカス行を優先し、なければ操作可能な先頭の 1 件を使います。",
+            "Use the game's measured loudness and saved volume as the target. For multiple selections, use the focused row if eligible, or the first eligible row.",
+        ),
+        Check => tr("GitHub の最新版を確認します。", "Check GitHub for updates."),
+        Install => tr(
+            "更新内容を確認し、同意した場合のみ更新します。",
+            "Review the update. Installation requires your confirmation.",
+        ),
+        Tips => tr(
+            "ボタンなどにマウスを重ねたときの説明表示を ON/OFF します。",
+            "Show or hide tips when you hover over controls.",
+        ),
+        PreferMixerVolume => tr(
+            "次に開いた再生セッションの音量が100%未満なら、自動の音量調整を見送ります。手動固定、再計測、非アクティブ時の消音は使えます。",
+            "Skip automatic adjustments for new sessions below 100%. Manual locks, remeasurement and background muting still work.",
+        ),
+        HideIgnored => tr(
+            "状態が「除外」のアプリを一覧に表示しません。",
+            "Hide excluded apps from the list.",
+        ),
+        Remove => tr(
+            "選択したゲームの記憶を削除します。一覧で選択した行にフォーカスがあれば Delete キーでも操作できます。",
+            "Forget the selected games. You can also press Delete when a selected row has focus.",
+        ),
+        Enable if live => tr(
+            "選択したアプリを音量管理の対象に追加し、有効にします。",
+            "Add the selected apps and enable volume control.",
+        ),
+        Enable => tr(
+            "選択したゲームの音量管理を有効/無効に切り替えます。",
+            "Turn volume control on or off for the selected games.",
+        ),
+        AddDir => tr(
+            "自動検出するゲームフォルダを追加します。",
+            "Add a game folder for automatic detection.",
+        ),
+        AddIgnore => tr(
+            "選んだ実行ファイルと同じ名前を除外します。一時的に下がっていた音量がすぐ戻ることがあります。",
+            "Exclude matching executable names. Temporarily lowered volumes may return immediately.",
+        ),
+        AllAudio => tr(
+            "ゲーム以外の音声アプリも対象にします。除外設定が優先されます。",
+            "Adjust non-game apps too. Exclusions always take priority.",
+        ),
+        AutoDirs => tr(
+            "対象フォルダや Steam などのゲームを自動検出します。オフからオンにすると再検索します。",
+            "Detect games in your folders and libraries such as Steam. Turn this back on to scan again.",
+        ),
+        Ignore => tr(
+            "選択したアプリと同じ実行ファイル名を、パスに関係なく除外します。一時的に下がっていた音量がすぐ戻ることがあります。",
+            "Exclude this executable name in all folders. Temporarily lowered volumes may return immediately.",
+        ),
+        Unlock => tr(
+            "手動固定を解除し、現在の目標音量で自動計算に戻します。",
+            "Clear the manual lock and return to automatic adjustment using the current target.",
+        ),
+        Slider(1) if live => tr(
+            "操作中も音量を反映し、選んだ再生セッションだけに固定します。",
+            "Adjust volume as you drag and lock it for the selected sessions only.",
+        ),
+        Slider(1) => tr(
+            "操作中も音量を反映し、離すとゲームごとに保存します。キー操作はその都度保存します。",
+            "Adjust as you drag and save per game on release. Keyboard changes are saved immediately.",
+        ),
         _ => "",
     }
 }
@@ -1585,7 +1702,11 @@ fn save_error_remains_visible_until_writer_reports_recovery() {
 }
 
 fn removal_help(kind: &str, selected: Option<&str>) -> String {
-    format!("{kind}を削除：{}", selected.unwrap_or("未選択"))
+    tf!(
+        "{kind}を削除：{}",
+        "Remove {kind}: {}",
+        selected.unwrap_or(tr("未選択", "Nothing selected"))
+    )
 }
 
 fn slider_key_value(value: f64, lo: f64, hi: f64, step: f64, vk: u16) -> f64 {
@@ -1740,27 +1861,38 @@ fn arrow_range(
 
 fn hotkey_registration(spec: &str, armed: bool, registered: bool) -> &'static str {
     if spec.is_empty() || !armed {
-        "無効"
+        tr("無効", "Off")
     } else if registered {
-        "登録済み"
+        tr("登録済み", "Active")
     } else {
-        "登録失敗"
+        tr("登録失敗", "Failed")
     }
 }
 
 fn hotkey_help(spec: &str, armed: bool, registered: bool) -> String {
-    format!(
+    tf!(
         "再計測ホットキー：{}（{}）",
-        if spec.is_empty() { "なし" } else { spec },
+        "Remeasure shortcut: {} ({})",
+        if spec.is_empty() {
+            tr("なし", "None")
+        } else {
+            spec
+        },
         hotkey_registration(spec, armed, registered)
     )
 }
 
 fn invalid_hotkey_hint(spec: &str) -> &'static str {
     if spec == "F12" {
-        "F12 は予約キーです。別のキーを押してください。"
+        tr(
+            "F12 は予約キーです。別のキーを押してください。",
+            "F12 is reserved. Choose another key.",
+        )
     } else {
-        "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。"
+        tr(
+            "Ctrl・Alt・Win のいずれかと組み合わせるか、ファンクションキーを押してください。",
+            "Use Ctrl, Alt or Win with another key, or press a function key.",
+        )
     }
 }
 
@@ -1861,20 +1993,41 @@ fn update_state() -> (String, String, bool, Action) {
     let snapshot = update::status();
     let action = update_action(&snapshot);
     let (desc, name, ok) = match snapshot {
-        Idle => (version.into(), "アップデート確認".into(), true),
-        Checking => ("確認中…".into(), "アップデート確認".into(), false),
+        Store => (
+            format!("{version}  ·  {}", update::store_label()),
+            "Microsoft Store".into(),
+            false,
+        ),
+        Idle => (
+            version.into(),
+            tr("アップデート確認", "Check for updates").into(),
+            true,
+        ),
+        Checking => (
+            tr("確認中…", "Checking…").into(),
+            tr("アップデート確認", "Check for updates").into(),
+            false,
+        ),
         Current => (
-            format!("{version}  最新版です"),
-            "アップデート確認".into(),
+            tf!("{version}  最新版です", "{version}  Up to date"),
+            tr("アップデート確認", "Check for updates").into(),
             true,
         ),
         Available(v) => (
-            format!("{version} → v{v} あり"),
-            format!("v{v} へ更新"),
+            tf!("{version} → v{v} あり", "{version} → v{v} available"),
+            tf!("v{v} へ更新", "Update to v{v}"),
             true,
         ),
-        Installing => ("更新中…".into(), "アップデート確認".into(), false),
-        Error(e) => (e, "アップデート確認".into(), true),
+        Installing => (
+            tr("更新中…", "Updating…").into(),
+            tr("アップデート確認", "Check for updates").into(),
+            false,
+        ),
+        Error(e) => (
+            tf!("更新失敗：{e}", "Update failed: {e}"),
+            tr("アップデート確認", "Check for updates").into(),
+            true,
+        ),
     };
     (desc, name, ok, action)
 }
@@ -1889,23 +2042,35 @@ struct Entry {
 }
 fn measure_block<'a>(v: &'a View, path: &str, session_key: Option<&str>) -> Option<&'a str> {
     if !v.armed || v.bypass || !v.settings.level_setup_completed {
-        return Some("再計測できません（自動制御が停止中）");
+        return Some(tr(
+            "再計測できません（自動制御が停止中）",
+            "Cannot remeasure while automatic control is paused",
+        ));
     }
     if !v.healthy {
-        return Some("再計測できません（音声一覧を取得できません）");
+        return Some(tr(
+            "再計測できません（音声一覧を取得できません）",
+            "Cannot remeasure while the audio list is unavailable",
+        ));
     }
     match session_key {
         Some(key) => v.sessions.iter().find(|s| s.key == key).map_or(
-            Some("この再生セッションは終了しました"),
+            Some(tr(
+                "この再生セッションは終了しました",
+                "This audio session has ended",
+            )),
             |s| {
                 if s.identity_verified {
-                    s.remeasure_block
+                    s.remeasure_block.map(message)
                 } else {
-                    Some("読み取り専用の再生セッションです")
+                    Some(tr(
+                        "読み取り専用の再生セッションです",
+                        "This audio session is read-only",
+                    ))
                 }
             },
         ),
-        None => v.game_remeasure_block.get(path).copied(),
+        None => v.game_remeasure_block.get(path).copied().map(message),
     }
 }
 
@@ -2048,9 +2213,15 @@ fn selection_target_state<'a>(
 
 fn selection_help(selected: usize, focused_selected: Option<bool>) -> String {
     match focused_selected {
-        Some(true) => format!("フォーカス行：選択済み（{selected} 件選択中）"),
-        Some(false) => format!("フォーカス行：未選択（{selected} 件選択中）"),
-        None => format!("{selected} 件選択中"),
+        Some(true) => tf!(
+            "フォーカス行：選択済み（{selected} 件選択中）",
+            "Focused row selected ({selected} selected)"
+        ),
+        Some(false) => tf!(
+            "フォーカス行：未選択（{selected} 件選択中）",
+            "Focused row unselected ({selected} selected)"
+        ),
+        None => tf!("{selected} 件選択中", "{selected} selected"),
     }
 }
 
@@ -2104,20 +2275,25 @@ fn removal_question(rows: &[&Entry]) -> String {
                 })
                 .unwrap_or_default();
             if name.is_empty() {
-                format!("・{}", local_target_path(&row.path))
+                tf!("・{}", "• {}", local_target_path(&row.path))
             } else {
-                format!("・{name}\n    {}", local_target_path(&row.path))
+                tf!(
+                    "・{name}\n    {}",
+                    "• {name}\n    {}",
+                    local_target_path(&row.path)
+                )
             }
         })
         .collect::<Vec<_>>()
         .join("\n");
     let extra = if rows.len() > 4 {
-        format!("\nほか {} 件", rows.len() - 4)
+        tf!("\nほか {} 件", "\nAnd {} more", rows.len() - 4)
     } else {
         String::new()
     };
-    format!(
+    tf!(
         "選択した {} 件のゲームの記憶音量と設定を削除しますか？\n\n{names}{extra}",
+        "Delete saved volumes and settings for the selected games ({})?\n\n{names}{extra}",
         rows.len()
     )
 }
@@ -2128,9 +2304,9 @@ fn selection_label(selected: &[String], displayed: &[(usize, String)]) -> Option
         .filter(|key| painted_index(displayed, key).is_none())
         .count();
     if unseen > 0 {
-        Some(format!("画面外 {unseen}件"))
+        Some(tf!("画面外 {unseen}件", "{unseen} offscreen"))
     } else if selected.len() > 1 {
-        Some(format!("{} 件選択中", selected.len()))
+        Some(tf!("{} 件選択中", "{} selected", selected.len()))
     } else {
         None
     }
@@ -2171,9 +2347,9 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
         let measurement_applies =
             session.is_none_or(|s| v.measurement_session_keys.get(&p) == Some(&s.key));
         let mode = if !actionable {
-            "読み取り専用".into()
+            tr("読み取り専用", "Read-only").into()
         } else if ignored {
-            "除外".into()
+            tr("除外", "Excluded").into()
         } else if let Some(m) = v
             .overlay
             .as_ref()
@@ -2185,24 +2361,24 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
                 format!(
                     "{} {}",
                     if m.remeasuring {
-                        "再計測中"
+                        tr("再計測中", "Remeasuring")
                     } else {
-                        "計測中"
+                        tr("計測中", "Measuring")
                     },
                     measurement_progress(m)
                 )
             }
         } else if reason.starts_with("再計測待ち") || reason.starts_with("再計測一時停止")
         {
-            reason.clone()
+            message(&reason).into()
         } else if let Some(n) = v.progress.get(&p).filter(|_| measurement_applies) {
             if *n == 0 {
-                "音声待ち".into()
+                tr("音声待ち", "Waiting for audio").into()
             } else {
                 let phase = if reason == "再計測中" {
-                    "再計測中"
+                    tr("再計測中", "Remeasuring")
                 } else {
-                    "計測中"
+                    tr("計測中", "Measuring")
                 };
                 if let Some(total) = v.calibration_total.get(&p) {
                     format!("{phase} {}", audible_progress(*n, *total))
@@ -2211,20 +2387,21 @@ fn entries(v: &View, tab: usize) -> Vec<Entry> {
                 }
             }
         } else if session.is_some_and(|s| s.muted) {
-            "ミュート".into()
+            tr("ミュート", "Muted").into()
         } else if !enabled {
-            "対象外".into()
+            tr("対象外", "Unmanaged").into()
         } else if session.is_some_and(|s| s.session_fixed) {
-            "個別固定".into()
+            tr("個別固定", "Session lock").into()
         } else if g.is_some_and(|g| g.manual_volume.is_some()) {
-            "手動固定".into()
+            tr("手動固定", "Manual lock").into()
         } else if session.is_some_and(|s| s.mixer_priority) {
-            "ミキサー優先".into()
+            tr("ミキサー優先", "Mixer priority").into()
         } else if vol.is_some() {
-            "自動固定".into()
+            tr("自動固定", "Auto lock").into()
         } else {
-            "待機中".into()
+            tr("待機中", "Waiting").into()
         };
+        let reason = message(&reason).to_owned();
         let cells = if let Some(s) = session {
             vec![
                 name,
@@ -2340,7 +2517,10 @@ fn plan_hotkey_change(
         return Ok(Some(false));
     }
     let Some((mods, vk)) = shortcut(candidate) else {
-        return Err("このキーの組み合わせは使用できません。元の設定を保持しました。");
+        return Err(tr(
+            "このキーの組み合わせは使用できません。元の設定を保持しました。",
+            "This shortcut is unavailable. Your previous setting was kept.",
+        ));
     };
     if !armed || (registered && shortcut(old) == Some((mods, vk))) {
         return Ok(None);
@@ -2348,7 +2528,10 @@ fn plan_hotkey_change(
     if try_register(mods, vk) {
         Ok(Some(true))
     } else {
-        Err("ホットキーを登録できませんでした。元の設定を保持しました。")
+        Err(tr(
+            "ホットキーを登録できませんでした。元の設定を保持しました。",
+            "Could not register this shortcut. Your previous setting was kept.",
+        ))
     }
 }
 
@@ -2542,7 +2725,7 @@ impl Ui {
                 STATUS_X,
                 comp::DOCK_Y,
                 w - STATUS_X - EDGE,
-                "オーディオセッションを確認中…",
+                tr("オーディオセッションを確認中…", "Checking audio sessions…"),
                 dim,
             );
             return;
@@ -2563,25 +2746,32 @@ impl Ui {
         };
         let target = slider_value(0, cfg.target_lufs);
         let (status, color) = if !armed {
-            ("プレビュー".into(), t.warning)
+            (tr("プレビュー", "Preview").into(), t.warning)
         } else if !v.healthy {
-            ("音声接続を確認中".into(), t.warning)
+            (tr("音声接続を確認中", "Checking audio").into(), t.warning)
         } else if !cfg.level_setup_completed {
-            ("初期音量設定待ち".into(), t.warning)
+            (
+                tr("初期音量設定待ち", "Set a target first").into(),
+                t.warning,
+            )
         } else if v.bypass {
             (
-                "バイパス中".into(),
+                tr("バイパス中", "Bypassed").into(),
                 Surface {
                     foreground: t.muted,
                     ..t.well()
                 },
             )
         } else if !v.progress.is_empty() {
-            (format!("計測中  {} 件", v.progress.len()), t.info)
+            (
+                tf!("計測中  {} 件", "Measuring  {}", v.progress.len()),
+                t.info,
+            )
         } else {
             (
-                format!(
+                tf!(
                     "稼働中  ·  対象 {} 件",
+                    "Active  ·  {} managed",
                     v.sessions.iter().filter(|s| s.enabled).count()
                 ),
                 t.success,
@@ -2598,12 +2788,19 @@ impl Ui {
             &format!("●  {status}"),
             color,
         );
-        d.btn(x, comp::DOCK_Y, SAMPLE_WIDTH, "初期音量設定", Sample, true);
+        d.btn(
+            x,
+            comp::DOCK_Y,
+            SAMPLE_WIDTH,
+            tr("初期音量設定", "Set level"),
+            Sample,
+            true,
+        );
         d.check(
             tips_x,
             comp::DOCK_Y,
             TIPS_WIDTH,
-            "ヒント表示",
+            tr("ヒント表示", "Tooltips"),
             Tips,
             cfg.show_tooltips,
             true,
@@ -2612,7 +2809,7 @@ impl Ui {
             guide_x,
             comp::DOCK_Y,
             GUIDE_WIDTH,
-            "チュートリアル",
+            tr("チュートリアル", "Tutorial"),
             Guide,
             true,
         );
@@ -2621,9 +2818,9 @@ impl Ui {
             comp::DOCK_Y,
             BYPASS_WIDTH,
             if v.bypass {
-                "バイパス  ON"
+                tr("バイパス  ON", "Bypass  ON")
             } else {
-                "バイパス  OFF"
+                tr("バイパス  OFF", "Bypass  OFF")
             },
             Bypass,
             armed,
@@ -2640,7 +2837,7 @@ impl Ui {
         );
         c.label(
             c.area(CONTENT, SETTINGS_HEADER, 96, CONTROL),
-            "基本設定",
+            tr("基本設定", "Settings"),
             fg,
             true,
             false,
@@ -2666,7 +2863,8 @@ impl Ui {
             None
         };
         let save_error = self.view.as_ref().and_then(|v| v.save_error.as_deref());
-        let save_notice = save_error.map(|e| format!("設定を保存できません: {e}"));
+        let save_notice =
+            save_error.map(|e| tf!("設定を保存できません: {e}", "Cannot save settings: {e}"));
         let (notice, highlighted) = display_notice(
             &self.notice,
             self.recovery_notice.as_deref(),
@@ -2690,7 +2888,13 @@ impl Ui {
             false,
         );
         d.btn(w - 184, SETTINGS_HEADER, 152, &lbl, action, can);
-        d.text(CONTENT, TARGET_Y, 160, "目標音量 (LUFS)", fg);
+        d.text(
+            CONTENT,
+            TARGET_Y,
+            160,
+            tr("目標音量 (LUFS)", "Target (LUFS)"),
+            fg,
+        );
         d.text(
             k - 120,
             TARGET_Y,
@@ -2700,7 +2904,13 @@ impl Ui {
         );
         d.slider(CONTENT, SLIDER_Y, slider_width, 0, target, true);
         let y = TARGET_Y + sp::L;
-        d.text(k, y, HOTKEY_LABEL, "再計測ホットキー", fg);
+        d.text(
+            k,
+            y,
+            HOTKEY_LABEL,
+            tr("再計測ホットキー", "Remeasure key"),
+            fg,
+        );
         let active = self.capture.is_some();
         let input_x = k + HOTKEY_LABEL + sp::XS;
         let input = c.area(input_x, y, HOTKEY_INPUT, CONTROL);
@@ -2718,9 +2928,9 @@ impl Ui {
             y,
             HOTKEY_INPUT - 2 * comp::INPUT_PADDING,
             if active {
-                "キーを押してください"
+                tr("キーを押してください", "Press keys")
             } else if self.spec.is_empty() {
-                "なし"
+                tr("なし", "None")
             } else {
                 &self.spec
             },
@@ -2729,7 +2939,7 @@ impl Ui {
         d.hits.push((input, Bind(0)));
         d.btn(k + HOTKEY_RESET, y, CONTROL, "↺", Reset(0), true);
         let (state, col) = if active {
-            ("入力中", t.info.foreground)
+            (tr("入力中", "Editing"), t.info.foreground)
         } else {
             let col = if self.spec.is_empty() || !armed {
                 dim
@@ -2757,14 +2967,20 @@ impl Ui {
             CONTENT,
             SETTINGS_OPTIONS_Y,
             164,
-            "ミキサー設定を優先",
+            tr("ミキサー設定を優先", "Prefer mixer levels"),
             PreferMixerVolume,
             cfg.prefer_existing_mixer_volume,
             true,
         );
         let duration_y = SETTINGS_OPTIONS_Y;
         let count = cfg.initial_sample_count;
-        d.text(204, duration_y, 120, "計測時間（有音）", fg);
+        d.text(
+            204,
+            duration_y,
+            120,
+            tr("計測時間（有音）", "Audible time"),
+            fg,
+        );
         d.btn(
             328,
             duration_y,
@@ -2789,7 +3005,10 @@ impl Ui {
                 w - 2 * CONTENT,
                 ty::CAPTION_1.line + sp::XS,
             ),
-            "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
+            tr(
+                "変更は自動保存  ·  Backspace / Esc で再計測キー解除  ·  F1 キー操作",
+                "Autosave on  ·  Backspace / Esc clears the shortcut  ·  F1 for keyboard help",
+            ),
             t.muted,
             c.caption,
             false,
@@ -2800,7 +3019,7 @@ impl Ui {
             232,
             self.autostart
                 .unavailable_label()
-                .unwrap_or("Windows 起動時に自動起動"),
+                .unwrap_or(tr("Windows 起動時に自動起動", "Start with Windows")),
             Startup,
             self.autostart.checked(),
             armed && self.autostart.editable(),
@@ -2809,9 +3028,51 @@ impl Ui {
             w - 232,
             SETTINGS_OPTIONS_Y,
             200,
-            "全ゲームへ適用（固定解除）",
+            tr("全ゲームへ適用（固定解除）", "Unlock & adjust all games"),
             All,
             armed,
+        );
+        d.text(CONTENT, LANGUAGE_Y, 80, tr("表示言語", "Language"), fg);
+        let mut x = CONTENT + 84;
+        for (pref, width) in [
+            (LanguagePreference::Auto, 144),
+            (LanguagePreference::Ja, 74),
+            (LanguagePreference::En, 84),
+        ] {
+            let a = Language(pref);
+            let r = c.area(x, LANGUAGE_Y, width, CONTROL);
+            let hover = d.hover == Some(a);
+            c.button(
+                r,
+                language_name(pref),
+                t.button(
+                    Button::Toggle(cfg.language == pref),
+                    true,
+                    hover,
+                    hover && d.pressed == Some(a),
+                ),
+            );
+            d.hits.push((r, a));
+            x += width + sp::XS;
+        }
+        d.btn(
+            w - CONTENT - 472,
+            LANGUAGE_Y,
+            320,
+            tr(
+                "開発を応援する（Ko-fi・任意 / 特典なし）",
+                "Support on Ko-fi (voluntary, no extra features)",
+            ),
+            Link(WebLink::Support),
+            true,
+        );
+        d.btn(
+            w - CONTENT - 148,
+            LANGUAGE_Y,
+            148,
+            tr("プライバシーポリシー", "Privacy Policy"),
+            Link(WebLink::Privacy),
+            true,
         );
         c.dock(TAB_TOP - comp::DOCK_Y, comp::DOCK_HEIGHT);
         let mut tab_x = EDGE + comp::TAB_INSET;
@@ -2844,7 +3105,7 @@ impl Ui {
             w - EDGE - 224,
             TAB_TOP,
             224,
-            "Windowsの音量ミキサーを開く",
+            tr("Windowsの音量ミキサーを開く", "Open Windows volume mixer"),
             OpenMixer,
             true,
         );
@@ -2861,7 +3122,7 @@ impl Ui {
                 SCOPE_X,
                 h - RULE_BUTTON_BOTTOM,
                 SCOPE_WIDTH,
-                SCOPE_LABEL,
+                scope_label(),
                 AllAudio,
                 cfg.apply_to_all_audio_apps,
                 true,
@@ -2883,9 +3144,15 @@ impl Ui {
                     RULE_HEADER,
                     if i == 0 { 184 } else { b - 2 * sp::S },
                     if i == 0 {
-                        "自動検出するゲームフォルダ"
+                        tr(
+                            "自動検出するゲームフォルダ",
+                            "Game folders for auto-detection",
+                        )
                     } else {
-                        "除外ルール（実行ファイル名またはフルパス）"
+                        tr(
+                            "除外ルール（実行ファイル名またはフルパス）",
+                            "Exclusions (file name or full path)",
+                        )
                     },
                     fg,
                 );
@@ -2920,9 +3187,9 @@ impl Ui {
                     h - RULE_BUTTON_BOTTOM,
                     ADD_RULE_WIDTH,
                     if i == 0 {
-                        "フォルダ追加"
+                        tr("フォルダ追加", "Add folder")
                     } else {
-                        "除外追加"
+                        tr("除外追加", "Exclude file")
                     },
                     if i == 0 { AddDir } else { AddIgnore },
                     true,
@@ -2931,7 +3198,7 @@ impl Ui {
                     x + ADD_RULE_WIDTH + ACTION_GAP,
                     h - RULE_BUTTON_BOTTOM,
                     60,
-                    "削除",
+                    tr("削除", "Delete"),
                     if i == 0 { DelDir } else { DelIgnore },
                     visible_rule_selection(
                         self.rule[i].as_deref(),
@@ -2945,7 +3212,7 @@ impl Ui {
                         x + 200,
                         RULE_HEADER,
                         b - 200,
-                        "自動検出を有効",
+                        tr("自動検出を有効", "Auto-detect"),
                         AutoDirs,
                         cfg.auto_detect_dirs,
                         true,
@@ -2956,24 +3223,24 @@ impl Ui {
             let live = self.tab == 0;
             let cols: &[(&str, i32)] = if live {
                 &[
-                    ("アプリ名", 150),
-                    ("状態", 145),
-                    ("現在音量", 70),
-                    ("記憶音量", 70),
-                    ("計測 LUFS", 82),
-                    ("調整理由", 185),
-                    ("出力デバイス", 152),
+                    (tr("アプリ名", "App"), 150),
+                    (tr("状態", "Status"), 145),
+                    (tr("現在音量", "Current"), 70),
+                    (tr("記憶音量", "Saved"), 70),
+                    (tr("計測 LUFS", "LUFS"), 82),
+                    (tr("調整理由", "Reason"), 185),
+                    (tr("出力デバイス", "Output device"), 152),
                 ]
             } else {
                 &[
-                    ("ゲーム名", 145),
-                    ("有効", 45),
-                    ("記憶音量", 70),
-                    ("計測 LUFS", 82),
-                    ("状態", 105),
-                    ("調整理由", 185),
-                    ("非アクティブ消音", 111),
-                    ("最終検出", 128),
+                    (tr("ゲーム名", "Game"), 145),
+                    (tr("有効", "On"), 45),
+                    (tr("記憶音量", "Saved"), 70),
+                    (tr("計測 LUFS", "LUFS"), 82),
+                    (tr("状態", "Status"), 105),
+                    (tr("調整理由", "Reason"), 185),
+                    (tr("非アクティブ消音", "Auto-mute"), 111),
+                    (tr("最終検出", "Last seen"), 128),
                 ]
             };
             let total: i32 = cols.iter().map(|(_, n)| n).sum();
@@ -3039,19 +3306,41 @@ impl Ui {
             if data.is_empty() {
                 let (message, next) = if live {
                     if !v.healthy {
-                        ("Windows の音声接続を確認しています。", None)
+                        (
+                            tr(
+                                "Windows の音声接続を確認しています。",
+                                "Checking Windows audio connections.",
+                            ),
+                            None,
+                        )
                     } else if cfg.hide_ignored && !v.sessions.is_empty() {
                         (
-                            "表示できる音声アプリはありません。",
-                            Some((152, "除外も表示", ShowExcluded)),
+                            tr(
+                                "表示できる音声アプリはありません。",
+                                "No audio apps to show.",
+                            ),
+                            Some((152, tr("除外も表示", "Show excluded"), ShowExcluded)),
                         )
                     } else {
-                        ("ゲームやアプリで音を再生すると、ここに表示されます。", None)
+                        (
+                            tr(
+                                "ゲームやアプリで音を再生すると、ここに表示されます。",
+                                "Play audio in a game or app to see it here.",
+                            ),
+                            None,
+                        )
                     }
                 } else {
                     (
-                        "音量を記憶したゲームはまだありません。音声アプリから対象に追加できます。",
-                        Some((200, "起動中の音声アプリへ", JumpToLive)),
+                        tr(
+                            "音量を記憶したゲームはまだありません。音声アプリから対象に追加できます。",
+                            "No saved games yet. Add a game from Audio apps.",
+                        ),
+                        Some((
+                            200,
+                            tr("起動中の音声アプリへ", "Go to audio apps"),
+                            JumpToLive,
+                        )),
                     )
                 };
                 let area = c.area(EDGE, FIRST, b, ROW);
@@ -3098,37 +3387,37 @@ impl Ui {
                 selection.contains(row.key.as_str()) && row.actionable && !row.path.is_empty()
             });
             let enable_label = if !ok {
-                "有効/無効"
+                tr("有効/無効", "Toggle")
             } else if selection_target_state(v, self.tab == 0, Enable, selected.clone())
                 == Some(true)
             {
-                "有効にする"
+                tr("有効にする", "Enable")
             } else {
-                "無効にする"
+                tr("無効にする", "Disable")
             };
             let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
             let mute_label = if !ok || mute_rows.clone().next().is_none() {
-                "非アクティブ消音"
+                tr("非アクティブ消音", "Auto-mute")
             } else if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
-                "非アクティブ消音 ON"
+                tr("非アクティブ消音 ON", "Auto-mute ON")
             } else {
-                "非アクティブ消音 OFF"
+                tr("非アクティブ消音 OFF", "Auto-mute OFF")
             };
             let actions: &[(&str, Action, i32)] = if live {
                 &[
-                    ("再計測", Measure, MEASURE_WIDTH),
-                    ("対象に追加", Enable, ADD_WIDTH),
-                    ("除外", Ignore, IGNORE_WIDTH),
+                    (tr("再計測", "Remeasure"), Measure, MEASURE_WIDTH),
+                    (tr("対象に追加", "Add app"), Enable, ADD_WIDTH),
+                    (tr("除外", "Exclude"), Ignore, IGNORE_WIDTH),
                     (mute_label, Mute, MUTE_WIDTH),
-                    (REFERENCE_LABEL, Reference, 120),
+                    (reference_label(), Reference, 120),
                 ]
             } else {
                 &[
                     (enable_label, Enable, 96),
-                    ("再計測", Measure, MEASURE_WIDTH),
-                    ("固定解除", Unlock, 104),
+                    (tr("再計測", "Remeasure"), Measure, MEASURE_WIDTH),
+                    (tr("固定解除", "Unlock"), Unlock, 104),
                     (mute_label, Mute, MUTE_WIDTH),
-                    (REFERENCE_LABEL, Reference, 120),
+                    (reference_label(), Reference, 120),
                 ]
             };
             for &(s, a, b) in actions {
@@ -3147,13 +3436,20 @@ impl Ui {
                     w - 256,
                     h - ACTION_BOTTOM,
                     116,
-                    "除外を非表示",
+                    tr("除外を非表示", "Hide excluded"),
                     HideIgnored,
                     cfg.hide_ignored,
                     true,
                 )
             } else {
-                d.btn(w - EDGE - 64, h - ACTION_BOTTOM, 64, "削除", Remove, ok);
+                d.btn(
+                    w - EDGE - 64,
+                    h - ACTION_BOTTOM,
+                    64,
+                    tr("削除", "Delete"),
+                    Remove,
+                    ok,
+                );
             }
             if let Some(label) = selection_label(&self.selected, &self.displayed_rows) {
                 d.text(
@@ -3168,10 +3464,10 @@ impl Ui {
                 let session = mute_session(v, self.tab, &self.selected);
                 let target = !session.is_some_and(|s| s.muted);
                 let label = match session {
-                    Some(s) if s.auto_muted => "一時ミュート解除",
-                    Some(s) if s.muted => "ミュート解除",
-                    Some(_) => "ミュートする",
-                    None => "ミュート",
+                    Some(s) if s.auto_muted => tr("一時ミュート解除", "Unmute for now"),
+                    Some(s) if s.muted => tr("ミュート解除", "Unmute"),
+                    Some(_) => tr("ミュートする", "Mute"),
+                    None => tr("ミュート", "Mute"),
                 };
                 d.btn(
                     EDGE,
@@ -3185,7 +3481,13 @@ impl Ui {
             } else {
                 0
             };
-            d.text(EDGE + offset, h - VOLUME_BOTTOM, 72, "手動音量", fg);
+            d.text(
+                EDGE + offset,
+                h - VOLUME_BOTTOM,
+                72,
+                tr("手動音量", "Volume"),
+                fg,
+            );
             let current = slider_value(1, f64::from(self.current)) as i32;
             let can_set = ok
                 && (!live || v.healthy)
@@ -3209,7 +3511,7 @@ impl Ui {
                 undo_x,
                 h - VOLUME_BOTTOM,
                 108,
-                "音量を戻す",
+                tr("音量を戻す", "Restore"),
                 Undo,
                 ok && data
                     .iter()
@@ -3479,12 +3781,13 @@ impl Ui {
             self.preview_sent = None;
             self.volume_drag = None;
             let scope = if self.tab == 0 {
-                "セッションに固定"
+                tr("セッションに固定", "session lock")
             } else {
-                "ゲームに保存"
+                tr("ゲームに保存", "saved per game")
             };
-            self.notice = format!(
+            self.notice = tf!(
                 "手動音量 {value}% ・ {scope}（選択 {} 件中 {count} 件）",
+                "Volume {value}% · {scope} ({count} of {} selected)",
                 self.selected.len()
             );
         } else {
@@ -3546,6 +3849,8 @@ impl Ui {
                 | Action::Remove
                 | Action::Startup
                 | Action::OpenMixer
+                | Action::Language(_)
+                | Action::Link(_)
                 | Action::Tips
                 | Action::PreferMixerVolume
                 | Action::InitialDuration(_)
@@ -3598,7 +3903,9 @@ impl Ui {
             }),
             Action::AllAudio => Some(SettingPress::Toggle(cfg.apply_to_all_audio_apps)),
             Action::AutoDirs => Some(SettingPress::Toggle(cfg.auto_detect_dirs)),
-            Action::OpenMixer => Some(SettingPress::Request),
+            Action::OpenMixer | Action::Language(_) | Action::Link(_) => {
+                Some(SettingPress::Request)
+            }
             Action::HideIgnored | Action::ShowExcluded => {
                 Some(SettingPress::Toggle(cfg.hide_ignored))
             }
@@ -4065,31 +4372,37 @@ impl Ui {
             .and_then(|v| {
                 let a = self.visible_focus()?;
                 let cfg = &v.settings;
-                let on = |b| if b { "オン" } else { "オフ" };
+                let on = |b| {
+                    if b {
+                        tr("オン", "On")
+                    } else {
+                        tr("オフ", "Off")
+                    }
+                };
                 Some(match a {
                     Row(i) => {
                         let rows = entries(v, self.tab);
                         let row = &rows[rendered_row(&self.displayed_rows, &rows, i)?];
                         let headers: &[&str] = if self.tab == 0 {
                             &[
-                                "アプリ名",
-                                "状態",
-                                "現在音量",
-                                "記憶音量",
-                                "計測 LUFS",
-                                "調整理由",
-                                "出力デバイス",
+                                tr("アプリ名", "App"),
+                                tr("状態", "Status"),
+                                tr("現在音量", "Current"),
+                                tr("記憶音量", "Saved"),
+                                tr("計測 LUFS", "LUFS"),
+                                tr("調整理由", "Reason"),
+                                tr("出力デバイス", "Output device"),
                             ]
                         } else {
                             &[
-                                "ゲーム名",
-                                "有効",
-                                "記憶音量",
-                                "計測 LUFS",
-                                "状態",
-                                "調整理由",
-                                "非アクティブ消音",
-                                "最終検出",
+                                tr("ゲーム名", "Game"),
+                                tr("有効", "On"),
+                                tr("記憶音量", "Saved"),
+                                tr("計測 LUFS", "LUFS"),
+                                tr("状態", "Status"),
+                                tr("調整理由", "Reason"),
+                                tr("非アクティブ消音", "Auto-mute"),
+                                tr("最終検出", "Last seen"),
                             ]
                         };
                         std::iter::once(selection_help(
@@ -4102,8 +4415,9 @@ impl Ui {
                                 .zip(&row.cells)
                                 .map(|(label, value)| format!("{label}：{value}")),
                         )
-                        .chain(std::iter::once(format!(
+                        .chain(std::iter::once(tf!(
                             "実行ファイル：{}",
+                            "Executable: {}",
                             local_target_path(&row.path)
                         )))
                         .collect::<Vec<_>>()
@@ -4115,13 +4429,25 @@ impl Ui {
                         let selected = rows.iter().filter(|row| self.selected.contains(&row.key));
                         let (count, total) = selection_eligibility(v, live, a, selected.clone());
                         let label = match (a, selection_target_state(v, live, a, selected)) {
-                            (Enable, Some(true)) => "音量管理を有効にする",
-                            (Enable, Some(false)) => "音量管理を無効にする",
-                            (Mute, Some(true)) => "非アクティブ消音を ON にする",
-                            (Mute, Some(false)) => "非アクティブ消音を OFF にする",
-                            _ => "操作できる項目がありません",
+                            (Enable, Some(true)) => {
+                                tr("音量管理を有効にする", "Enable volume control")
+                            }
+                            (Enable, Some(false)) => {
+                                tr("音量管理を無効にする", "Disable volume control")
+                            }
+                            (Mute, Some(true)) => {
+                                tr("非アクティブ消音を ON にする", "Turn on background muting")
+                            }
+                            (Mute, Some(false)) => tr(
+                                "非アクティブ消音を OFF にする",
+                                "Turn off background muting",
+                            ),
+                            _ => tr("操作できる項目がありません", "No actions available"),
                         };
-                        format!("{label}（{total} 件選択中、{count} 件が対象）")
+                        tf!(
+                            "{label}（{total} 件選択中、{count} 件が対象）",
+                            "{label} ({count} eligible out of {total} selected)"
+                        )
                     }
                     Rule(group, i) => self
                         .current_painted_rule(
@@ -4134,66 +4460,97 @@ impl Ui {
                             },
                         )?
                         .clone(),
-                    Slider(0) => format!(
+                    Slider(0) => tf!(
                         "目標音量：{:.1} LUFS",
+                        "Target: {:.1} LUFS",
                         self.slider_display.value(cfg.target_lufs)
                     ),
-                    Slider(_) => format!(
+                    Slider(_) => tf!(
                         "手動音量：{}%\n{}\n矢印で1%、PageUp / PageDown で10%ずつ調整します。",
+                        "Volume: {}%\n{}\nUse arrows for 1% steps or Page Up / Page Down for 10%.",
                         self.current,
                         tip(a, self.tab == 0)
                     ),
                     Bind(_) => hotkey_help(&self.spec, v.armed, self.key_registered),
-                    Tips => format!("ヒント表示：{}", on(cfg.show_tooltips)),
+                    Tips => tf!("ヒント表示：{}", "Tooltips: {}", on(cfg.show_tooltips)),
                     Startup => self
                         .autostart
                         .unavailable_label()
                         .map(str::to_owned)
                         .unwrap_or_else(|| {
-                            format!("Windows 起動時に自動起動：{}", on(self.autostart.checked()))
+                            tf!(
+                                "Windows 起動時に自動起動：{}",
+                                "Start with Windows: {}",
+                                on(self.autostart.checked())
+                            )
                         }),
-                    PreferMixerVolume => format!(
+                    PreferMixerVolume => tf!(
                         "ミキサー設定を優先：{}",
+                        "Prefer mixer levels: {}",
                         on(cfg.prefer_existing_mixer_volume)
                     ),
-                    InitialDuration(increase) => format!(
+                    InitialDuration(increase) => tf!(
                         "計測の有音時間：{}。{}",
+                        "Audible time: {}. {}",
                         initial_duration_text(cfg.initial_sample_count),
                         if increase {
-                            "延ばす"
+                            tr("延ばす", "Increase")
                         } else {
-                            "短くする"
+                            tr("短くする", "Decrease")
                         }
                     ),
-                    HideIgnored => format!("除外を非表示：{}", on(cfg.hide_ignored)),
-                    AllAudio => format!("{SCOPE_LABEL}：{}", on(cfg.apply_to_all_audio_apps)),
-                    AutoDirs => format!("対象フォルダの自動検出：{}", on(cfg.auto_detect_dirs)),
-                    Bypass => format!("バイパス：{}", on(v.bypass)),
+                    HideIgnored => tf!(
+                        "除外を非表示：{}",
+                        "Hide excluded: {}",
+                        on(cfg.hide_ignored)
+                    ),
+                    AllAudio => tf!(
+                        "{}：{}",
+                        "{}: {}",
+                        scope_label(),
+                        on(cfg.apply_to_all_audio_apps)
+                    ),
+                    AutoDirs => tf!(
+                        "対象フォルダの自動検出：{}",
+                        "Auto-detect game folders: {}",
+                        on(cfg.auto_detect_dirs)
+                    ),
+                    Bypass => tf!("バイパス：{}", "Bypass: {}", on(v.bypass)),
                     Tab(i) => [
-                        "起動中の音声アプリ",
-                        "記憶済みゲーム一覧",
-                        "対象フォルダ・除外設定",
+                        tr("起動中の音声アプリ", "Audio apps"),
+                        tr("記憶済みゲーム一覧", "Saved games"),
+                        tr("対象フォルダ・除外設定", "Folders & exclusions"),
                     ]
                     .get(i)?
                     .to_string(),
-                    DelDir => removal_help("対象フォルダ", self.rule[0].as_deref()),
-                    DelIgnore => removal_help("除外ルール", self.rule[1].as_deref()),
+                    DelDir => {
+                        removal_help(tr("対象フォルダ", "game folder"), self.rule[0].as_deref())
+                    }
+                    DelIgnore => {
+                        removal_help(tr("除外ルール", "exclusion"), self.rule[1].as_deref())
+                    }
                     _ => tip(a, self.tab == 0).into(),
                 })
             })
             .filter(|s| !s.is_empty());
-        let help = "Tab / Shift+Tab：移動\n矢印：タブ・一覧・スライダーを操作\nEnter / Space：実行・選択\nShift+F10：ゲーム一覧のメニュー";
+        let help = tr(
+            "Tab / Shift+Tab：移動\n矢印：タブ・一覧・スライダーを操作\nEnter / Space：実行・選択\nShift+F10：ゲーム一覧のメニュー",
+            "Tab / Shift+Tab: Move focus\nArrows: Navigate tabs and lists or adjust sliders\nEnter / Space: Activate or select\nShift+F10: Open the game menu",
+        );
         let mut help = detail.map_or_else(|| help.to_string(), |d| format!("{d}\n\n{help}"));
         if let Some(error) = self.view.as_ref().and_then(|v| v.save_error.as_deref()) {
-            help.push_str("\n\n設定を保存できません：");
+            help.push_str(tr(
+                "\n\n設定を保存できません：",
+                "\n\nCould not save settings: ",
+            ));
             help.push_str(error);
             if !self.notice.is_empty() {
-                help.push_str("\n\n現在の通知：");
+                help.push_str(tr("\n\n現在の通知：", "\n\nNotification: "));
                 help.push_str(&self.notice);
             }
         }
         if let Some(recovery) = &self.recovery_notice {
-            help.push_str("\n\n更新からの復旧：");
+            help.push_str(tr("\n\n更新からの復旧：", "\n\nUpdate recovery: "));
             help.push_str(recovery);
         }
         help
@@ -4339,7 +4696,10 @@ impl Ui {
             self.notice = self
                 .autostart
                 .unavailable_label()
-                .unwrap_or("自動起動の登録状態が変わりました。")
+                .unwrap_or(tr(
+                    "自動起動の登録状態が変わりました。",
+                    "Windows startup settings have changed.",
+                ))
                 .into();
             self.invalidate();
             return false;
@@ -4372,19 +4732,20 @@ impl Ui {
             return true;
         }
         let change = if change != ExclusionChange::AddName {
-            "除外ルールを解除します"
+            tr("除外ルールを解除します", "remove the exclusion for")
         } else {
-            "除外します"
+            tr("除外します", "exclude")
         };
-        let question = format!(
+        let question = tf!(
             "同じ実行ファイル名のため、選択していない以下のパスも{change}。\n\n{}\n\n続けますか？",
+            "This will also {change} the following unselected paths because they share the same executable name.\n\n{}\n\nContinue?",
             affected.join("\n")
         );
         unsafe {
             MessageBoxW(
                 self.hwnd,
                 wide(&question).as_ptr(),
-                wide("実行ファイル名による除外").as_ptr(),
+                wide(tr("実行ファイル名による除外", "Exclusions by file name")).as_ptr(),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             ) == IDYES
         }
@@ -4407,7 +4768,7 @@ impl Ui {
                 if self.tray {
                     ShowWindow(self.hwnd, SW_HIDE);
                 } else {
-                    self.notice = "通知領域に登録できないため、最小化して動作を続けます。タスクバーから設定を開けます。".into();
+                    self.notice = tr("通知領域に登録できないため、最小化して動作を続けます。タスクバーから設定を開けます。", "Could not add the tray icon. Open settings from the taskbar.").into();
                     self.invalidate();
                     ShowWindow(self.hwnd, SW_MINIMIZE);
                 }
@@ -4425,6 +4786,25 @@ impl Ui {
                 }
             }
             OpenMixer => OPEN_MIXER.set(Some(self.hwnd)),
+            Link(link) => OPEN_LINK.set(Some((self.hwnd, link))),
+            Language(pref) => {
+                crate::i18n::apply(pref);
+                self.notice.clear();
+                self.tip_visible = false;
+                self.painted_rows_cache = [None, None];
+                if let Some(view) = &mut self.view {
+                    view.settings.language = pref;
+                }
+                self.send(Command::SetLanguage(pref));
+                if self.tray {
+                    let mut icon = self.tray_data();
+                    icon.uFlags = NIF_TIP;
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &icon);
+                    }
+                }
+                self.invalidate();
+            }
             Tips => self.send(Command::ToggleTooltips),
             PreferMixerVolume => self.send(Command::TogglePreferMixerVolume),
             InitialDuration(increase) => self.send(Command::StepInitialSampleCount(increase)),
@@ -4626,7 +5006,11 @@ impl Ui {
                                     .get(&row.path)
                                     .is_some_and(|game| game.measured_lufs.is_none())
                             {
-                                self.notice = "先にゲーム音を計測してください".into();
+                                self.notice = tr(
+                                    "先にゲーム音を計測してください",
+                                    "Measure game audio first",
+                                )
+                                .into();
                             } else {
                                 self.send(command);
                             }
@@ -4754,33 +5138,36 @@ impl Ui {
 
         let enable_label =
             if selection_target_state(v, tab == 0, Enable, selected.clone()) == Some(true) {
-                "有効にする"
+                tr("有効にする", "Enable")
             } else {
-                "無効にする"
+                tr("無効にする", "Disable")
             };
         let live = tab == 0;
         let mute_rows = selected.clone().filter(|r| row_eligible(v, live, r, Mute));
         let mute_label = if selection_target_state(v, live, Mute, mute_rows) == Some(true) {
-            "非アクティブ消音を ON にする"
+            tr("非アクティブ消音を ON にする", "Turn on background muting")
         } else {
-            "非アクティブ消音を OFF にする"
+            tr(
+                "非アクティブ消音を OFF にする",
+                "Turn off background muting",
+            )
         };
         let items: &[(&str, Action)] = if tab == 0 {
             &[
-                ("再計測", Measure),
-                ("対象に追加", Enable),
-                ("除外", Ignore),
-                (REFERENCE_LABEL, Reference),
+                (tr("再計測", "Remeasure"), Measure),
+                (tr("対象に追加", "Add app"), Enable),
+                (tr("除外", "Exclude"), Ignore),
+                (reference_label(), Reference),
                 (mute_label, Mute),
             ]
         } else {
             &[
                 (enable_label, Enable),
-                ("再計測", Measure),
-                ("固定解除", Unlock),
-                (REFERENCE_LABEL, Reference),
+                (tr("再計測", "Remeasure"), Measure),
+                (tr("固定解除", "Unlock"), Unlock),
+                (reference_label(), Reference),
                 (mute_label, Mute),
-                ("削除", Remove),
+                (tr("削除", "Delete"), Remove),
             ]
         };
         let selected = rows
@@ -4802,19 +5189,27 @@ impl Ui {
             })
             .collect()
     }
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY_MSG,
+            hIcon: crate::branding::app_icon(16),
+            ..Default::default()
+        };
+        let title = wide(tr(
+            "SoundKeeper · 設定を開く",
+            "SoundKeeper · Open settings",
+        ));
+        icon.szTip[..title.len()].copy_from_slice(&title);
+        icon
+    }
+
     fn tray_icon(&mut self, add: bool) {
         unsafe {
-            let mut icon = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: self.hwnd,
-                uID: 1,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                uCallbackMessage: TRAY_MSG,
-                hIcon: crate::branding::app_icon(16),
-                ..Default::default()
-            };
-            let title = wide(TITLE);
-            icon.szTip[..title.len()].copy_from_slice(&title);
+            let icon = self.tray_data();
             self.tray =
                 Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &icon) != 0 && add;
             if add && !self.tray {
@@ -4830,12 +5225,28 @@ impl Ui {
                 self.show();
                 return;
             }
-            AppendMenuW(menu, MF_STRING, 1, wide("設定を開く").as_ptr());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                1,
+                wide(tr("設定を開く", "Open settings")).as_ptr(),
+            );
             if let Some(v) = self.view.as_ref().filter(|v| v.armed) {
                 for (id, on, label) in [
-                    (3, v.bypass, "バイパス（一時停止）"),
-                    (7, false, "アクティブゲームを再計測"),
-                    (8, false, "起動中の対象ゲームをすべて再計測"),
+                    (3, v.bypass, tr("バイパス（一時停止）", "Bypass (pause)")),
+                    (
+                        7,
+                        false,
+                        tr("アクティブゲームを再計測", "Remeasure active game"),
+                    ),
+                    (
+                        8,
+                        false,
+                        tr(
+                            "起動中の対象ゲームをすべて再計測",
+                            "Remeasure all running games under control",
+                        ),
+                    ),
                 ] {
                     AppendMenuW(
                         menu,
@@ -4862,19 +5273,29 @@ impl Ui {
                 wide(
                     status
                         .unavailable_label()
-                        .unwrap_or("Windows 起動時に自動起動"),
+                        .unwrap_or(tr("Windows 起動時に自動起動", "Start with Windows")),
                 )
                 .as_ptr(),
             );
             let snapshot = update::status();
             let menu_action = update_action(&snapshot);
             let label = match snapshot {
-                update::Status::Available(v) => format!("アップデート (v{v} あり)"),
-                _ => "アップデートを確認".to_string(),
+                update::Status::Store => update::store_label().into(),
+                update::Status::Available(v) => tf!("アップデート (v{v} あり)", "Update to v{v}"),
+                _ => tr("アップデートを確認", "Check for updates").to_string(),
             };
-            AppendMenuW(menu, MF_STRING, 6, wide(&label).as_ptr());
+            AppendMenuW(
+                menu,
+                if update::is_packaged_msix() {
+                    MF_GRAYED
+                } else {
+                    MF_STRING
+                },
+                6,
+                wide(&label).as_ptr(),
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, 4, wide("終了").as_ptr());
+            AppendMenuW(menu, MF_STRING, 4, wide(tr("終了", "Exit")).as_ptr());
             let mut p = POINT::default();
             GetCursorPos(&mut p);
             SetForegroundWindow(self.hwnd);
@@ -4948,7 +5369,7 @@ impl Ui {
             }
             let register = self.view.as_ref().is_none_or(|old| old.armed != v.armed);
             if self.view.as_ref().is_none_or(|old| old.status != v.status) && !v.status.is_empty() {
-                self.notice = v.status.clone();
+                self.notice = message(&v.status).into();
             }
             if register {
                 self.spec = v.settings.remeasure_hotkey.clone();
@@ -5094,7 +5515,7 @@ impl Ui {
                             MessageBoxW(
                                 self.hwnd,
                                 wide(&self.notice).as_ptr(),
-                                wide("Windows 自動起動").as_ptr(),
+                                wide(tr("Windows 自動起動", "Windows startup")).as_ptr(),
                                 MB_OK | MB_ICONWARNING,
                             );
                         }
@@ -5188,21 +5609,15 @@ impl Ui {
             let h = scaled(comp::HUD_HEIGHT, dy as i32);
             let x = info.rcMonitor.left + (mw - w) / 2;
             let y = info.rcMonitor.top + mh / 4 - h / 2;
-            let measurement_message = measurement.map(|m| {
-                let title = if m.remeasuring {
-                    "ゲーム音量を再計測中"
-                } else {
-                    "ゲーム音量を計測中"
-                };
-                let progress = measurement_progress(m);
-                format!(
-                    "SoundKeeper  |  {title}  |  {}\n{progress}    目標 {:.1} LUFS",
-                    m.name.replace(['\r', '\n'], " "),
-                    m.target_lufs
-                )
-            });
+            let measurement_message = measurement.map(hud_message);
             let message = feedback
-                .map(|(_, _, message, _)| format!("SoundKeeper  |  再計測\n{message}"))
+                .map(|(_, _, text, _)| {
+                    let message = message(text);
+                    tf!(
+                        "SoundKeeper  |  再計測\n{message}",
+                        "SoundKeeper  |  Remeasure\n{message}"
+                    )
+                })
                 .or(measurement_message)
                 .unwrap_or_default();
             let state = (x, y, w, h, message);
@@ -5387,24 +5802,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         WM_PAINT => {
                             paint(hwnd, |c| {
                                 if let Some((_, _, _, _, message)) = &ui.last_popup {
-                                    let (first, second) =
-                                        message.split_once('\n').unwrap_or((message, ""));
-                                    let style = c.theme.hud();
-                                    c.surface(
-                                        c.area(0, 0, c.width, c.height),
-                                        style,
-                                        comp::HUD_RADIUS,
-                                    );
-                                    let line = |i| {
-                                        c.area(
-                                            comp::HUD_PAD,
-                                            sp::S + i * comp::HUD_LINE,
-                                            c.width - 2 * comp::HUD_PAD,
-                                            comp::HUD_LINE,
-                                        )
-                                    };
-                                    c.label(line(0), first, style.foreground, true, true);
-                                    c.label(line(1), second, c.theme.muted, false, true);
+                                    draw_hud(c, message);
                                 }
                             });
                             Some(0)
@@ -5595,7 +5993,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             MessageBoxW(
                 hwnd,
                 wide(&message).as_ptr(),
-                wide("キーボード操作と現在の項目").as_ptr(),
+                wide(tr(
+                    "キーボード操作と現在の項目",
+                    "Keyboard shortcuts and current item",
+                ))
+                .as_ptr(),
                 MB_OK | MB_ICONINFORMATION,
             );
         });
@@ -5675,15 +6077,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         );
         present_update(
             |request| {
-                let question = format!(
+                let question = tf!(
                     "新しいバージョン v{} が公開されています（現在 v{}）。\n\n今すぐダウンロードして自動更新・再起動しますか？",
+                    "Version v{} is available. You have v{}.\n\nDownload, install and restart now?",
                     request.offer.version(),
                     env!("CARGO_PKG_VERSION")
                 );
                 MessageBoxW(
                     request.owner,
                     wide(&question).as_ptr(),
-                    wide("アップデートがあります").as_ptr(),
+                    wide(tr("アップデートがあります", "Update available")).as_ptr(),
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                 ) == IDYES
             },
@@ -5719,8 +6122,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             |owner| {
                 MessageBoxW(
                     owner,
-                    wide(APPLY_ALL_QUESTION).as_ptr(),
-                    wide("全ゲームへ適用（固定解除）").as_ptr(),
+                    wide(apply_all_question()).as_ptr(),
+                    wide(tr(
+                        "全ゲームへ適用（固定解除）",
+                        "Unlock & adjust all games",
+                    ))
+                    .as_ptr(),
                     APPLY_ALL_WARNING,
                 ) == IDYES
             },
@@ -5763,7 +6170,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 MessageBoxW(
                     request.owner,
                     wide(&request.question).as_ptr(),
-                    wide("記憶済みゲームの削除").as_ptr(),
+                    wide(tr("記憶済みゲームの削除", "Forget saved games")).as_ptr(),
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                 ) == IDYES
             },
@@ -5810,21 +6217,82 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(owner) = OPEN_MIXER.take() {
                 open_volume_mixer(owner);
             }
+            if let Some((owner, link)) = OPEN_LINK.take() {
+                open_link(owner, link.url());
+            }
             crate::accessibility::flush_events(hwnd as usize);
         }
         result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
     }
 }
 
+fn language_name(pref: LanguagePreference) -> &'static str {
+    match pref {
+        LanguagePreference::Auto => tr("自動 (Windows)", "Auto (Windows)"),
+        LanguagePreference::Ja => "日本語",
+        LanguagePreference::En => "English",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebLink {
+    Support,
+    Privacy,
+}
+
+impl WebLink {
+    fn url(self) -> &'static str {
+        match self {
+            Self::Support => "https://ko-fi.com/warabin",
+            Self::Privacy => {
+                "https://github.com/warabin55/game-volume-keeper/blob/main/PRIVACY_POLICY.md"
+            }
+        }
+    }
+}
+
+fn allowed_url(url: &str) -> bool {
+    [WebLink::Support, WebLink::Privacy]
+        .iter()
+        .any(|link| link.url() == url)
+}
+
+fn open_link(owner: HWND, url: &str) {
+    if !allowed_url(url) {
+        return;
+    }
+    shell_open(
+        owner,
+        url,
+        tr(
+            "ブラウザーを開けませんでした。",
+            "Could not open the browser.",
+        ),
+        TITLE,
+    );
+}
+
 // Shell activation may pump messages, so never call it while borrowing STATE.
 fn open_volume_mixer(owner: HWND) {
+    shell_open(
+        owner,
+        "ms-settings:apps-volume",
+        tr(
+            "音量ミキサーを開けませんでした。タスクバーのスピーカーを右クリックして、音量ミキサーを開いてください。",
+            "Could not open the volume mixer. Right-click the speaker on the taskbar and open the volume mixer.",
+        ),
+        tr("Windows の音量ミキサー", "Windows volume mixer"),
+    );
+}
+
+fn shell_open(owner: HWND, url: &str, error: &str, title: &str) {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = ShellExecuteW(
             owner,
             wide("open").as_ptr(),
-            wide("ms-settings:apps-volume").as_ptr(),
+            wide(url).as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,
@@ -5835,8 +6303,8 @@ fn open_volume_mixer(owner: HWND) {
         if result <= 32 && IsWindow(owner) != 0 {
             MessageBoxW(
                 owner,
-                wide("音量ミキサーを開けませんでした。タスクバーのスピーカーを右クリックして、音量ミキサーを開いてください。").as_ptr(),
-                wide("Windows の音量ミキサー").as_ptr(),
+                wide(error).as_ptr(),
+                wide(title).as_ptr(),
                 MB_OK | MB_ICONWARNING,
             );
         }
@@ -5917,7 +6385,10 @@ pub fn run(
         let mut dx = dpi as u32;
         let mut dy = dpi as u32;
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let (w, h) = (scaled(1016, dx as i32), scaled(716, dy as i32));
+        let (w, h) = (
+            scaled(1016, dx as i32),
+            scaled(716 + LANGUAGE_ROW, dy as i32),
+        );
         let bounds = work_area(monitor).map_or_else(
             || rect(CW_USEDEFAULT, CW_USEDEFAULT, 0, 0),
             |a| {
@@ -6012,7 +6483,11 @@ pub fn run(
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err("Audio worker stopped before activation".into());
+                            return Err(crate::i18n::tr(
+                                "音声処理が起動前に停止しました",
+                                "Audio worker stopped before activation",
+                            )
+                            .into());
                         }
                         _ => {}
                     }
@@ -6113,7 +6588,13 @@ pub fn run(
                     *suppress_exit_warning = true;
                     break Ok(());
                 }
-                0 if m.wParam != 0 => break Err("音量制御スレッドが終了しました。".into()),
+                0 if m.wParam != 0 => {
+                    break Err(tr(
+                        "音量制御スレッドが終了しました。",
+                        "The audio control thread stopped.",
+                    )
+                    .into());
+                }
                 0 => break Ok(()),
                 _ => {
                     TranslateMessage(&m);
@@ -6373,7 +6854,7 @@ mod tests {
         ];
         for (name, key, volume) in [
             ("Sky Garden", "session", 0.42),
-            ("夜の冒険", "night", 0.65),
+            (tr("夜の冒険", "Night Quest"), "night", 0.65),
             ("Orbit Rally", "orbit", 0.58),
         ] {
             let path = normalize_path(&format!(r"C:\Games\{name}.exe"));
@@ -6395,7 +6876,7 @@ mod tests {
                 reference_lufs: Some(-24.8),
                 key: key.into(),
                 exe_path: path,
-                device: "スピーカー".into(),
+                device: tr("スピーカー", "Speakers").into(),
                 ..Default::default()
             });
         }
@@ -6415,7 +6896,7 @@ mod tests {
         for current in [false, true] {
             ui.view.as_mut().unwrap().settings.apply_to_all_audio_apps = current;
             assert!(ui.row_press(Action::AllAudio).is_some());
-            assert!(ui.keyboard_help().contains(SCOPE_LABEL));
+            assert!(ui.keyboard_help().contains(scope_label()));
             ui.key(u32::from(VK_SPACE), &mut None);
             assert!(matches!(rx.try_recv(),Ok(Command::SetAudioScope(all)) if all!=current));
         }
@@ -6467,6 +6948,133 @@ mod tests {
     }
 
     #[test]
+    fn external_links_and_language_are_explicit_actions() {
+        let (mut ui, rx) = sample_ui();
+        assert!(OPEN_LINK.take().is_none());
+        for link in [WebLink::Support, WebLink::Privacy] {
+            assert!(allowed_url(link.url()));
+            for suffix in ["/", "?q=1", "\0", "#x"] {
+                assert!(!allowed_url(&format!("{}{suffix}", link.url())));
+            }
+            ui.action(Action::Link(link));
+            assert_eq!(OPEN_LINK.take(), Some((ui.hwnd, link)));
+        }
+        assert!(!allowed_url("https://ko-fi.com.example/warabin"));
+        ui.action(Action::Language(LanguagePreference::En));
+        assert!(crate::i18n::english());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SetLanguage(LanguagePreference::En))
+        ));
+        assert_eq!(crate::accessibility::label(0), "Audio apps");
+        assert_eq!(message("手動で設定"), "Set manually");
+    }
+
+    #[test]
+    fn empty_lists_and_partial_selection_fit_in_english() {
+        crate::i18n::apply(LanguagePreference::En);
+        update::TEST_PACKAGE.set(Some(false));
+        for dpi in [96, 120, 144] {
+            let (mut ui, _rx) = sample_ui();
+            ui.selected = vec!["session".into(), "night".into()];
+            ui.view.as_mut().unwrap().sessions[1].remeasure_block =
+                Some("この再生セッションは終了しました");
+            test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                ui.draw(c);
+                assert!(ui.hits.iter().any(|(_, a)| *a == Action::Check));
+                ui.view.as_mut().unwrap().sessions.clear();
+                ui.view.as_mut().unwrap().settings.games.clear();
+                ui.selected.clear();
+                ui.painted_rows_cache = [None, None];
+                for tab in 0..2 {
+                    ui.tab = tab;
+                    ui.draw(c);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn store_previews() {
+        let save = |c: &Canvas, name: &str| {
+            if c.dpi == 96 && std::env::var_os("SOUNDKEEPER_STORE_PREVIEW").is_some() {
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/store-i18n-preview");
+                std::fs::create_dir_all(&dir).unwrap();
+                save_png(c, &dir.join(format!("{name}.png")));
+            }
+        };
+        update::TEST_PACKAGE.set(Some(true));
+        for (lang, pref) in [
+            ("ja", LanguagePreference::Ja),
+            ("en", LanguagePreference::En),
+        ] {
+            crate::i18n::apply(pref);
+            let (mut ui, _rx) = sample_ui();
+            ui.view.as_mut().unwrap().settings.language = pref;
+            ui.autostart = startup::status();
+            assert!(!update_state().2);
+            for dpi in [96, 120, 144] {
+                for (tab, name) in ["main", "games", "rules"].into_iter().enumerate() {
+                    ui.tab = tab;
+                    ui.selected = match tab {
+                        0 => vec!["session".into()],
+                        1 => vec![normalize_path(r"C:\Games\Sky Garden.exe")],
+                        _ => Vec::new(),
+                    };
+                    test_canvas(COMPACT_WIDTH, COMPACT_HEIGHT, dpi, |c| {
+                        c.fill(
+                            c.area(0, 0, c.width, c.height),
+                            c.theme.neutral_background_2,
+                            radius::NONE,
+                        );
+                        ui.draw(c);
+                        let mut last = 0;
+                        for (r, _) in ui
+                            .hits
+                            .iter()
+                            .filter(|(_, a)| matches!(a, Action::Language(_) | Action::Link(_)))
+                        {
+                            assert!(r.left >= last && r.right <= scaled(c.width, dpi));
+                            last = r.right;
+                        }
+                        assert!(last > 0);
+                        assert!(
+                            !ui.hits
+                                .iter()
+                                .any(|(_, a)| matches!(a, Action::Check | Action::Install))
+                        );
+                        save(c, &format!("{name}_{lang}"));
+                        if tab == 0 {
+                            dialogs::preview_guide(
+                                c,
+                                1,
+                                guide_targets(c.width, c.height)[1],
+                                guide_extra_target(1, c.width),
+                            );
+                            save(c, &format!("tutorial_{lang}"));
+                        }
+                    });
+                }
+                test_canvas(comp::HUD_WIDTH, comp::HUD_HEIGHT, dpi, |c| {
+                    draw_hud(
+                        c,
+                        &hud_message(&crate::engine::OverlayView {
+                            name: "Sky Garden".into(),
+                            samples: 124,
+                            total: 300,
+                            target_lufs: -34.5,
+                            remeasuring: true,
+                            ..Default::default()
+                        }),
+                    );
+                    save(c, &format!("overlay_{lang}"));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn soundkeeper_previews_and_guide_targets() {
         let (mut ui, _rx) = sample_ui();
         for (tab, name) in ["main", "games", "rules"].into_iter().enumerate() {
@@ -6499,9 +7107,9 @@ mod tests {
                     );
                 };
                 if tab != 2 {
-                    assert_eq!(REFERENCE_LABEL, "目標基準に設定");
+                    assert_eq!(reference_label(), "目標基準に設定");
                     let items = Ui::row_menu_items(ui.view.as_ref().unwrap(), tab, &ui.selected);
-                    assert!(items.iter().any(|(s, _, _)| s == REFERENCE_LABEL));
+                    assert!(items.iter().any(|(s, _, _)| s == reference_label()));
                     assert!(
                         !items
                             .iter()
@@ -8514,6 +9122,6 @@ mod tests {
         assert_eq!(percentage(0.259), 26);
         assert_eq!(percentage(1.02), 100);
         assert_eq!(scaled(520, 144), 780);
-        assert_eq!(visible_rows(675), 8);
+        assert_eq!(visible_rows(675 + LANGUAGE_ROW), 8);
     }
 }

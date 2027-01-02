@@ -16,6 +16,7 @@ mod dialogs;
 mod dsp;
 #[cfg(windows)]
 mod engine;
+mod i18n;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
@@ -52,8 +53,12 @@ mod app {
     impl Instance {
         fn acquire(name: &str) -> Result<Option<Self>, String> {
             let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            let raw = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
-                .map_err(|e| format!("Could not create instance lock ({name}): {e}"))?;
+            let raw = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|e| {
+                crate::i18n::tf!(
+                    "起動ロックを作成できませんでした（{name}）：{e}",
+                    "Could not create instance lock ({name}): {e}"
+                )
+            })?;
             let lock = Self(raw);
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
                 return Ok(None);
@@ -100,11 +105,15 @@ mod app {
                 Some("--background") if !flags.background => flags.background = true,
                 Some("--watchdog") if watchdog => {}
                 Some(update_install::PROVISIONAL_ARG) if !flags.provisional => flags.provisional = true,
-                _ => return Err("Usage: game-volume-keeper-rust [--armed | --preview] [--background] | --probe | --version".into()),
+                _ => return Err(crate::i18n::tr("使い方：game-volume-keeper-rust [--armed | --preview] [--background] | --probe | --version", "Usage: game-volume-keeper-rust [--armed | --preview] [--background] | --probe | --version").into()),
             }
         }
         if flags.provisional && (flags.mode.is_none() || flags.watchdog) {
-            return Err("Provisional update requires an explicit restart mode".into());
+            return Err(crate::i18n::tr(
+                "更新時の再起動モードを指定してください",
+                "Provisional update requires an explicit restart mode",
+            )
+            .into());
         }
         Ok(flags)
     }
@@ -151,15 +160,18 @@ mod app {
             return Ok(());
         }
         let reason = match mode {
-            Some(false) if armed => {
-                "SoundKeeper はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。"
-            }
-            Some(true) if !armed => {
-                "SoundKeeper はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。"
-            }
-            _ => {
-                "起動中の SoundKeeper を確認できませんでした。少し待ってから、もう一度起動してください。"
-            }
+            Some(false) if armed => crate::i18n::tr(
+                "SoundKeeper はプレビューで起動中です。終了してから、ミキサー操作を有効にして起動してください。",
+                "SoundKeeper is in preview mode. Exit it before starting with mixer control enabled.",
+            ),
+            Some(true) if !armed => crate::i18n::tr(
+                "SoundKeeper はミキサーを制御中です。プレビューで開くには、現在のアプリを先に終了してください。",
+                "SoundKeeper is controlling the mixer. Exit it before opening a preview.",
+            ),
+            _ => crate::i18n::tr(
+                "起動中の SoundKeeper を確認できませんでした。少し待ってから、もう一度起動してください。",
+                "Could not reach the running copy of SoundKeeper. Wait a moment and try again.",
+            ),
         };
         Err(reason.into())
     }
@@ -171,30 +183,43 @@ mod app {
     ) -> Result<String, String> {
         let active = sessions.iter().filter(|s| s.active).count();
         let exact = sessions.iter().filter(|s| s.can_control()).count();
-        let counts = format!(
+        let counts = crate::i18n::tf!(
+            "セッション {} 件、再生中 {active} 件、識別済み {exact} 件",
             "{} sessions, {active} active, {exact} with exact control IDs",
             sessions.len()
         );
         let Some(catalog) = catalog else {
-            return Err(format!(
+            return Err(crate::i18n::tf!(
+                "出力一覧が不完全なため WASAPI の走査結果を検証できません。{counts}",
                 "WASAPI scan unverifiable; active endpoint catalog incomplete; observed {counts}"
             ));
         };
         let missing = catalog.difference(covered).count();
         if missing != 0 {
-            return Err(format!(
+            return Err(crate::i18n::tf!(
+                "WASAPI 走査未完了：有効な出力のうち {missing} / {} 件。{counts}",
                 "WASAPI scan incomplete; {missing} of {} active endpoints not fully scanned; observed {counts}",
                 catalog.len()
             ));
         }
         if sessions.is_empty() {
-            Ok("WASAPI OK; no application sessions found".into())
+            Ok(crate::i18n::tr(
+                "WASAPI 正常：アプリのセッションはありません",
+                "WASAPI OK; no application sessions found",
+            )
+            .into())
         } else {
-            Ok(format!("WASAPI OK; {counts}"))
+            Ok(crate::i18n::tf!(
+                "WASAPI 正常：{counts}",
+                "WASAPI OK; {counts}"
+            ))
         }
     }
 
     pub fn launch(args: &[OsString]) -> Result<(), String> {
+        if !args.iter().any(|arg| arg == "--version") {
+            crate::i18n::apply(config::startup_language());
+        }
         if let Some(result) = update_install::dispatch(args) {
             return result;
         }
@@ -214,7 +239,11 @@ mod app {
         }
         let flags = launch_flags(args)?;
         if flags.provisional != update_install::is_provisional() {
-            return Err("Invalid provisional update restart".into());
+            return Err(crate::i18n::tr(
+                "更新後の仮起動が無効です",
+                "Invalid provisional update restart",
+            )
+            .into());
         }
         let mut interactive_exit = false;
         let mut suppress_exit_warning = false;
@@ -256,14 +285,20 @@ mod app {
             return Ok(());
         }
         let armed = flags.watchdog
-            || flags
-                .mode
-                .unwrap_or_else(|| args.is_empty() && crate::startup::enabled().unwrap_or(false));
+            || flags.mode.unwrap_or_else(|| {
+                args.is_empty()
+                    && (crate::update::is_packaged_msix()
+                        || crate::startup::enabled().unwrap_or(false))
+            });
         let background = flags.background;
         let _lock = match Instance::acquire(RUST_SINGLETON)? {
             Some(lock) => lock,
             None if flags.provisional => {
-                return Err("Another SoundKeeper instance already exists".into());
+                return Err(crate::i18n::tr(
+                    "SoundKeeper はすでに起動しています",
+                    "Another SoundKeeper instance already exists",
+                )
+                .into());
             }
             None => return existing_instance(armed, flags),
         };
@@ -272,10 +307,10 @@ mod app {
         }
         // Keep the existing mixer lock name to exclude older running builds.
         let _mix_lock = if armed {
-            Some(
-                Instance::acquire(MIXER_SINGLETON)?
-                    .ok_or("Another SoundKeeper instance already controls the mixer")?,
-            )
+            Some(Instance::acquire(MIXER_SINGLETON)?.ok_or(crate::i18n::tr(
+                "別の SoundKeeper がミキサーを制御中です",
+                "Another SoundKeeper instance already controls the mixer",
+            ))?)
         } else {
             None
         };
@@ -311,9 +346,9 @@ mod app {
             suppress_exit_warning,
         );
         let _ = command_tx.send(engine::Command::Shutdown);
-        let worker_result = worker
-            .join()
-            .map_err(|_| "Audio worker panicked".to_string())?;
+        let worker_result = worker.join().map_err(|_| {
+            crate::i18n::tr("音声処理が異常終了しました", "Audio worker panicked").to_string()
+        })?;
         combine_exit_results(result, worker_result)
     }
 
@@ -333,6 +368,7 @@ mod app {
 
         #[test]
         fn probe_distinguishes_complete_partial_and_unverifiable_scans() {
+            crate::i18n::apply(crate::i18n::LanguagePreference::En);
             use std::collections::HashSet;
             let empty = HashSet::new();
             let first = HashSet::from(["one".into()]);
@@ -360,6 +396,7 @@ mod app {
 
         #[test]
         fn probe_counts_exact_control_ids_not_only_session_ids() {
+            crate::i18n::apply(crate::i18n::LanguagePreference::En);
             let endpoint = std::collections::HashSet::from(["one".into()]);
             let row = |instance_id: &str| audio::AudioSession {
                 key: instance_id.into(),
@@ -407,6 +444,7 @@ mod app {
 
         #[test]
         fn removed_import_option_is_rejected() {
+            crate::i18n::apply(crate::i18n::LanguagePreference::En);
             let args = ["--import-python", "legacy.json"].map(OsString::from);
             let Err(error) = launch_flags(&args) else {
                 panic!("removed option was accepted");
@@ -528,7 +566,13 @@ fn main() {
         if let Err(err) = app::launch(&args) {
             eprintln!("{err}");
             if let Err(log_error) = write_launch_error(&config::default_path(), &args, &err) {
-                eprintln!("Could not write the diagnostic log: {log_error}");
+                eprintln!(
+                    "{}",
+                    i18n::tf!(
+                        "診断ログを書き込めませんでした：{log_error}",
+                        "Could not write the diagnostic log: {log_error}"
+                    )
+                );
             }
             std::process::exit(1);
         }

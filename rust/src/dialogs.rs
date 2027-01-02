@@ -1,5 +1,6 @@
 //! Owned, modeless onboarding windows. The main loop continues receiving
 //! mixer snapshots and the controller commits changes only after confirmation.
+use crate::i18n::{tf, tr};
 use crate::{
     design_tokens::{
         component::{self as comp, Button as Kind, CONTROL, dialog::*},
@@ -38,30 +39,46 @@ fn guide_height(step: usize) -> i32 {
 fn guide_footer_y(step: usize) -> i32 {
     guide_height(step) - CONTROL - sp::L
 }
-const SCOPE_TITLE: &str = "音量を調整する対象を選択";
-const SCOPE_BODY: &str = "ゲーム以外のアプリも自動で音量を調整しますか？\n除外設定が優先されます。\n「対象フォルダ・除外設定」でいつでも変更できます。";
-const TITLES: [&str; GUIDE_STEPS] = [
-    "目標音量を決める",
-    "ゲーム音を再計測する",
-    "裏画面のゲームだけ消音する",
-    "起動中の音声アプリを操作する",
-    "自動検出されないゲームを追加する",
-    "ゲーム以外の音量も調整する",
-];
+fn scope_title() -> &'static str {
+    tr("音量を調整する対象を選択", "Choose which apps to adjust")
+}
+fn scope_body() -> &'static str {
+    tr(
+        "ゲーム以外のアプリも自動で音量を調整しますか？\n除外設定が優先されます。\n「対象フォルダ・除外設定」でいつでも変更できます。",
+        "Adjust the volume of non-game apps too?\nExclusions always take priority.\nYou can change this in Folders & exclusions.",
+    )
+}
+fn titles() -> [&'static str; GUIDE_STEPS] {
+    [
+        tr("目標音量を決める", "Choose a target level"),
+        tr("ゲーム音を再計測する", "Remeasure game audio"),
+        tr("裏画面のゲームだけ消音する", "Mute games in the background"),
+        tr("起動中の音声アプリを操作する", "Control running audio apps"),
+        tr("自動検出されないゲームを追加する", "Add a game manually"),
+        tr("ゲーム以外の音量も調整する", "Adjust other apps too"),
+    ]
+}
 
 fn steps(remeasure: &str) -> [String; GUIDE_STEPS] {
     let remeasure = if remeasure.is_empty() {
-        "右上の再計測ホットキー欄でショートカットを登録できます。".into()
+        tr(
+            "右上の再計測ホットキー欄でショートカットを登録できます。",
+            "Set a shortcut in the Remeasure key box.",
+        )
+        .into()
     } else {
-        format!("右上の再計測ホットキー {remeasure} なら操作中の対象ゲームを再計測できます。")
+        tf!(
+            "右上の再計測ホットキー {remeasure} なら操作中の対象ゲームを再計測できます。",
+            "Press {remeasure} to remeasure the active game."
+        )
     };
     [
-    "「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。初回は音が鳴っている時間を既定で30秒計測します。「基本設定」で変更できます。計測中は一時的に音量を下げることがあり、下げる前の音量が上限です。記憶後は音の大小に応じて調整し続けません。".into(),
-    format!("一覧の「再計測」は音量を計算し直し、初回と同じ有音時間を使い、音量を少しずつ調整します。以前より上がることもあります。戦闘など大きな音が出る場面を再生してください。完了までは記憶音量や手動固定を維持します。{remeasure}"),
-    "ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。".into(),
-    "「起動中の音声アプリ」でアプリを選びます。右クリックからも「再計測」や「目標基準に設定」を選べます。手動音量はスライダーで調整すると、選択中の再生セッションだけに反映されます。".into(),
-    "自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。".into(),
-    "「すべての音声アプリにも適用」をオンにすると、フォルダの場所に関係なく音量を調整します。除外設定は常に優先されます。ゲームだけに戻すときはチェックを外します。".into(),
+    tr("「目標音量 (LUFS)」で基準を選び、「初期音量設定」で試聴できます。初回は音が鳴っている時間を既定で30秒計測します。「基本設定」で変更できます。計測中は一時的に音量を下げることがあり、下げる前の音量が上限です。記憶後は音の大小に応じて調整し続けません。", "Choose a target in LUFS. Use Set level to hear a sample. The first measurement counts 30 seconds of audio by default (change this in Settings). Volume may drop but won't exceed its starting level. Once saved, it stays steady as scenes change.").into(),
+    tf!("一覧の「再計測」は音量を計算し直し、初回と同じ有音時間を使い、音量を少しずつ調整します。以前より上がることもあります。戦闘など大きな音が出る場面を再生してください。完了までは記憶音量や手動固定を維持します。{remeasure}", "Remeasure uses the same audible time and adjusts gradually. Volume may rise. Play a loud scene, such as a battle. Saved levels and manual locks stay in place until it finishes. {remeasure}"),
+    tr("ゲームを選んで「非アクティブ消音」を ON にします。裏画面や最小化中だけ自動でミュートし、ゲームに戻るとすぐに解除します。", "Select a game and turn on Auto-mute. It mutes the game when you switch away or minimize it and restores sound when you return.").into(),
+    tr("「起動中の音声アプリ」でアプリを選びます。右クリックからも「再計測」や「目標基準に設定」を選べます。手動音量はスライダーで調整すると、選択中の再生セッションだけに反映されます。", "Select a session in Audio apps. Right-click for Remeasure or Set as target. The volume slider affects only the selected audio sessions.").into(),
+    tr("自動検出されないゲームは「フォルダ追加」でインストール先を選びます。そのフォルダ内のゲームが音声を再生すると候補になります。「自動検出を有効」はオンにしておきます。", "If a game isn't detected, select Add folder and choose its install folder. Keep Auto-detect on. The game becomes a candidate when it plays audio.").into(),
+    tr("「すべての音声アプリにも適用」をオンにすると、フォルダの場所に関係なく音量を調整します。除外設定は常に優先されます。ゲームだけに戻すときはチェックを外します。", "Turn on Include all audio apps to adjust apps in any folder. Exclusions still take priority. Clear the box to switch back to games only.").into(),
     ]
 }
 
@@ -107,9 +124,11 @@ impl LevelTarget {
 
     fn label(&self) -> String {
         if self.desired > f64::from(MAX_AUDITION_LUFS) {
-            format!(
+            tf!(
                 "目標 {:.1} LUFS（試聴は最大 {:.1} LUFS）",
-                self.desired, MAX_AUDITION_LUFS
+                "Target {:.1} LUFS (sample capped at {:.1} LUFS)",
+                self.desired,
+                MAX_AUDITION_LUFS
             )
         } else {
             format!("{:.1} LUFS", self.desired)
@@ -513,12 +532,15 @@ pub fn audio_scope(parent: HWND) {
 pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
     open(
         parent,
-        "目標音量の初期設定",
+        tr("目標音量の初期設定", "Set initial volume"),
         LEVEL_HEIGHT,
         Page::Level {
             target: LevelTarget::new(target),
             preview: Preview::new(),
-            status: "試聴はボタンを押したときだけ鳴ります。",
+            status: tr(
+                "試聴はボタンを押したときだけ鳴ります。",
+                "Audio plays only when you press Play sample.",
+            ),
             drag: false,
             awaiting_initial_setup,
         },
@@ -527,7 +549,7 @@ pub fn level_setup(parent: HWND, target: f64, awaiting_initial_setup: bool) {
 pub fn tutorial(parent: HWND, remeasure: &str) {
     open(
         parent,
-        "チュートリアル",
+        tr("チュートリアル", "Tutorial"),
         GUIDE_H + TAIL,
         Page::Guide {
             step: 0,
@@ -558,9 +580,15 @@ pub fn confirm_close(
 }
 fn close_behavior(armed: bool) -> &'static str {
     if armed {
-        "トレイに最小化すると、ゲームの音量調整を続けます。"
+        tr(
+            "トレイに最小化すると、ゲームの音量調整を続けます。",
+            "Minimize to the tray to keep adjusting game volume.",
+        )
     } else {
-        "プレビューではゲームの音量を変更しません。"
+        tr(
+            "プレビューではゲームの音量を変更しません。",
+            "Preview leaves game volume unchanged.",
+        )
     }
 }
 
@@ -781,9 +809,11 @@ impl Window {
                     LEVEL_Y,
                     136,
                     match preview.playback() {
-                        Playback::Starting | Playback::Playing => "サンプルを停止",
-                        Playback::Stopping => "停止処理中",
-                        Playback::Idle => "サンプルを再生",
+                        Playback::Starting | Playback::Playing => {
+                            tr("サンプルを停止", "Stop sample")
+                        }
+                        Playback::Stopping => tr("停止処理中", "Stopping"),
+                        Playback::Idle => tr("サンプルを再生", "Play sample"),
                     },
                     Kind::Secondary,
                 ),
@@ -791,14 +821,14 @@ impl Window {
                     WIDTH - PAD - 112 - BUTTON_GAP - 96,
                     LEVEL_Y,
                     96,
-                    "後で設定",
+                    tr("後で設定", "Later"),
                     Kind::Secondary,
                 ),
                 (
                     WIDTH - PAD - 112,
                     LEVEL_Y,
                     112,
-                    "この値を使う",
+                    tr("この値を使う", "Use this level"),
                     Kind::Primary,
                 ),
             ],
@@ -813,43 +843,61 @@ impl Window {
                         y,
                         width,
                         if *step + 1 == GUIDE_STEPS {
-                            "完了"
+                            tr("完了", "Finish")
                         } else {
-                            "次へ"
+                            tr("次へ", "Next")
                         },
                         Kind::Primary,
                     ),
-                    (skip, y, width, "スキップ", Kind::Subtle),
+                    (skip, y, width, tr("スキップ", "Skip"), Kind::Subtle),
                 ];
                 if *step > 0 {
-                    buttons.push((skip - BUTTON_GAP - width, y, width, "戻る", Kind::Secondary));
+                    buttons.push((
+                        skip - BUTTON_GAP - width,
+                        y,
+                        width,
+                        tr("戻る", "Back"),
+                        Kind::Secondary,
+                    ));
                 }
                 buttons
             }
             Page::AudioScope => vec![
-                (PAD, CLOSE_Y, 196, "ゲームのみ（このまま）", Kind::Primary),
+                (
+                    PAD,
+                    CLOSE_Y,
+                    196,
+                    tr("ゲームのみ（このまま）", "Games only (default)"),
+                    Kind::Primary,
+                ),
                 (
                     PAD + 196 + BUTTON_GAP,
                     CLOSE_Y,
                     BODY_WIDTH - 196 - BUTTON_GAP,
-                    "すべての音声アプリにも適用",
+                    tr("すべての音声アプリにも適用", "Include all audio apps"),
                     Kind::Secondary,
                 ),
             ],
             Page::Close { .. } => vec![
-                (PAD, CLOSE_Y, 136, "トレイに最小化", Kind::Primary),
+                (
+                    PAD,
+                    CLOSE_Y,
+                    136,
+                    tr("トレイに最小化", "Minimize to tray"),
+                    Kind::Primary,
+                ),
                 (
                     PAD + 136 + BUTTON_GAP,
                     CLOSE_Y,
                     120,
-                    "アプリを終了",
+                    tr("アプリを終了", "Exit app"),
                     Kind::Danger,
                 ),
                 (
                     WIDTH - PAD - 112,
                     CLOSE_Y,
                     112,
-                    "キャンセル",
+                    tr("キャンセル", "Cancel"),
                     Kind::Secondary,
                 ),
             ],
@@ -976,14 +1024,15 @@ impl Window {
         );
         c.text_with(
             c.area(PAD, y + 52, w, CONTROL),
-            TITLES[step],
+            titles()[step],
             foreground(crate::design_tokens::global::color::WHITE),
             c.title,
             false,
         );
-        let help = format!(
+        let help = tf!(
             "{}\nTab / Shift+Tab で項目を移動、Enter / Space で実行します。Esc で終了、F1 で説明に戻ります。\n現在の項目　{}",
-            TITLES[step],
+            "{}\nTab / Shift+Tab moves focus. Enter / Space activates a button. Esc exits. Press F1 to return.\nCurrent item: {}",
+            titles()[step],
             self.buttons()[self.focus].3
         );
         description(
@@ -999,7 +1048,7 @@ impl Window {
         );
         c.label(
             c.area(PAD, y + footer, 120, CONTROL),
-            "F1  操作方法",
+            tr("F1  操作方法", "F1  Controls"),
             foreground(GUIDE_HINT),
             false,
             false,
@@ -1029,13 +1078,25 @@ impl Window {
                 awaiting_initial_setup,
                 ..
             } => {
-                caption(c, "試聴して目標音量を決める");
+                caption(
+                    c,
+                    tr(
+                        "試聴して目標音量を決める",
+                        "Play a sample and choose a target",
+                    ),
+                );
                 body(
                     c,
                     if *awaiting_initial_setup {
-                        "サンプルは Windows の既定の出力で鳴ります。\n値を確定するまではゲーム音量を自動調整しません。"
+                        tr(
+                            "サンプルは Windows の既定の出力で鳴ります。\n値を確定するまではゲーム音量を自動調整しません。",
+                            "The sample uses your default Windows audio output.\nAutomatic adjustments start once you confirm a level.",
+                        )
                     } else {
-                        "サンプルは Windows の既定の出力で鳴ります。\n普段使うヘッドホンやスピーカーを既定にして試聴してください。"
+                        tr(
+                            "サンプルは Windows の既定の出力で鳴ります。\n普段使うヘッドホンやスピーカーを既定にして試聴してください。",
+                            "The sample uses your default Windows audio output.\nSet your usual headphones or speakers as the default first.",
+                        )
                     },
                 );
                 c.surface(
@@ -1062,10 +1123,10 @@ impl Window {
                 );
             }
             Page::AudioScope => {
-                caption(c, SCOPE_TITLE);
+                caption(c, scope_title());
                 description(
                     c,
-                    SCOPE_BODY,
+                    scope_body(),
                     c.area(
                         PAD,
                         BODY_Y,
@@ -1083,7 +1144,7 @@ impl Window {
                 unavailable,
                 ..
             } => {
-                caption(c, "設定画面を閉じますか？");
+                caption(c, tr("設定画面を閉じますか？", "Close settings?"));
                 body(c, close_behavior(*armed));
                 c.check_mark(PAD, CHECK_Y, *auto, *can_autostart);
                 if self.focus == 3 {
@@ -1100,9 +1161,15 @@ impl Window {
                         CONTROL,
                     ),
                     unavailable.unwrap_or(if *can_autostart {
-                        "Windows 起動時に自動起動（次回自動起動）"
+                        tr(
+                            "Windows 起動時に自動起動（次回自動起動）",
+                            "Start with Windows at next sign-in",
+                        )
                     } else {
-                        "Windows 起動時に自動起動（制御モードで変更可能）"
+                        tr(
+                            "Windows 起動時に自動起動（制御モードで変更可能）",
+                            "Start with Windows (change in control mode)",
+                        )
                     }),
                     if *can_autostart { t.text } else { t.disabled },
                     false,
@@ -1135,15 +1202,20 @@ impl Window {
     fn help_text(&self) -> String {
         let (detail, extra) = match &self.page {
             Page::Level { target, status, .. } => (
-                format!("目標音量の初期設定\n目標：{}\n{status}", target.label()),
-                "\n矢印キー：目標音量を調整",
+                tf!(
+                    "目標音量の初期設定\n目標：{}\n{status}",
+                    "Set initial volume\nTarget: {}\n{status}",
+                    target.label()
+                ),
+                tr("\n矢印キー：目標音量を調整", "\nArrow keys: Adjust target"),
             ),
-            Page::AudioScope => (format!("{SCOPE_TITLE}\n{SCOPE_BODY}"), ""),
+            Page::AudioScope => (format!("{}\n{}", scope_title(), scope_body()), ""),
             Page::Guide { step, text } => (
-                format!(
+                tf!(
                     "チュートリアル {} / {GUIDE_STEPS}\n{}\n{}",
+                    "Tutorial {} / {GUIDE_STEPS}\n{}\n{}",
                     step + 1,
-                    TITLES[*step],
+                    titles()[*step],
                     text[*step]
                 ),
                 "",
@@ -1154,25 +1226,32 @@ impl Window {
                 unavailable,
                 ..
             } => {
-                let value = if *autostart { "オン" } else { "オフ" };
+                let value = if *autostart {
+                    tr("オン", "On")
+                } else {
+                    tr("オフ", "Off")
+                };
                 (
-                    format!(
+                    tf!(
                         "設定画面を閉じますか？\n{}\n{}",
+                        "Close settings?\n{}\n{}",
                         close_behavior(*armed),
-                        unavailable
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("Windows 起動時に自動起動：{value}"))
+                        unavailable.map(str::to_owned).unwrap_or_else(|| tf!(
+                            "Windows 起動時に自動起動：{value}",
+                            "Start with Windows: {value}"
+                        ))
                     ),
                     "",
                 )
             }
         };
-        let selected = self
-            .buttons()
-            .get(self.focus)
-            .map_or("Windows 起動時に自動起動", |button| button.3);
-        format!(
-            "{detail}\n\n現在の項目：{selected}\nTab / Shift+Tab：移動\nEnter / Space：実行\nEsc：閉じる{extra}"
+        let selected = self.buttons().get(self.focus).map_or(
+            tr("Windows 起動時に自動起動", "Start with Windows"),
+            |button| button.3,
+        );
+        tf!(
+            "{detail}\n\n現在の項目：{selected}\nTab / Shift+Tab：移動\nEnter / Space：実行\nEsc：閉じる{extra}",
+            "{detail}\n\nCurrent item: {selected}\nTab / Shift+Tab: Move focus\nEnter / Space: Activate\nEsc: Close{extra}"
         )
     }
 
@@ -1198,7 +1277,7 @@ impl Window {
                 0 => match preview.playback() {
                     Playback::Starting | Playback::Playing => {
                         preview.stop();
-                        *status = "停止処理中…";
+                        *status = tr("停止処理中…", "Stopping…");
                     }
                     Playback::Stopping => {}
                     Playback::Idle => {
@@ -1301,7 +1380,10 @@ impl Window {
                     match preview.playback() {
                         Playback::Starting | Playback::Stopping => return Some(Effect::Idle),
                         Playback::Playing => {
-                            let playing = "ループ再生中。スライダーで音量を調整できます。";
+                            let playing = tr(
+                                "ループ再生中。スライダーで音量を調整できます。",
+                                "Looping. Use the slider to adjust the volume.",
+                            );
                             if *status == playing {
                                 return Some(Effect::Idle);
                             }
@@ -1309,10 +1391,13 @@ impl Window {
                         }
                         Playback::Idle => {
                             unsafe { KillTimer(self.hwnd, 1) };
-                            *status = if *status == "停止処理中…" {
-                                "停止しました。"
+                            *status = if *status == tr("停止処理中…", "Stopping…") {
+                                tr("停止しました。", "Stopped.")
                             } else {
-                                "再生できませんでした。Windowsの出力先を確認してください。"
+                                tr(
+                                    "再生できませんでした。Windowsの出力先を確認してください。",
+                                    "Playback failed. Check your Windows audio output.",
+                                )
                             };
                         }
                     }
@@ -1492,7 +1577,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 MessageBoxW(
                     hwnd,
                     wide(&message).as_ptr(),
-                    wide("キーボード操作と現在の項目").as_ptr(),
+                    wide(tr(
+                        "キーボード操作と現在の項目",
+                        "Keyboard shortcuts and current item",
+                    ))
+                    .as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
                 0
@@ -1794,13 +1883,25 @@ fn choose(parent: usize, folder: bool) -> windows::core::Result<DialogResult> {
         let flags =
             dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
         if folder {
-            dialog.SetTitle(w!("フォルダ追加"))?;
+            dialog.SetTitle(if crate::i18n::english() {
+                w!("Add folder")
+            } else {
+                w!("フォルダ追加")
+            })?;
             dialog.SetOptions(flags | FOS_PICKFOLDERS)?;
         } else {
-            dialog.SetTitle(w!("除外する exe 名"))?;
+            dialog.SetTitle(if crate::i18n::english() {
+                w!("Exclude executable")
+            } else {
+                w!("除外する exe 名")
+            })?;
             dialog.SetOptions(flags | FOS_FILEMUSTEXIST)?;
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("実行ファイル (*.exe)"),
+                pszName: if crate::i18n::english() {
+                    w!("Executables (*.exe)")
+                } else {
+                    w!("実行ファイル (*.exe)")
+                },
                 pszSpec: w!("*.exe"),
             }])?;
         }
@@ -1824,6 +1925,11 @@ fn choose(parent: usize, folder: bool) -> windows::core::Result<DialogResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fluent_dialog_button_bounds_and_english_text_fit() {
+        crate::i18n::apply(crate::i18n::LanguagePreference::En);
+        fluent_dialog_button_bounds_and_japanese_text_fit();
+    }
     #[test]
     fn fluent_dialog_button_bounds_and_japanese_text_fit() {
         for dpi in [96, 120, 144, 192] {
@@ -1880,7 +1986,10 @@ mod tests {
             window.page = Page::Level {
                 target: LevelTarget::new(-34.5),
                 preview: Preview::new(),
-                status: "試聴はボタンを押したときだけ鳴ります。",
+                status: tr(
+                    "試聴はボタンを押したときだけ鳴ります。",
+                    "Audio plays only when you press Play sample.",
+                ),
                 drag: false,
                 awaiting_initial_setup: false,
             };

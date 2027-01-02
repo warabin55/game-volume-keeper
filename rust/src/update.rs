@@ -1,11 +1,50 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::{update_download, update_install};
+use windows_sys::Win32::{
+    Foundation::APPMODEL_ERROR_NO_PACKAGE, Storage::Packaging::Appx::GetCurrentPackageFullName,
+};
+
+fn standalone(result: u32) -> bool {
+    // 未パッケージと確認できた場合に限り自己更新を許可する。
+    result == APPMODEL_ERROR_NO_PACKAGE
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PACKAGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn is_packaged_msix() -> bool {
+    #[cfg(test)]
+    if let Some(packaged) = TEST_PACKAGE.get() {
+        return packaged;
+    }
+
+    static PACKAGED: OnceLock<bool> = OnceLock::new();
+    *PACKAGED.get_or_init(|| {
+        let mut len = 0;
+        !standalone(unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) })
+    })
+}
+
+pub fn store_label() -> &'static str {
+    crate::i18n::tr("Microsoft Store で管理", "Managed by Microsoft Store")
+}
+
+pub fn require_standalone() -> Result<(), String> {
+    if is_packaged_msix() {
+        Err(store_label().into())
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
     Idle,
+    Store,
     Checking,
     Current,
     Available(String),
@@ -71,10 +110,17 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 pub fn status() -> Status {
-    state().status.clone()
+    if is_packaged_msix() {
+        Status::Store
+    } else {
+        state().status.clone()
+    }
 }
 
 pub fn check_async() {
+    if is_packaged_msix() {
+        return;
+    }
     {
         let mut s = state();
         if matches!(s.status, Status::Checking | Status::Installing) {
@@ -105,6 +151,9 @@ pub fn check_async() {
 }
 
 pub(crate) fn offer() -> Option<Offer> {
+    if is_packaged_msix() {
+        return None;
+    }
     let s = state();
     matches!(s.status, Status::Available(_))
         .then(|| s.offer.clone())
@@ -113,6 +162,9 @@ pub(crate) fn offer() -> Option<Offer> {
 
 // A UI action, not the startup poll, is the only caller allowed to apply an update.
 pub(crate) fn install_async(offer: &Offer, armed: bool, background: bool) {
+    if is_packaged_msix() {
+        return;
+    }
     let release = {
         let mut s = state();
         if !matches!(s.status, Status::Available(_)) || !s.matches_offer(offer) {
@@ -135,7 +187,8 @@ pub(crate) fn install_async(offer: &Offer, armed: bool, background: bool) {
                     *EXIT_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending)
                 }
                 Err(err) => {
-                    state().status = Status::Error(format!(
+                    state().status = Status::Error(crate::i18n::tf!(
+                        "{0}（{1} バイト）：{err}",
                         "{} ({} bytes): {err}",
                         release.tag(),
                         release.size()
@@ -156,7 +209,8 @@ pub fn take_exit_request() -> bool {
     match pending.map(update_install::PendingExit::request) {
         Some(Ok(())) => true,
         Some(Err(err)) => {
-            state().status = Status::Error(format!(
+            state().status = Status::Error(crate::i18n::tf!(
+                "アプリを閉じずに更新を中止しました：{err}",
                 "Update cancelled without closing the application: {err}"
             ));
             false
@@ -168,6 +222,36 @@ pub fn take_exit_request() -> bool {
 #[cfg(test)]
 mod offer_tests {
     use super::*;
+
+    #[test]
+    fn only_unpacked_processes_can_self_update() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+        };
+        assert!(standalone(APPMODEL_ERROR_NO_PACKAGE));
+        for code in [
+            ERROR_INSUFFICIENT_BUFFER,
+            ERROR_SUCCESS,
+            ERROR_ACCESS_DENIED,
+        ] {
+            assert!(!standalone(code));
+        }
+    }
+
+    #[test]
+    fn packaged_process_cannot_check_or_stage_updates() {
+        TEST_PACKAGE.set(Some(true));
+        check_async();
+        assert_eq!(status(), Status::Store);
+        assert!(offer().is_none());
+        assert_eq!(update_download::check().unwrap_err(), store_label());
+        assert!(
+            matches!(update_install::install(&[], "", false, false), Err(e) if e == store_label())
+        );
+        TEST_PACKAGE.set(Some(false));
+        assert!(require_standalone().is_ok());
+        assert_eq!(status(), Status::Idle);
+    }
 
     #[test]
     fn same_version_republication_invalidates_prompt() {
