@@ -35,6 +35,32 @@ fn is_default_min_volume(value: &f32) -> bool {
     *value == DEFAULT_MIN_VOLUME
 }
 
+// 照合は実行ファイル名かフルパスの完全一致（ワイルドカード非対応）のため、派生版は列挙する。
+// 保存済みの `exclude_exes` はこの既定値で置き換えないため、既存の追加ルールは残る。
+const DEFAULT_EXCLUDE_EXES: [&str; 18] = [
+    // 通話
+    "discord.exe",
+    "discordptb.exe",
+    "discordcanary.exe",
+    "discordbotclient.exe",
+    // 配信・録画
+    "obs64.exe",
+    "obs32.exe",
+    "obs-browser-page.exe",
+    "nvidia broadcast.exe",
+    "nvidia overlay.exe",
+    // Windows のシステム・音声ミキサー
+    "audiodg.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "voicemeeter.exe",
+    "voicemeeter_x64.exe",
+    "voicemeeterpro.exe",
+    "voicemeeterpro_x64.exe",
+    "voicemeeter8.exe",
+    "voicemeeter8x64.exe",
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -85,65 +111,7 @@ impl Default for Settings {
             allow_auto_volume_increase: false,
             prefer_existing_mixer_volume: false,
             games: BTreeMap::new(),
-            exclude_exes: [
-                "discord.exe",
-                "discordptb.exe",
-                "discordcanary.exe",
-                "discordbotclient.exe",
-                "obs64.exe",
-                "obs32.exe",
-                "obs-browser-page.exe",
-                "chrome.exe",
-                "msedge.exe",
-                "msedgewebview2.exe",
-                "firefox.exe",
-                "brave.exe",
-                "vivaldi.exe",
-                "opera.exe",
-                "comet.exe",
-                "spotify.exe",
-                "itunes.exe",
-                "musicbee.exe",
-                "foobar2000.exe",
-                "vlc.exe",
-                "mpv.exe",
-                "voicemeeter.exe",
-                "voicemeeterpro.exe",
-                "voicemeeter8.exe",
-                "voicemeeter8x64.exe",
-                "prismlens.exe",
-                "prismlenscore.exe",
-                "nvidia broadcast.exe",
-                "nvidia overlay.exe",
-                "steam.exe",
-                "steamwebhelper.exe",
-                "explorer.exe",
-                "audiodg.exe",
-                "svchost.exe",
-                "system",
-                "python.exe",
-                "pythonw.exe",
-                "claude.exe",
-                "chatgpt.exe",
-                "antigravity ide.exe",
-                "code.exe",
-                "vrcx.exe",
-                "vrc friend connect.exe",
-                "teamviewer.exe",
-                "anydesk.exe",
-                "parsecd.exe",
-                "mstsc.exe",
-                "lghub_agent.exe",
-                "inzonehub.exe",
-                "xsoverlay.exe",
-                "vrserver.exe",
-                "vrmonitor.exe",
-                "service.exe",
-                "googleplaygamesservices.exe",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+            exclude_exes: DEFAULT_EXCLUDE_EXES.map(String::from).to_vec(),
             game_dirs: Vec::new(),
             auto_detect_dirs: true,
             apply_to_all_audio_apps: false,
@@ -1097,6 +1065,79 @@ mod tests {
             serde_json::json!({"objects": [{"x":true}, {"x":null}], "items": ["text", -1, 3, 2.5]});
         let s = parse(&serde_json::json!({"future": &value}).to_string()).unwrap();
         assert_eq!(s.extra["future"], value);
+    }
+
+    #[test]
+    fn default_exclusions_are_the_minimal_general_set() {
+        let rules = Settings::default().exclude_exes;
+        for name in [
+            "discord.exe",
+            "discordptb.exe",
+            "discordcanary.exe",
+            "discordbotclient.exe",
+            "obs64.exe",
+            "obs32.exe",
+            "obs-browser-page.exe",
+            "nvidia broadcast.exe",
+            "nvidia overlay.exe",
+            "audiodg.exe",
+            "svchost.exe",
+            "explorer.exe",
+            "voicemeeter.exe",
+            "voicemeeter_x64.exe",
+            "voicemeeterpro.exe",
+            "voicemeeterpro_x64.exe",
+            "voicemeeter8.exe",
+            "voicemeeter8x64.exe",
+        ] {
+            assert!(rules.iter().any(|r| r == name), "{name}");
+        }
+        assert_eq!(rules.len(), 18);
+        for name in [
+            "claude.exe",
+            "chatgpt.exe",
+            "antigravity ide.exe",
+            "code.exe",
+            "python.exe",
+            "pythonw.exe",
+            "vrcx.exe",
+            "vrc friend connect.exe",
+            "comet.exe",
+            "prismlens.exe",
+            "prismlenscore.exe",
+            "lghub_agent.exe",
+            "inzonehub.exe",
+            "teamviewer.exe",
+            "parsecd.exe",
+            "chrome.exe",
+            "spotify.exe",
+            "steam.exe",
+        ] {
+            assert!(!rules.iter().any(|r| r == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn saved_exclusions_survive_reload_without_default_replacement() {
+        let dir = fixture_dir("gvk-saved-exclusions");
+        let dest = dir.join("config.json");
+        // 旧版の既定値と、利用者が追加した名前・フルパスを混在させる。
+        let saved = [
+            "chrome.exe",
+            "claude.exe",
+            "my tool.exe",
+            r"C:\Apps\Custom.exe",
+        ];
+        fs::write(
+            &dest,
+            serde_json::json!({"exclude_exes": saved, "game_dirs": []}).to_string(),
+        )
+        .unwrap();
+        let loaded = load(&dest).unwrap();
+        assert_eq!(loaded.exclude_exes, saved);
+        save(&dest, &loaded).unwrap();
+        assert_eq!(load(&dest).unwrap().exclude_exes, saved);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
